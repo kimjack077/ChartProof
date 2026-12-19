@@ -128,7 +128,8 @@ class Recognizer:
             first = next(p.index for p in info.pages if p.status == "ok")
             image = pdf.render_page(pdf_path, first, dpi=int(self.settings.get("ocr.dpi_ocr", 200)))
             sample = adapt({first: texts[first - 1]})[first]
-            similarity = pdf.verify_text_layer(image, sample, self.backend, sample=5)
+            with self._lock:  # 与 recognize 共用同一把锁，避免多线程同时使用 OCR 后端
+                similarity = pdf.verify_text_layer(image, sample, self.backend, sample=5)
             if similarity is not None and similarity < VERIFY_MIN_SIMILARITY:
                 forced_reason = f"文本层与页面显示不符（首页抽样相似度 {similarity:.2f}），整份转图片识别"
         outputs: list[PageOutput] = []

@@ -41,7 +41,7 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 chartproof = [
-    "llm_defaults.json",
+    "llm_defaults.example.json",
     "assets/*.ico",
     "assets/*.png",
     "presets/*.json",

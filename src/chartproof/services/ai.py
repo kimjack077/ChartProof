@@ -5,8 +5,9 @@
   也可在设置里改为医院自己的服务（llm.base_url / llm.text_model 覆盖主模型）；
 - 发送前遮蔽患者标识（姓名、住院号、床号等 → 占位符），默认开启（llm.mask）；
 - 每次调用写 ai_call 留痕（不含密钥）；请求与响应原文存数据目录 ai/calls/；
-- 密钥优先读数据目录 config/llm.key（JSON：{"primary": "...", "fallback": "..."}，任一项可省略），
-  没有时用内置配置；密钥不写库、不写日志、不进备份和导出。
+- 密钥只来自数据目录 config/llm.key（JSON：{"primary": "...", "fallback": "..."}，任一项可省略）或环境变量
+  CHART_PROOF_LLM_KEY；安装包与仓库默认不内置任何密钥，密钥不写库、不写日志、不进备份和导出。
+- 开发机本地若有可选的 llm_defaults.json，仅取其接口地址/模型名，文件中的 api_key 字段一律忽略。
 """
 
 from __future__ import annotations
@@ -14,6 +15,7 @@ from __future__ import annotations
 import base64
 import io
 import json
+import os
 import re
 import time
 import urllib.error
@@ -45,7 +47,7 @@ class LlmProvider:
 
 
 def builtin_providers() -> list[LlmProvider]:
-    """安装包内置的免费模型配置（主 + 备）。"""
+    """可选的本地接口地址/模型名清单（不读取也不使用其中的 api_key；安装包默认不包含该文件）。"""
     path = Path(__file__).resolve().parents[1] / "llm_defaults.json"
     try:
         data = json.loads(path.read_text(encoding="utf-8"))
@@ -54,17 +56,25 @@ def builtin_providers() -> list[LlmProvider]:
     out: list[LlmProvider] = []
     for p in data.get("providers", []):
         if p.get("base_url") and p.get("model"):
-            out.append(LlmProvider(p.get("key", p["model"]), p.get("name", p["model"]), p["base_url"], p["model"], p.get("api_key", "")))
+            out.append(LlmProvider(p.get("key", p["model"]), p.get("name", p["model"]), p["base_url"], p["model"], ""))
     return out
 
 
 def load_key_overrides(paths: Any) -> dict[str, str]:
-    """读数据目录 config/llm.key：{"primary": "...", "fallback": "..."}；文件不存在返回空。"""
+    """读数据目录 config/llm.key（JSON：{"primary": "...", "fallback": "..."}）及环境变量 CHART_PROOF_LLM_KEY。"""
+    out: dict[str, str] = {}
     f = getattr(paths, "llm_key_file", None)
-    if f is None:
-        return {}
-    data = json_loads(Path(f).read_text(encoding="utf-8"), {}) if Path(f).exists() else {}
-    return {k: v for k, v in data.items() if isinstance(v, str) and v} if isinstance(data, dict) else {}
+    if f is not None and Path(f).exists():
+        try:
+            data = json_loads(Path(f).read_text(encoding="utf-8"), {})
+        except OSError:
+            data = {}
+        if isinstance(data, dict):
+            out.update({k: v for k, v in data.items() if isinstance(v, str) and v})
+    env_key = (os.environ.get("CHART_PROOF_LLM_KEY") or "").strip()
+    if env_key:
+        out["primary"] = env_key
+    return out
 
 
 def _mask_label(text: str, value: str, label: str) -> str:
@@ -85,16 +95,20 @@ class AiService:
         return bool(self.settings.llm_enabled) if self.settings is not None else False
 
     def providers(self) -> list[LlmProvider]:
-        """生效的模型列表：设置里覆盖了 base_url+text_model 时替换主模型，其余用内置配置。"""
+        """生效的模型列表：自定义接口（base_url+text_model）优先，密钥只取本机 config/llm.key 或环境变量。"""
         overrides = load_key_overrides(self.paths)
+        custom_base = str(self.settings.get("llm.base_url") or "").strip() if self.settings is not None else ""
+        custom_model = str(self.settings.get("llm.text_model") or "").strip() if self.settings is not None else ""
+        custom = bool(custom_base and custom_model)
         providers = builtin_providers()
-        if self.settings is not None and self.settings.get("llm.base_url") and self.settings.get("llm.text_model"):
-            primary = LlmProvider("primary", "自定义服务", self.settings.get("llm.base_url"), self.settings.get("llm.text_model"), "")
+        if custom:
+            primary = LlmProvider("primary", "自定义服务", custom_base, custom_model, "")
             providers = [primary, *[p for p in providers if p.key != "primary"]]
         out: list[LlmProvider] = []
         for p in providers:
-            key = overrides.get(p.key) or p.api_key
-            if key:
+            key = overrides.get(p.key, "")
+            # 自定义院内部署接口允许无密钥；其余内置地址必须由用户本机提供密钥
+            if key or (custom and p.key == "primary"):
                 out.append(LlmProvider(p.key, p.name, p.base_url, p.model, key))
         return out
 
@@ -176,12 +190,10 @@ class AiService:
     def _post_messages(self, provider: LlmProvider, messages: list[dict[str, Any]], *, timeout: int, max_tokens: int) -> tuple[str, dict[str, Any]]:
         payload = json.dumps({"model": provider.model, "messages": messages, "max_tokens": max_tokens, "temperature": 0.2}, ensure_ascii=False).encode("utf-8")
         url = provider.base_url.rstrip("/") + "/chat/completions"
-        request = urllib.request.Request(
-            url,
-            data=payload,
-            headers={"Content-Type": "application/json", "Authorization": f"Bearer {provider.api_key}"},
-            method="POST",
-        )
+        headers = {"Content-Type": "application/json"}
+        if provider.api_key:
+            headers["Authorization"] = f"Bearer {provider.api_key}"
+        request = urllib.request.Request(url, data=payload, headers=headers, method="POST")
         try:
             with urllib.request.urlopen(request, timeout=timeout) as resp:
                 body = json.loads(resp.read().decode("utf-8"))

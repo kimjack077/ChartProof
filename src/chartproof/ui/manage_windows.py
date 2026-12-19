@@ -716,8 +716,8 @@ class SettingsDialog(QDialog):
         self.llm_enabled = QCheckBox("启用大模型辅助（默认关闭；关闭时软件不发起任何网络请求）")
         self.llm_enabled.setChecked(self.ctx.settings.llm_enabled)
         form.addRow("", self.llm_enabled)
-        form.addRow("接口地址（Base URL）", self._line("llm.base_url", "留空使用内置服务；可填院内部署的 OpenAI 兼容接口，如 http://127.0.0.1:8000/v1"))
-        form.addRow("文本模型名称", self._line("llm.text_model", "留空使用内置主模型；自定义接口时填写"))
+        form.addRow("接口地址（Base URL）", self._line("llm.base_url", "填写 OpenAI 兼容接口地址，如院内部署 http://127.0.0.1:8000/v1"))
+        form.addRow("文本模型名称", self._line("llm.text_model", "填写接口使用的文本模型名称（与接口地址配套必填）"))
         form.addRow("多模态模型名称", self._line("llm.vision_model", "用于多模态识别（照片/低质量页/勾选签名/曲线/手写）；不启用可留空"))
         form.addRow("单次超时（秒）", self._spin("llm.timeout", 5, 600))
         form.addRow("并发数", self._spin("llm.concurrency", 1, 4))
@@ -725,7 +725,7 @@ class SettingsDialog(QDialog):
         form.addRow("", self._check("llm.auto_multimodal", "导入后自动执行多模态识别（默认手动触发）"))
         self.api_key_edit = QLineEdit()
         self.api_key_edit.setEchoMode(QLineEdit.EchoMode.Password)
-        self.api_key_edit.setPlaceholderText("可选：覆盖主模型 API Key（写入数据目录 config/llm.key，不写库、不写日志、不进备份和导出）")
+        self.api_key_edit.setPlaceholderText("写入数据目录 config/llm.key（也可用环境变量 CHART_PROOF_LLM_KEY）；不写库、不写日志、不进备份/导出/安装包")
         form.addRow("API Key（覆盖）", self.api_key_edit)
         layout.addLayout(form)
         row = QHBoxLayout()
@@ -782,7 +782,7 @@ class SettingsDialog(QDialog):
         except Exception as exc:  # noqa: BLE001
             warn(self, f"迁移失败：{exc}")
             return
-        info(self, f"数据已迁移到：\n{directory}\n\n请关闭并重新打开软件，新的数据目录才会生效。")
+        info(self, f"数据已迁移到：\n{directory}\n\n请关闭并重新打开软件，新的数据目录才会生效。\n\n注意：原数据目录中的 backup 备份文件夹未迁移，仍保留在原处；如需在新目录继续使用历史备份，请手动把原 backup 文件夹复制到新数据目录，或继续在原位置查看。")
 
     def _backup_now(self) -> None:
         try:

@@ -212,6 +212,42 @@ def test_auto_operator_without_login(ctx):
     assert ctx.operator.name == "张护士"
 
 
+def test_single_instance_lock_per_data_dir(tmp_path):
+    """同一数据目录只允许一个实例持锁；释放后可以再次获取。"""
+    from chartproof.launch import _acquire_instance_lock
+
+    paths = AppPaths(data_dir=tmp_path / "data", install=Path(__file__).resolve().parents[2])
+    paths.data_dir.mkdir(parents=True, exist_ok=True)
+    first = _acquire_instance_lock(paths)
+    assert first is not None
+    try:
+        assert _acquire_instance_lock(paths) is None
+    finally:
+        first.unlock()
+    again = _acquire_instance_lock(paths)
+    assert again is not None
+    again.unlock()
+
+
+def test_batch_proofread_poll_reports_failures(ctx, qtbot, monkeypatch):
+    """批量校对结束时应区分成功/失败/取消并明确提示，而不是一律“已完成”。"""
+    from chartproof.ui import main_window as mw
+
+    window = mw.MainWindow(ctx)
+    qtbot.addWidget(window)
+    statuses = {1: {"status": "done"}, 2: {"status": "failed", "error_message": "模拟失败"}, 3: {"status": "cancelled"}}
+    monkeypatch.setattr(ctx.queue, "get", lambda task_id: statuses.get(task_id))
+    warnings: list[tuple[str, str]] = []
+    monkeypatch.setattr(mw, "warn", lambda parent, text, title="提示": warnings.append((title, text)))
+    window._batch_tasks = {1, 2, 3}
+    window._batch_total = 3
+    window._poll_batch()
+    assert window._batch_done == 1 and window._batch_failed == 1 and window._batch_cancelled == 1
+    assert warnings and "失败 1 个" in warnings[0][1] and "取消 1 个" in warnings[0][1]
+    assert window._batch_total == 3 and "批量校对结束" in window.statusBar().currentMessage()
+    window.close()
+
+
 def test_main_window_welcome_and_guide_when_no_cases(ctx, qtbot):
     """没有患者组时显示“三步开始使用”欢迎页与流程引导条，不弹登录/操作人对话框。"""
     from chartproof.ui.main_window import MainWindow

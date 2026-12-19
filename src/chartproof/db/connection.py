@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import sqlite3
 import threading
 from collections.abc import Iterator
@@ -88,16 +89,37 @@ class Database:
             self._all.clear()
 
     def backup_to(self, dest: str | Path) -> None:
-        """用 SQLite 在线备份接口生成一致性副本。"""
+        """用 SQLite 在线备份接口生成一致性副本：先写临时文件再原子替换，失败不破坏已有目标文件。"""
         dest = Path(dest)
         dest.parent.mkdir(parents=True, exist_ok=True)
-        if dest.exists():
-            dest.unlink()
-        target = sqlite3.connect(str(dest))
+        tmp = dest.with_name(f"{dest.name}.tmp")
+        sidecars = [Path(str(tmp) + suffix) for suffix in ("-journal", "-wal", "-shm")]
+        cleanup = [tmp, *sidecars]
+
+        def _cleanup() -> None:
+            for item in cleanup:
+                try:
+                    item.unlink(missing_ok=True)
+                except OSError:
+                    pass
+
+        _cleanup()
         try:
-            self.conn.backup(target)
+            target = sqlite3.connect(str(tmp))
+            try:
+                self.conn.backup(target)
+            finally:
+                target.close()
+            os.replace(tmp, dest)
+        except BaseException:
+            _cleanup()
+            raise
         finally:
-            target.close()
+            for sidecar in sidecars:
+                try:
+                    sidecar.unlink(missing_ok=True)
+                except OSError:
+                    pass
 
     def integrity_ok(self) -> bool:
         row = self.conn.execute("PRAGMA integrity_check").fetchone()

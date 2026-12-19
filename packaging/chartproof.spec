@@ -17,13 +17,26 @@ RAPIDOCR_DIR = Path(rapidocr.__file__).resolve().parent
 MODELS_DIR = RAPIDOCR_DIR / "models"
 
 block_cipher = None
+# 只打包桌面版用户文档；网页版说明、内部评审等不进桌面安装包。
+DESKTOP_DOCS = (
+    "使用说明.md",
+    "使用说明.docx",
+    "安装说明.md",
+    "安装说明.docx",
+    "备份恢复说明.md",
+    "备份恢复说明.docx",
+    "规则维护说明.md",
+    "规则维护说明.docx",
+    "大模型辅助说明.md",
+    "大模型辅助说明.docx",
+)
 datas = [
     (str(ROOT / "src" / "chartproof" / "presets"), "presets"),
     (str(ROOT / "src" / "chartproof" / "assets"), "assets"),
-    (str(ROOT / "src" / "chartproof" / "llm_defaults.json"), "chartproof"),
-    (str(ROOT / "docs"), "docs"),
     (str(ROOT / "README.md"), "."),
 ]
+datas += [(str(ROOT / "docs" / name), "docs") for name in DESKTOP_DOCS if (ROOT / "docs" / name).is_file()]
+# 注意：不打包本机大模型密钥配置（可能含接口密钥，属于本机配置）；API Key 只能来自本机 config/llm.key 或环境变量。
 # rapidocr 的数据文件（config.yaml、default_models.yaml）与随包模型必须保持在其包目录下，代码才能离线找到
 datas += collect_data_files("rapidocr")
 # pdfminer.six 的字符映射表（pdfplumber 提取中文/特殊字符需要）

@@ -89,7 +89,7 @@
   "roster_total": 0,
   "problem_types": 94,
   "db_size": "4.0 KB",
-  "generated_at": "2026-12-20T01:09:54",
+  "generated_at": "2026-12-20T01:31:01",
   "install_requirements": "Windows 10/11 64 位；Python 3.11（安装包已随带运行时）；默认离线；OCR 模型随包（RapidOCR 自带的 PP-OCR 模型）",
   "ocr_models": [
     {
@@ -318,7 +318,7 @@
     },
     {
       "file": "src/chartproof/db/connection.py",
-      "sha256": "284c687b6e6cf9dadb1f0986cd0d7647d7362cac02f00a3de920f2b6fafddc76"
+      "sha256": "b675a337816de049f3fba414f410d0fdc690dad24a0d9572515205786b6bfe22"
     },
     {
       "file": "src/chartproof/db/migrations.py",
@@ -334,7 +334,7 @@
     },
     {
       "file": "src/chartproof/launch.py",
-      "sha256": "6c42db79339447c628ba2606c1ac212b3aba0fc9d78756b1eb4a280f12a94f6e"
+      "sha256": "b96bdfd75c6e7cc82f46f5b41c6ca31ff7c8884205b40c4f9aea7adb1fda447f"
     },
     {
       "file": "src/chartproof/ledger.py",
@@ -354,7 +354,7 @@
     },
     {
       "file": "src/chartproof/services/ai.py",
-      "sha256": "03c514f4870f17ef3a6cb36724b6b29c34a00a3e9e4f0fab99d361009d247f4c"
+      "sha256": "abe702f11adee8f7aeca7042bf83587d77d39867c08c96500f685867f75ad904"
     },
     {
       "file": "src/chartproof/services/audit.py",
@@ -362,7 +362,7 @@
     },
     {
       "file": "src/chartproof/services/backup.py",
-      "sha256": "e79d62463dc118490959a90aadf591c0788da22f291c8f87b468d539337be416"
+      "sha256": "da555066e61957bb22e4af03c2cd98387287a03ee1cab4a564af193498ffcf58"
     },
     {
       "file": "src/chartproof/services/cases.py",
@@ -398,7 +398,7 @@
     },
     {
       "file": "src/chartproof/services/recognize.py",
-      "sha256": "14e5186338180636e85f92c3988ab7dcea0a82d4c12efc035858813f2ac7b97a"
+      "sha256": "b38e55ca7d1e4a04b05bdcdca36275af9e50f7a7d257524ec683df9d58dfa578"
     },
     {
       "file": "src/chartproof/services/results.py",
@@ -450,11 +450,11 @@
     },
     {
       "file": "src/chartproof/ui/main_window.py",
-      "sha256": "0efe042d6beccfd60507273970f56a493e9e57b9e8aef0269999bdcd616b6077"
+      "sha256": "ec8a545a765364659dea8568c1ac95ac1a1067104748c012725185232a03bc69"
     },
     {
       "file": "src/chartproof/ui/manage_windows.py",
-      "sha256": "74183e054c54356be034f857b8bbba4f9efa3a9caf12039cc0a91ce408311876"
+      "sha256": "5ab2d1b4f5a3319559e7473e206f1ec01569fd615f4bae07dd39df5f381f3207"
     },
     {
       "file": "src/chartproof/ui/operator_dialog.py",

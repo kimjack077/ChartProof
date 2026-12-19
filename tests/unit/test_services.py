@@ -239,18 +239,29 @@ def test_ai_disabled_by_default(env):
         service.complete("你好")
 
 
-def test_ai_mask_and_key_override(env):
-    env["settings"].update({"llm.enabled": True, "llm.mask": True, "llm.timeout": 5}, operator=OP)
+def test_ai_mask_and_key_override(env, monkeypatch):
+    env["settings"].update(
+        {"llm.enabled": True, "llm.mask": True, "llm.timeout": 5, "llm.base_url": "http://127.0.0.1:9/v1", "llm.text_model": "mock-text"},
+        operator=OP,
+    )
     service = AiService(env["repo"], env["paths"], env["settings"])
     assert service.enabled
     providers = service.providers()
-    assert [p.model for p in providers] == ["sensenova-6.9-flash", "gpt-6.1-sol"]  # 内置主/备模型
+    assert [p.model for p in providers] == ["mock-text"]  # 不再依赖内置密钥文件
     masked, changed = service.mask("患者测试患者甲（住院号 T000001），床号 12，体温 36.8 度。", [{"patient_name": "测试患者甲", "inpatient_no": "T000001", "bed_no": "12"}])
     assert changed and "测试患者甲" not in masked and "T000001" not in masked and "36.8" in masked  # 病情数值保留
-    # config/llm.key 覆盖内置密钥（本测试不真正发请求，只验证读取）
+    # 自定义本地接口允许无密钥
+    assert service.providers()[0].api_key == ""
+    # config/llm.key 提供密钥（本测试不真正发请求，只验证读取）
     key_file = env["paths"].llm_key_file
     key_file.write_text('{"primary": "sk-override"}', encoding="utf-8")
     assert service.providers()[0].api_key == "sk-override"
+    # 环境变量优先于文件
+    monkeypatch.setenv("CHART_PROOF_LLM_KEY", "sk-env")
+    assert service.providers()[0].api_key == "sk-env"
+    # 打包配置不再强行内置 llm_defaults.json，避免携带明文密钥
+    spec = Path(__file__).resolve().parents[2] / "packaging" / "chartproof.spec"
+    assert "llm_defaults.json" not in spec.read_text(encoding="utf-8")
 
 
 # ------------------------------------------------------------------ 校对流水线

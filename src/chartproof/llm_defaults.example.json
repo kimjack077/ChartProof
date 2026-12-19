@@ -1,6 +1,6 @@
 {
   "format": "chartproof-llm-providers",
-  "note": "内置模型配置模板：复制为 llm_defaults.json 后填入你自己的 api_key；该文件已加入 .gitignore，切勿提交真实密钥。也可以在软件的“设置 → 大模型辅助设置”中配置自定义 OpenAI 兼容接口与 API Key（密钥写入本机数据目录 config/llm.key）。大模型辅助默认关闭，关闭时不发起任何网络请求。",
+  "note": "可选接口清单模板：仅填写 base_url/model/name 即可（api_key 字段会被忽略，不会从本文件读取）；安装包与仓库默认不包含 llm_defaults.json。API Key 请在“设置 → 大模型辅助设置”中填写（写入本机数据目录 config/llm.key），或通过环境变量 CHART_PROOF_LLM_KEY 提供。大模型辅助默认关闭，关闭时不发起任何网络请求。",
   "providers": [
     {
       "key": "primary",

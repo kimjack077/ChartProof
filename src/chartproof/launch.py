@@ -1,4 +1,4 @@
-"""程序入口：首次运行选择数据目录 → 装配服务 → 选择当前操作人 → 主窗口（V7 3.1、FR-38、FR-50）。"""
+"""程序入口：打开即用（无需登录）→ 单实例锁 → 装配服务 → 主窗口（V7 3.1、FR-38、FR-50）。"""
 
 from __future__ import annotations
 
@@ -6,7 +6,7 @@ import os
 import sys
 from pathlib import Path
 
-from PySide6.QtCore import QTimer
+from PySide6.QtCore import QLockFile, QTimer
 from PySide6.QtGui import QFont, QIcon
 from PySide6.QtWidgets import QApplication, QMessageBox
 
@@ -14,6 +14,13 @@ from chartproof.config import AppPaths, app_icon_path
 from chartproof.operator import Operator
 from chartproof.ui.context import AppContext
 from chartproof.ui.main_window import MainWindow
+
+
+def _acquire_instance_lock(paths: AppPaths):
+    """同一数据目录只允许一个桌面实例运行；成功返回 QLockFile，已有实例运行返回 None。"""
+    lock = QLockFile(str(paths.data_dir / ".chartproof.lock"))
+    lock.setStaleLockTime(0)  # 由 QLockFile 通过进程号判断残留锁，不按超时抢占正在运行的实例
+    return lock if lock.tryLock(100) else None
 
 
 def _auto_operator(ctx: AppContext) -> None:
@@ -136,23 +143,39 @@ def main(argv: list[str] | None = None) -> int:
     paths = AppPaths.detect()
     try:
         paths.data_dir.mkdir(parents=True, exist_ok=True)
-        ctx = AppContext(paths)
-    except Exception as exc:  # noqa: BLE001
-        QMessageBox.critical(None, "启动失败", f"无法加载预置数据或打开数据库：\n{exc}\n\n请检查安装文件是否完整，或联系技术维护人员。")
+    except OSError as exc:
+        QMessageBox.critical(None, "启动失败", f"无法创建数据目录：\n{paths.data_dir}\n{exc}")
         return 2
-    _auto_operator(ctx)
-    ctx.startup_maintenance()
-    window = MainWindow(ctx)
-    window.show()
-    smoke_ms = os.environ.get("CHART_PROOF_SMOKE_QUIT_MS", "")
-    if smoke_ms.isdigit():
-        QTimer.singleShot(int(smoke_ms), app.quit)
-    if ctx.startup_notes:
-        notes = "\n".join(ctx.startup_notes)
-        QTimer.singleShot(600, lambda: QMessageBox.warning(window, "启动提示", notes))
-    code = app.exec()
-    ctx.close()
-    return code
+    lock = _acquire_instance_lock(paths)
+    if lock is None:
+        QMessageBox.information(
+            None,
+            "ChartProof 已在运行",
+            f"护理病例校对审核系统已经在运行中（数据目录：{paths.data_dir}）。\n\n"
+            "请切换到已打开的窗口；如需重新打开，请先关闭已有窗口。",
+        )
+        return 0
+    try:
+        try:
+            ctx = AppContext(paths)
+        except Exception as exc:  # noqa: BLE001
+            QMessageBox.critical(None, "启动失败", f"无法加载预置数据或打开数据库：\n{exc}\n\n请检查安装文件是否完整，或联系技术维护人员。")
+            return 2
+        _auto_operator(ctx)
+        ctx.startup_maintenance()
+        window = MainWindow(ctx)
+        window.show()
+        smoke_ms = os.environ.get("CHART_PROOF_SMOKE_QUIT_MS", "")
+        if smoke_ms.isdigit():
+            QTimer.singleShot(int(smoke_ms), app.quit)
+        if ctx.startup_notes:
+            notes = "\n".join(ctx.startup_notes)
+            QTimer.singleShot(600, lambda: QMessageBox.warning(window, "启动提示", notes))
+        code = app.exec()
+        ctx.close()
+        return code
+    finally:
+        lock.unlock()
 
 
 if __name__ == "__main__":

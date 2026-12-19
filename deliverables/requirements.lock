@@ -3,7 +3,7 @@ annotated-types==0.8.0
 certifi==2026.11.20
 cffi==2.1.1
 charset-normalizer==3.5.3
--e git+https://github.com/kimjack077/ChartProof.git@bf0b9672330f8522132052022a56899d4ea22d99#egg=chartproof
+-e git+https://github.com/kimjack077/ChartProof.git@da745c2fd9e8970f358b4d8467fa473525664f49#egg=chartproof
 colorama==0.4.6
 colorlog==6.12.0
 cryptography==51.0.1

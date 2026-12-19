@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import shutil
 import sqlite3
 from pathlib import Path
 
@@ -195,6 +196,26 @@ def test_retention_recycle_and_clean(env):
     assert not env["paths"].working_document_dir(doc_id).exists()
 
 
+def test_backup_verify_handles_special_char_path(env):
+    service = BackupService(env["repo"], env["paths"], env["settings"])
+    created = service.backup_now("manual", operator=OP)
+    weird = env["tmp"] / "备份#含%特殊 字符"
+    shutil.copytree(created["path"], weird)
+    ok, errors = service.verify(weird)
+    assert ok, errors
+
+
+def test_migrate_failure_cleans_partial_db(env, monkeypatch):
+    from chartproof.db.connection import Database
+
+    new_dir = env["tmp"] / "badmigrate"
+    monkeypatch.setattr(Database, "integrity_ok", lambda self: False)
+    with pytest.raises(BackupError):
+        migrate_data_dir(env["paths"], new_dir, operator=OP, repo=env["repo"], save_bootstrap=False)
+    assert not (new_dir / "db" / "chartproof.db").exists()
+    assert not list((new_dir / "db").glob("chartproof.db*"))
+
+
 def test_migrate_data_dir(env):
     case_id, doc_id = seed_case(env)
     old = env["paths"]
@@ -237,7 +258,10 @@ def test_ai_parsers_and_vision_mask(env):
     assert not service.enabled and not service.vision_available()
     with pytest.raises(AiError, match="离线"):
         service.test_connection(operator=OP)
-    env["settings"].update({"llm.enabled": True, "llm.vision_model": "test-vision"}, operator=OP)
+    env["settings"].update(
+        {"llm.enabled": True, "llm.vision_model": "test-vision", "llm.base_url": "http://127.0.0.1:9/v1", "llm.text_model": "mock-text"},
+        operator=OP,
+    )
     assert service.vision_available()
     with pytest.raises(AiError, match="标识"):
         service.vision_extract(image, mask_boxes=[], case_id=None, document_id=None, operator=OP)
@@ -248,7 +272,17 @@ def test_ai_parsers_and_vision_mask(env):
 
 def test_ai_vision_semantic_and_connection_with_mock(env, monkeypatch):
     """大模型辅助：用打桩的模型返回验证多模态识别、语义检查与测试连接的留痕/校验逻辑（不发起真实网络）。"""
-    env["settings"].update({"llm.enabled": True, "llm.mask": True, "llm.vision_model": "mock-vision", "llm.timeout": 5}, operator=OP)
+    env["settings"].update(
+        {
+            "llm.enabled": True,
+            "llm.mask": True,
+            "llm.vision_model": "mock-vision",
+            "llm.timeout": 5,
+            "llm.base_url": "http://127.0.0.1:9/v1",
+            "llm.text_model": "mock-text",
+        },
+        operator=OP,
+    )
     service = AiService(env["repo"], env["paths"], env["settings"])
     assert service.vision_available()
     image = np.full((100, 200, 3), 40, dtype=np.uint8)

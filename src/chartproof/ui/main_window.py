@@ -216,6 +216,9 @@ class MainWindow(QMainWindow):
         self._case_rows: list[dict[str, Any]] = []
         self._batch_tasks: set[int] = set()
         self._batch_total = 0
+        self._batch_done = 0
+        self._batch_failed = 0
+        self._batch_cancelled = 0
         self._updating = False
         self._demo_thread: DemoThread | None = None
         self.setWindowTitle("护理病例校对审核系统（ChartProof）")
@@ -768,15 +771,20 @@ class MainWindow(QMainWindow):
         if not ids:
             info(self, "请先在左侧选择患者组。")
             return
+        if not self._batch_tasks:
+            self._batch_total = 0
+            self._batch_done = 0
+            self._batch_failed = 0
+            self._batch_cancelled = 0
         submitted = 0
         for case_id in ids:
             self.ctx.audit.record(PROOFREAD, operator=self.ctx.operator, object_type="case", object_id=case_id, detail={"source": "批量/选中校对"})
             task_id = self.ctx.queue.submit("proofread_case", {"case_id": case_id}, object_type="case", object_id=case_id, label=f"校对患者组 #{case_id}")
             self._batch_tasks.add(int(task_id))
             submitted += 1
-        self._batch_total = submitted
+        self._batch_total += submitted
         if submitted:
-            self.statusBar().showMessage(f"已提交 {submitted} 个患者组的校对任务…")
+            self.statusBar().showMessage(f"已提交 {submitted} 个患者组的校对任务（累计 {self._batch_total} 个）…")
             self._batch_timer.start()
             if self.current_case_id is not None:
                 self.workbench.refresh_all(keep_page=self.workbench.page_index)
@@ -785,21 +793,39 @@ class MainWindow(QMainWindow):
         if not self._batch_tasks:
             self._batch_timer.stop()
             return
-        done = []
+        finished: list[tuple[int, str]] = []
         for task_id in list(self._batch_tasks):
             task = self.ctx.queue.get(task_id)
-            if task is None or task.get("status") in ("done", "failed", "cancelled"):
-                done.append(task_id)
-        for task_id in done:
+            status = "failed" if task is None else str(task.get("status") or "")
+            if task is None or status in ("done", "failed", "cancelled"):
+                finished.append((task_id, status))
+        for task_id, status in finished:
             self._batch_tasks.discard(task_id)
+            if status == "done":
+                self._batch_done += 1
+            elif status == "cancelled":
+                self._batch_cancelled += 1
+            else:
+                self._batch_failed += 1
         remaining = len(self._batch_tasks)
-        self.statusBar().showMessage(f"校对任务进行中：剩余 {remaining} 个（共 {self._batch_total} 个）…")
-        if not self._batch_tasks:
-            self._batch_timer.stop()
-            self.statusBar().showMessage("校对任务已完成", 5000)
-            self.refresh_cases(select_case_id=self.current_case_id)
-            if self.current_case_id is not None:
-                self.workbench.refresh_all(keep_page=self.workbench.page_index)
+        if remaining:
+            self.statusBar().showMessage(f"校对任务进行中：剩余 {remaining} 个（共 {self._batch_total} 个）…")
+            return
+        self._batch_timer.stop()
+        self.refresh_cases(select_case_id=self.current_case_id)
+        if self.current_case_id is not None:
+            self.workbench.refresh_all(keep_page=self.workbench.page_index)
+        total = self._batch_total
+        summary = f"成功 {self._batch_done} 个"
+        if self._batch_failed:
+            summary += f"，失败 {self._batch_failed} 个"
+        if self._batch_cancelled:
+            summary += f"，取消 {self._batch_cancelled} 个"
+        if self._batch_failed or self._batch_cancelled:
+            self.statusBar().showMessage(f"批量校对结束：{summary}", 8000)
+            warn(self, f"批量校对结束（共 {total} 个）：{summary}。\n\n失败/取消的任务可在“管理 → 任务队列…”中查看原因。", "批量校对结束")
+        else:
+            self.statusBar().showMessage(f"校对任务已完成（共 {total} 个，{summary}）", 5000)
 
     # ------------------------------------------------------------------ 打印与导出
     def _codes_for(self, case_ids: list[int]) -> list[str]:
@@ -1012,7 +1038,7 @@ class MainWindow(QMainWindow):
             elif path.is_file() and path.suffix.lower() in exts:
                 paths.append(str(path))
         if not paths:
-            info(self, "没有可导入的 PDF 或图片文件（支持 PDF、JPG、JPEG、PNG、HEIC；BMP/TIFF/WebP 请先转换）。")
+            info(self, "没有可导入的 PDF 或图片文件（支持 PDF、JPG、JPEG、PNG、HEIC/HEIF、BMP、TIFF、WebP；BMP/TIFF/WebP 建议先转为 JPG/PNG 以提高识别质量）。")
             return
         case_id = self._ensure_case()
         if case_id is not None:
@@ -1038,11 +1064,30 @@ class MainWindow(QMainWindow):
 
     def closeEvent(self, event: Any) -> None:
         if self._demo_thread is not None and self._demo_thread.isRunning():
-            self._demo_thread.wait(30000)
+            if not confirm(self, "演示病例正在生成并校对，退出需要等待其完成（最多约 30 秒）。确定退出吗？", "退出确认"):
+                event.ignore()
+                return
+            self.statusBar().showMessage("正在等待演示病例生成完成…")
+            QApplication.setOverrideCursor(Qt.CursorShape.WaitCursor)
+            QApplication.processEvents()
+            try:
+                finished = self._demo_thread.wait(30000)
+            finally:
+                QApplication.restoreOverrideCursor()
+            if not finished:
+                warn(self, "演示病例仍在生成，请稍候几秒再退出。", "暂时无法退出")
+                event.ignore()
+                return
         if self._batch_tasks:
             if not confirm(self, "还有批量校对任务在进行，确定退出吗？退出后未完成的页不会保留。", "退出确认"):
                 event.ignore()
                 return
+        active_tasks = self.ctx.queue.list(status="running") + self.ctx.queue.list(status="queued")
+        for row in active_tasks:
+            self.ctx.queue.cancel(int(row["id"]))
+        if active_tasks or self._batch_tasks:
+            self.statusBar().showMessage("正在取消未完成的后台任务…")
+            QApplication.processEvents()
         event.accept()
 
 

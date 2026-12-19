@@ -86,7 +86,7 @@ class BackupService:
         )
         try:
             manifest = self._write_backup(dest, root, backup_type, started)
-            kept = self.prune(keep_records=False)
+            kept = self.prune()
             self.repo.update(
                 "backup_record",
                 record_id,
@@ -192,7 +192,7 @@ class BackupService:
         db_file = backup_dir / "db" / "chartproof.db"
         if db_file.is_file():
             try:
-                conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True)
+                conn = sqlite3.connect(f"{db_file.resolve().as_uri()}?mode=ro", uri=True)
                 try:
                     result = conn.execute("PRAGMA integrity_check").fetchone()
                     if not result or result[0] != "ok":
@@ -213,8 +213,8 @@ class BackupService:
             out.append({**row, "exists": exists, "size_label": human_size(row.get("size_bytes")), "type_label": "自动" if row.get("backup_type") == "auto" else "手动"})
         return out
 
-    def prune(self, keep_records: bool = True) -> list[str]:
-        """按保留份数删除最旧的备份集（只删目录，记录保留为已清理提示）。"""
+    def prune(self) -> list[str]:
+        """按保留份数删除最旧的备份集（只删目录，记录保留；列表里会显示为备份文件缺失）。"""
         ok = [r for r in self.repo.list("backup_record", "status = 'ok'", order="id DESC") if Path(r["backup_path"]).exists()]
         removed: list[str] = []
         keep = self.keep()
@@ -222,8 +222,6 @@ class BackupService:
             path = Path(row["backup_path"])
             remove_tree(path)
             removed.append(path.name)
-            if not keep_records:
-                continue
         return removed
 
     # ------------------------------------------------------------------ 恢复
@@ -232,6 +230,9 @@ class BackupService:
         ok, errors = self.verify(backup_dir)
         if not ok:
             raise BackupError("备份集校验未通过：" + "；".join(errors[:5]))
+        db_src = backup_dir / "db" / "chartproof.db"
+        if not db_src.is_file():
+            raise BackupError("备份集缺少数据库文件")
         auto_info: dict[str, Any] | None = None
         if auto_backup:
             try:
@@ -239,34 +240,98 @@ class BackupService:
             except BackupError:
                 auto_info = None  # 恢复前的自动备份失败不阻断恢复（备份记录已留痕）
         manifest = json.loads((backup_dir / MANIFEST_NAME).read_text(encoding="utf-8"))
-        # 替换用户配置目录
-        for name in ("templates", "rules", "dictionaries"):
-            src = backup_dir / name
-            dst = self.paths.data_dir / name
-            remove_tree(dst)
-            if src.exists():
-                shutil.copytree(src, dst)
+        data_dir = self.paths.data_dir
+        data_dir.mkdir(parents=True, exist_ok=True)
+        # 先完整复制到数据目录内的暂存区（同盘），确认无误后再切换；任何一步失败都回滚，原数据不受影响
+        staging = data_dir / ".restore_tmp"
+        rollback = data_dir / ".restore_rollback"
+        remove_tree(staging)
+        remove_tree(rollback)
+        try:
+            for name in ("templates", "rules", "dictionaries"):
+                src = backup_dir / name
+                dst = staging / name
+                if src.exists():
+                    shutil.copytree(src, dst)
+                else:
+                    dst.mkdir(parents=True, exist_ok=True)
+            src_originals = backup_dir / "originals"
+            dst_originals = staging / "originals"
+            if src_originals.exists():
+                shutil.copytree(src_originals, dst_originals, copy_function=self._copy_readonly)
             else:
-                dst.mkdir(parents=True, exist_ok=True)
-        # 替换原始文件
-        src_originals = backup_dir / "originals"
-        dst_originals = self.paths.originals_dir
-        remove_tree(dst_originals)
-        if src_originals.exists():
-            shutil.copytree(src_originals, dst_originals, copy_function=self._copy_readonly)
-        else:
-            dst_originals.mkdir(parents=True, exist_ok=True)
-        # 数据库：关闭连接后替换（先清掉 WAL/SHM，避免旧日志污染）
-        db_src = backup_dir / "db" / "chartproof.db"
-        self.repo.db.close_current()
-        self.repo.db.close_all()
-        db_dst = self.paths.db_path
-        db_dst.parent.mkdir(parents=True, exist_ok=True)
-        for suffix in ("", "-wal", "-shm"):
-            sidecar = Path(str(db_dst) + suffix)
-            if sidecar.exists():
-                sidecar.unlink()
-        shutil.copy2(db_src, db_dst)
+                dst_originals.mkdir(parents=True, exist_ok=True)
+            staged_db = staging / "db" / "chartproof.db"
+            staged_db.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(db_src, staged_db)
+            # 关闭数据库连接，让出文件句柄
+            self.repo.db.close_current()
+            self.repo.db.close_all()
+            db_dst = self.paths.db_path
+            db_dst.parent.mkdir(parents=True, exist_ok=True)
+            rollback.mkdir(parents=True, exist_ok=True)
+            tmp_db = db_dst.with_name(db_dst.name + ".restore-tmp")
+            moved_dirs: list[tuple[Path, Path | None]] = []
+            try:
+                for name in ("templates", "rules", "dictionaries", "originals"):
+                    dst = data_dir / name
+                    old = rollback / name
+                    had_old = dst.exists()
+                    if had_old:
+                        os.replace(dst, old)
+                    try:
+                        os.replace(staging / name, dst)
+                    except Exception:
+                        if had_old:
+                            os.replace(old, dst)
+                        raise
+                    moved_dirs.append((dst, old if had_old else None))
+                # 旧库与 WAL/SHM 先移到回滚区，再原子替换新库（避免旧日志污染或半写）
+                old_db = rollback / "chartproof.db"
+                if db_dst.exists():
+                    os.replace(db_dst, old_db)
+                for suffix in ("-wal", "-shm"):
+                    sidecar = Path(str(db_dst) + suffix)
+                    if sidecar.exists():
+                        os.replace(sidecar, rollback / (db_dst.name + suffix))
+                shutil.copy2(staged_db, tmp_db)
+                os.replace(tmp_db, db_dst)
+            except Exception:
+                # 尽量回滚到恢复前状态（恢复前自动备份也已留痕）
+                try:
+                    try:
+                        tmp_db.unlink(missing_ok=True)
+                    except OSError:
+                        pass
+                    old_db = rollback / "chartproof.db"
+                    if old_db.exists():
+                        try:
+                            db_dst.unlink(missing_ok=True)
+                        except OSError:
+                            pass
+                        os.replace(old_db, db_dst)
+                    for suffix in ("-wal", "-shm"):
+                        old_side = rollback / (db_dst.name + suffix)
+                        cur_side = Path(str(db_dst) + suffix)
+                        if cur_side.exists():
+                            cur_side.unlink()
+                        if old_side.exists():
+                            os.replace(old_side, cur_side)
+                    for dst, old in reversed(moved_dirs):
+                        if dst.exists():
+                            remove_tree(dst)
+                        if old is not None and old.exists():
+                            os.replace(old, dst)
+                except Exception:  # noqa: BLE001
+                    pass
+                raise
+        except BackupError:
+            raise
+        except Exception as exc:  # noqa: BLE001
+            raise BackupError(f"恢复失败（已尽量保持原数据不变）：{exc}") from exc
+        finally:
+            remove_tree(staging)
+            remove_tree(rollback)
         # 恢复前自动生成的备份集是在旧库之后创建的，恢复后把它的记录补回新库，便于在备份列表里找到
         if auto_info:
             self.repo.insert(
@@ -427,6 +492,7 @@ def migrate_data_dir(old_paths: AppPaths, new_dir: str | Path, *, operator: Oper
     from chartproof.db.connection import Database
 
     new_db = Database(new / "db" / "chartproof.db")
+    migrated = False
     try:
         if repo is not None:
             repo.db.backup_to(new / "db" / "chartproof.db")
@@ -434,10 +500,17 @@ def migrate_data_dir(old_paths: AppPaths, new_dir: str | Path, *, operator: Oper
             shutil.copy2(old_paths.db_path, new / "db" / "chartproof.db")
         if not new_db.integrity_ok():
             raise BackupError("新数据目录的数据库完整性检查未通过，迁移已中止")
+        migrated = True
     finally:
         new_db.close_all()
-    # 其他文件：原始文件、工作副本、用户配置、导出、AI 记录；备份目录与数据库文件不重复搬
-    skip = {"db", "backup"}
+        if not migrated:  # 校验失败时清理写到新目录的半成品数据库文件，避免留下坏库
+            for suffix in ("", "-wal", "-shm"):
+                try:
+                    Path(str(new / "db" / "chartproof.db") + suffix).unlink(missing_ok=True)
+                except OSError:
+                    pass
+    # 其他文件：原始文件、工作副本、用户配置、导出、AI 记录；备份目录、数据库与运行锁不重复搬
+    skip = {"db", "backup", ".chartproof.lock", ".restore_tmp", ".restore_rollback"}
     for child in old.iterdir():
         if child.name in skip:
             continue
