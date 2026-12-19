@@ -1,7 +1,7 @@
 {
   "product": "ChartProof 护理病例校对审核系统",
   "app_version": "0.1.0",
-  "build_time": "2026-12-19T17:10:19",
+  "build_time": "2026-12-20T01:12:15",
   "platform": "Windows x64",
   "build_tools": {
     "pyinstaller": "6.22.3",
@@ -25,18 +25,18 @@
   },
   "exe": {
     "file": "ChartProof.exe",
-    "size": 11449539,
+    "size": 11462465,
     "size_label": "10.9 MB",
-    "sha256": "00b03298a6fbbe9c44e8ee8c6f28dfdd16604ae6152d0e980f9864aad902ea73"
+    "sha256": "ec77f8686d626b01bb25db4b652ad97718642d38e5bb88e2cf10b396c1517ba7"
   },
   "installer": {
     "file": "ChartProof-Setup-0.1.0.exe",
     "location": "packaging/output/ChartProof-Setup-0.1.0.exe",
     "sha256_and_size": "见 packaging/output/SHA256SUMS.txt（安装包内的清单无法包含安装包自身的哈希）"
   },
-  "dist_size": 442683063,
-  "dist_size_label": "422.2 MB",
-  "dist_files": 533,
+  "dist_size": 442761225,
+  "dist_size_label": "422.3 MB",
+  "dist_files": 537,
   "included": {
     "rules": 75,
     "problem_types": 94,

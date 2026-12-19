@@ -164,15 +164,30 @@ class TemplateService:
                 "created_by": (existing or {}).get("created_by") or operator_name,
                 "created_at": (existing or {}).get("created_at") or now,
             }
+            old_fields: list[Any] = []
             if existing:
                 row["id"] = existing["id"]
                 self.repo.update("doc_template", existing["id"], row, conn=conn)
                 tid = existing["id"]
-                conn.execute("DELETE FROM template_field WHERE template_id = ?", (tid,))
+                old_fields = conn.execute("SELECT id, field_code FROM template_field WHERE template_id = ?", (tid,)).fetchall()
             else:
                 tid = self.repo.insert("doc_template", row, conn=conn)
+            # 按字段编码原地更新，保留 template_field.id —— field_value.template_field_id 有外键引用，
+            # 直接整表删了重建会导致再次启动时 FOREIGN KEY constraint failed（且会丢失已有字段的关联）。
+            old_by_code = {r["field_code"]: r["id"] for r in old_fields}
+            kept_ids: set[int] = set()
             for order, fld in enumerate(sorted(template.fields, key=lambda f: f.sort_order)):
-                self.repo.insert("template_field", self._field_row(tid, fld, order), conn=conn)
+                field_row = self._field_row(tid, fld, order)
+                old_id = old_by_code.get(fld.field_code)
+                if old_id is not None and old_id not in kept_ids:
+                    self.repo.update("template_field", int(old_id), field_row, conn=conn)
+                    kept_ids.add(int(old_id))
+                else:
+                    self.repo.insert("template_field", field_row, conn=conn)
+            for old in old_fields:
+                if int(old["id"]) not in kept_ids:
+                    conn.execute("UPDATE field_value SET template_field_id = NULL WHERE template_field_id = ?", (int(old["id"]),))
+                    conn.execute("DELETE FROM template_field WHERE id = ?", (int(old["id"]),))
         if user_modified:
             self.write_file(self.get(tid), template_id=tid)
         self.audit.record(

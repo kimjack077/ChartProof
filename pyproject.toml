@@ -34,6 +34,7 @@ dev = [
 
 [project.scripts]
 chartproof = "chartproof.launch:main"
+chartproof-web = "chartproof.web.server:main"
 
 [tool.setuptools.packages.find]
 where = ["src"]
@@ -46,6 +47,7 @@ chartproof = [
     "presets/*.json",
     "presets/templates/*.json",
 ]
+"chartproof.web" = ["static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

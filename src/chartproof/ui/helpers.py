@@ -17,6 +17,18 @@ CONCLUSION_COLORS = {
 SEVERITY_COLORS = {"严重": "#b42318", "警告": "#b54708", "提示": "#175cd3"}
 STATUS_COLORS = {"pending": "#b54708", "done": "#067647", "ignored": "#667085", "ok": "#067647", "issue_found": "#b42318", "na": "#667085", "unchecked": "#667085"}
 RULE_STATUS_LABELS = {"hit": "命中", "miss": "未命中", "skipped": "跳过", "needs_review": "待复核", "hint": "提示", "manual_only": "仅人工检查", "error": "执行失败"}
+PRIMARY_BUTTON_STYLE = (
+    "QPushButton { background: #0f766e; color: white; border: none; border-radius: 4px; padding: 5px 12px; font-weight: 600; }"
+    "QPushButton:hover { background: #115e59; }"
+    "QPushButton:disabled { background: #98a2b3; color: #f2f4f7; }"
+)
+
+
+def primary_button(button: Any) -> Any:
+    """主操作按钮统一样式（青绿色实心），帮助用户一眼找到下一步。"""
+    button.setStyleSheet(PRIMARY_BUTTON_STYLE)
+    button.setCursor(Qt.CursorShape.PointingHandCursor)
+    return button
 
 
 def make_table(headers: list[str], *, multi: bool = False, parent: QWidget | None = None) -> QTableWidget:
@@ -109,6 +121,7 @@ __all__ = [
     "STATUS_COLORS",
     "add_row",
     "confirm",
+    "primary_button",
     "current_data",
     "fill_table",
     "info",

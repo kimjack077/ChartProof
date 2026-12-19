@@ -212,6 +212,40 @@ def test_auto_operator_without_login(ctx):
     assert ctx.operator.name == "张护士"
 
 
+def test_main_window_welcome_and_guide_when_no_cases(ctx, qtbot):
+    """没有患者组时显示“三步开始使用”欢迎页与流程引导条，不弹登录/操作人对话框。"""
+    from chartproof.ui.main_window import MainWindow
+
+    window = MainWindow(ctx)
+    qtbot.addWidget(window)
+    window.show()
+    qtbot.wait(20)
+    assert window.stack.currentWidget() is window.welcome
+    assert "① 导入文书" in window.guide_label.text() and "开始校对" in window.guide_label.text()
+    assert window.btn_welcome_demo.text().startswith("载入演示病例")
+    window.close()
+
+
+@needs_cn_font
+def test_reopen_data_dir_after_proofread_keeps_template_fields(ctx, tmp_path):
+    """同一数据目录再次启动（桌面版重开 / 网页版 PDF 导出子进程）不再触发模板字段外键失败。"""
+    case_id, _card_dir, _card = _seed_case(ctx, tmp_path, which="defects")
+    ctx.proofreader.proofread_case(case_id, operator=OP)
+    before = [r["id"] for r in ctx.repo.list("template_field", "1=1", order="id")]
+    refs = [r["template_field_id"] for r in ctx.repo.list("field_value", "template_field_id IS NOT NULL", order="id")]
+    assert before and refs
+    ctx.close()
+    reopened = AppContext(ctx.paths)
+    try:
+        after = {r["id"] for r in reopened.repo.list("template_field", "1=1")}
+        assert after == set(before)
+        assert all(ref in after for ref in refs)
+        assert reopened.repo.get("case_group", case_id) is not None
+        assert reopened.repo.count("field_value", "document_id IN (SELECT id FROM document WHERE case_id = ?) AND template_field_id IS NOT NULL", (case_id,)) > 0
+    finally:
+        reopened.close()
+
+
 def test_operator_dialog_and_manage_dialogs(ctx, qtbot):
     from chartproof.ui.manage_windows import (
         AiCallsDialog,

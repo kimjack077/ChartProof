@@ -89,7 +89,7 @@
   "roster_total": 0,
   "problem_types": 94,
   "db_size": "4.0 KB",
-  "generated_at": "2026-12-19T17:09:15",
+  "generated_at": "2026-12-20T01:09:54",
   "install_requirements": "Windows 10/11 64 位；Python 3.11（安装包已随带运行时）；默认离线；OCR 模型随包（RapidOCR 自带的 PP-OCR 模型）",
   "ocr_models": [
     {
@@ -373,6 +373,10 @@
       "sha256": "2d98d2cf51608d101bc4049c9ec1c77aa41ec468a38746f2eb8c3ee5c8fd794e"
     },
     {
+      "file": "src/chartproof/services/demo.py",
+      "sha256": "366e5a861199b6ca4cd6517ef035ce44fc61922a7d54708c0344dc10ea31f66f"
+    },
+    {
       "file": "src/chartproof/services/dictionaries.py",
       "sha256": "a43df730d55edb4ed074135be4dce53d5f7cadff5882b64c0d6ce0f37733223c"
     },
@@ -414,7 +418,7 @@
     },
     {
       "file": "src/chartproof/services/templates.py",
-      "sha256": "768dbd17b2795b3a68c242c03c17bb421c567c7ac8e2260b077969758ebba32f"
+      "sha256": "cb9a0f13da5a801846012d71a46d1b782712e6427e2733cecf30eef84276518e"
     },
     {
       "file": "src/chartproof/simdocs/__init__.py",
@@ -422,7 +426,7 @@
     },
     {
       "file": "src/chartproof/simdocs/docs.py",
-      "sha256": "680acfbfa109ac730c1dec6e4158da3ac278c41882b15411816dbdf5682e206d"
+      "sha256": "88ec3e695848e67ba36d01c64f36f63e7a86e55ae65cb4d8a0a33eb784b76f94"
     },
     {
       "file": "src/chartproof/simdocs/layout.py",
@@ -438,7 +442,7 @@
     },
     {
       "file": "src/chartproof/ui/helpers.py",
-      "sha256": "a39e3f1307bc601da45b4fcd3fe8b1c3aeec39656fc0e31924b2190cc7ed3c71"
+      "sha256": "918a7701a84339f4b4bcd3fe82e083f608915834df505e67c9339283eeda3d85"
     },
     {
       "file": "src/chartproof/ui/ledger_window.py",
@@ -446,7 +450,7 @@
     },
     {
       "file": "src/chartproof/ui/main_window.py",
-      "sha256": "c0b4906af293c1af803e1039ad4c02148f53d9eddba67bdbbc63ae5ceee11581"
+      "sha256": "0efe042d6beccfd60507273970f56a493e9e57b9e8aef0269999bdcd616b6077"
     },
     {
       "file": "src/chartproof/ui/manage_windows.py",
@@ -470,7 +474,7 @@
     },
     {
       "file": "src/chartproof/ui/workbench.py",
-      "sha256": "fc698ae6ed33893ecc86d7d1cc3d204e40d0abb9b444e3eb2f4cf433a5cc6d5b"
+      "sha256": "a4075aceb8addb287eb8fbc113e866f23369810e00526949e035963bb10e684b"
     },
     {
       "file": "src/chartproof/util.py",
@@ -479,6 +483,22 @@
     {
       "file": "src/chartproof/version.py",
       "sha256": "c62e1074eaca257c212b2e57ae824a614daf296968bb8b904ea6e8e596dc09b1"
+    },
+    {
+      "file": "src/chartproof/web/__init__.py",
+      "sha256": "ce69ec361900bcc839ea7798bfabb2e91eb11fe6029d45d2dca1e572cf58f9b7"
+    },
+    {
+      "file": "src/chartproof/web/__main__.py",
+      "sha256": "9913bfd3021fc6f8a3d4997cf1e193e75b890e0d48a5193645d8a3eaa702d9ee"
+    },
+    {
+      "file": "src/chartproof/web/pdf_export.py",
+      "sha256": "2eeee1313d64b879ee17bceb30eb6d071b4d8a385d80b0d368a6cd2fb0b1c06f"
+    },
+    {
+      "file": "src/chartproof/web/server.py",
+      "sha256": "1b3193bc593131432db68671367e506313072e87eca799c30bf28f202df4e284"
     }
   ],
   "build_tools": {

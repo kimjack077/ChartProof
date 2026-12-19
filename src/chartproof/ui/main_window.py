@@ -5,8 +5,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer, QUrl
-from PySide6.QtGui import QAction, QDesktopServices, QIcon
+from PySide6.QtCore import Qt, QThread, QTimer, QUrl, Signal
+from PySide6.QtGui import QAction, QDesktopServices, QIcon, QPixmap
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -15,6 +15,7 @@ from PySide6.QtWidgets import (
     QDialogButtonBox,
     QFileDialog,
     QFormLayout,
+    QFrame,
     QGroupBox,
     QHBoxLayout,
     QLabel,
@@ -22,19 +23,33 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QProgressDialog,
     QPushButton,
     QSplitter,
+    QStackedWidget,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
 
 from chartproof.config import app_icon_path
 from chartproof.services.audit import PRINT, PROOFREAD
+from chartproof.services.demo import load_demo_case
 from chartproof.services.exports import KIND_TITLES, ExportService
-from chartproof.ui.helpers import CONCLUSION_COLORS, confirm, current_data, fill_table, info, make_table, selected_data, warn
+from chartproof.ui.helpers import (
+    CONCLUSION_COLORS,
+    confirm,
+    current_data,
+    fill_table,
+    info,
+    make_table,
+    primary_button,
+    selected_data,
+    warn,
+)
 from chartproof.ui.printing import print_lists
 from chartproof.ui.workbench import CaseInfoDialog, Workbench
 from chartproof.version import version_text
@@ -167,6 +182,31 @@ class SplitCaseDialog(QDialog):
         return out
 
 
+class DemoThread(QThread):
+    """后台生成并校对演示病例，避免界面卡顿。"""
+
+    loaded = Signal(dict)
+    failed = Signal(str)
+
+    def __init__(self, ctx: Any, operator: Any, parent: QWidget | None = None):
+        super().__init__(parent)
+        self.ctx = ctx
+        self.operator = operator
+
+    def run(self) -> None:
+        try:
+            result = load_demo_case(self.ctx, operator=self.operator)
+        except Exception as exc:  # noqa: BLE001
+            self.failed.emit(str(exc))
+        else:
+            self.loaded.emit(result)
+        finally:
+            try:
+                self.ctx.db.close_current()
+            except Exception:  # noqa: BLE001
+                pass
+
+
 class MainWindow(QMainWindow):
     def __init__(self, ctx: Any, parent: QWidget | None = None):
         super().__init__(parent)
@@ -177,6 +217,7 @@ class MainWindow(QMainWindow):
         self._batch_tasks: set[int] = set()
         self._batch_total = 0
         self._updating = False
+        self._demo_thread: DemoThread | None = None
         self.setWindowTitle("护理病例校对审核系统（ChartProof）")
         icon = app_icon_path()
         if icon.exists():
@@ -185,6 +226,8 @@ class MainWindow(QMainWindow):
         self.setMinimumSize(1100, 700)
         self._build_ui()
         self._build_menus()
+        self.workbench.request_import.connect(self.import_files_interactive)
+        self.workbench.case_updated.connect(self._update_guide)
         self._batch_timer = QTimer(self)
         self._batch_timer.setInterval(300)
         self._batch_timer.timeout.connect(self._poll_batch)
@@ -199,13 +242,27 @@ class MainWindow(QMainWindow):
         self.act_new = QAction("新建患者组", self)
         self.act_import = QAction("导入文件…", self)
         self.act_import_dir = QAction("导入文件夹…", self)
+        self.act_demo = QAction("载入演示病例（模拟数据）", self)
         self.act_proofread = QAction("校对选中", self)
         self.act_print = QAction("打印清单…", self)
         self.act_pdf = QAction("导出 PDF…", self)
         self.act_struct = QAction("导出结构化结果…", self)
         self.act_refresh = QAction("刷新", self)
-        for act in (self.act_new, self.act_import, self.act_import_dir, self.act_proofread, self.act_print, self.act_pdf, self.act_struct, self.act_refresh):
+        for act in (self.act_new, self.act_import, self.act_proofread, self.act_print):
             toolbar.addAction(act)
+        self.btn_toolbar_more = QToolButton()
+        self.btn_toolbar_more.setText("更多 ▾")
+        self.btn_toolbar_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        toolbar_more = QMenu(self.btn_toolbar_more)
+        toolbar_more.addAction(self.act_demo)
+        toolbar_more.addSeparator()
+        toolbar_more.addAction(self.act_import_dir)
+        toolbar_more.addAction(self.act_pdf)
+        toolbar_more.addAction(self.act_struct)
+        toolbar_more.addSeparator()
+        toolbar_more.addAction(self.act_refresh)
+        self.btn_toolbar_more.setMenu(toolbar_more)
+        toolbar.addWidget(self.btn_toolbar_more)
         toolbar.addSeparator()
         spacer = QWidget()
         spacer.setSizePolicy(spacer.sizePolicy().horizontalPolicy().Expanding, spacer.sizePolicy().verticalPolicy())
@@ -219,14 +276,21 @@ class MainWindow(QMainWindow):
         self.act_new.triggered.connect(self.new_case_interactive)
         self.act_import.triggered.connect(self.import_files_interactive)
         self.act_import_dir.triggered.connect(self.import_folder_interactive)
+        self.act_demo.triggered.connect(self.load_demo_interactive)
         self.act_proofread.triggered.connect(self.proofread_selected)
         self.act_print.triggered.connect(self.print_selected_preview)
         self.act_pdf.triggered.connect(self.export_pdf_selected)
         self.act_struct.triggered.connect(self.export_structured_selected)
         self.act_refresh.triggered.connect(lambda: self.refresh_cases(select_case_id=self.current_case_id))
 
-        splitter = QSplitter(Qt.Orientation.Horizontal, self)
-        self.setCentralWidget(splitter)
+        central = QWidget()
+        central_layout = QVBoxLayout(central)
+        central_layout.setContentsMargins(0, 0, 0, 0)
+        central_layout.setSpacing(0)
+        central_layout.addWidget(self._build_guide_bar())
+        splitter = QSplitter(Qt.Orientation.Horizontal, central)
+        central_layout.addWidget(splitter, 1)
+        self.setCentralWidget(central)
 
         # 左：患者组列表与筛选
         left = QWidget()
@@ -270,9 +334,13 @@ class MainWindow(QMainWindow):
         ll.addLayout(btn_row)
         splitter.addWidget(left)
 
-        # 右：病例工作台
+        # 右：病例工作台（无患者组时显示“三步开始使用”欢迎页）
         self.workbench = Workbench(self.ctx, self)
-        splitter.addWidget(self.workbench)
+        self.welcome = self._build_welcome()
+        self.stack = QStackedWidget()
+        self.stack.addWidget(self.workbench)
+        self.stack.addWidget(self.welcome)
+        splitter.addWidget(self.stack)
         splitter.setSizes([380, 1000])
         self.statusBar().showMessage("就绪")
 
@@ -285,6 +353,166 @@ class MainWindow(QMainWindow):
         self.btn_left_import.clicked.connect(self.import_files_interactive)
         self.btn_left_void.clicked.connect(self.void_selected_cases)
 
+    def _build_guide_bar(self) -> QWidget:
+        bar = QFrame()
+        bar.setObjectName("guideBar")
+        bar.setStyleSheet("QFrame#guideBar { background: #f0fdfa; border-bottom: 1px solid #ccfbf1; }")
+        layout = QHBoxLayout(bar)
+        layout.setContentsMargins(10, 5, 10, 5)
+        self.guide_label = QLabel("")
+        self.guide_label.setWordWrap(True)
+        self.guide_label.setTextFormat(Qt.TextFormat.RichText)
+        layout.addWidget(self.guide_label, 1)
+        btn = QPushButton("新手引导")
+        btn.setCursor(Qt.CursorShape.PointingHandCursor)
+        btn.clicked.connect(self.show_quick_guide)
+        layout.addWidget(btn)
+        return bar
+
+    def _build_welcome(self) -> QWidget:
+        page = QWidget()
+        outer = QVBoxLayout(page)
+        outer.setContentsMargins(24, 24, 24, 24)
+        card = QFrame()
+        card.setObjectName("welcomeCard")
+        card.setStyleSheet("QFrame#welcomeCard { background: white; border: 1px solid #d0d5dd; border-radius: 10px; }")
+        card.setMaximumWidth(880)
+        cl = QVBoxLayout(card)
+        cl.setContentsMargins(28, 24, 28, 24)
+        cl.setSpacing(10)
+        icon_path = app_icon_path()
+        if icon_path.exists():
+            icon = QLabel()
+            icon.setPixmap(QPixmap(str(icon_path)).scaled(48, 48, Qt.AspectRatioMode.KeepAspectRatio, Qt.TransformationMode.SmoothTransformation))
+            cl.addWidget(icon)
+        title = QLabel("三步开始使用 · 打开即用，无需登录")
+        title.setStyleSheet("font-size: 18px; font-weight: 700; color: #0f172a;")
+        sub = QLabel("把 HIS 导出的 PDF 或手机拍的护理文书照片交给系统：自动识别文字、执行本地规则，列出需要修改的问题和需要人工核对的事项。")
+        sub.setWordWrap(True)
+        sub.setStyleSheet("color: #475467;")
+        cl.addWidget(title)
+        cl.addWidget(sub)
+        steps = QHBoxLayout()
+        steps.setSpacing(12)
+        for num, head, body in (
+            ("1", "新建 / 导入", "新建患者组并导入 PDF 或照片；也可以把文件直接拖进窗口。"),
+            ("2", "一键校对", "点击“开始校对”，系统在本地完成识别、字段提取与规则检查。"),
+            ("3", "处理与打印", "点击问题可定位原页；处理后打印清单，回 HIS 修改后标记已处理。"),
+        ):
+            box = QFrame()
+            box.setObjectName("stepBox")
+            box.setStyleSheet("QFrame#stepBox { background: #f8fafc; border: 1px solid #e4e7ec; border-radius: 8px; }")
+            bl = QVBoxLayout(box)
+            bl.setContentsMargins(12, 10, 12, 10)
+            h = QLabel(f"{num}　{head}")
+            h.setStyleSheet("font-weight: 700; color: #0f766e;")
+            b = QLabel(body)
+            b.setWordWrap(True)
+            b.setStyleSheet("color: #475467;")
+            bl.addWidget(h)
+            bl.addWidget(b)
+            steps.addWidget(box)
+        cl.addLayout(steps)
+        btns = QHBoxLayout()
+        self.btn_welcome_demo = primary_button(QPushButton("载入演示病例（模拟数据）"))
+        self.btn_welcome_new = QPushButton("新建患者组")
+        self.btn_welcome_import = QPushButton("导入文件…")
+        self.btn_welcome_demo.clicked.connect(self.load_demo_interactive)
+        self.btn_welcome_new.clicked.connect(self.new_case_interactive)
+        self.btn_welcome_import.clicked.connect(self.import_files_interactive)
+        btns.addWidget(self.btn_welcome_demo)
+        btns.addWidget(self.btn_welcome_new)
+        btns.addWidget(self.btn_welcome_import)
+        btns.addStretch(1)
+        cl.addLayout(btns)
+        foot = QLabel(f"数据目录：{self.ctx.paths.data_dir}　｜　默认离线，不发起任何网络请求　｜　所有数据仅保存在本机")
+        foot.setWordWrap(True)
+        foot.setStyleSheet("color: #667085; font-size: 11px;")
+        cl.addWidget(foot)
+        outer.addStretch(1)
+        outer.addWidget(card, 0, Qt.AlignmentFlag.AlignHCenter)
+        outer.addStretch(2)
+        return page
+
+    def load_demo_interactive(self) -> None:
+        if self._demo_thread is not None and self._demo_thread.isRunning():
+            info(self, "演示病例正在载入，请稍候…")
+            return
+        progress = QProgressDialog("正在生成并校对演示病例（模拟数据，约需十余秒）…", "", 0, 0, self)
+        progress.setWindowTitle("载入演示病例")
+        progress.setCancelButton(None)
+        progress.setWindowModality(Qt.WindowModality.WindowModal)
+        progress.setMinimumDuration(0)
+        progress.show()
+        QApplication.processEvents()
+        thread = DemoThread(self.ctx, self.ctx.operator, self)
+        self._demo_thread = thread
+
+        def done(result: dict[str, Any]) -> None:
+            progress.close()
+            self._demo_thread = None
+            self.refresh_cases(select_case_id=int(result["case_id"]))
+            self.statusBar().showMessage(
+                f"已载入演示病例 {result.get('case_code', '')}：{result.get('documents', 0)} 份文书，{result.get('issues', 0)} 条待处理问题（模拟数据，可随时作废）",
+                8000,
+            )
+
+        def failed(message: str) -> None:
+            progress.close()
+            self._demo_thread = None
+            warn(self, f"载入演示病例失败：{message}")
+
+        thread.loaded.connect(done)
+        thread.failed.connect(failed)
+        thread.finished.connect(thread.deleteLater)
+        thread.start()
+
+    def show_quick_guide(self) -> None:
+        QMessageBox.information(
+            self,
+            "新手引导",
+            "四步完成一次护理文书校对：\n\n"
+            "① 新建患者组并导入 HIS 导出的 PDF 或照片（也可以把文件直接拖进窗口）\n"
+            "② 点击“开始校对”，系统在本地识别文字并执行规则\n"
+            "③ 点击问题清单中的一行可定位原页；处理完成后标记“已处理”或“无需处理”\n"
+            "④ 打印/导出清单，回 HIS 修改后选中文书点“标记已在 HIS 修改”\n\n"
+            "说明：打开即用、无需登录；默认离线，不发起任何网络请求；\n“未发现已配置规则问题”不等同于绝对合格。",
+        )
+
+    def _update_guide(self) -> None:
+        steps = ["① 导入文书", "② 开始校对", "③ 处理问题与复核", "④ 打印清单 / 标记已在 HIS 修改"]
+        current = 1
+        note = "先新建患者组并导入 PDF / 照片；也可以点“载入演示病例”先体验一遍完整流程。"
+        if self.current_case_id is not None:
+            case = self.ctx.cases.get(self.current_case_id)
+            if case:
+                stats = case.get("stats") or {}
+                docs = int(stats.get("documents") or 0)
+                conclusion = stats.get("conclusion") or "未校对"
+                issues = stats.get("issues") or {}
+                reviews = stats.get("reviews") or {}
+                pending_issues = int(issues.get("pending") or 0)
+                pending_reviews = int(reviews.get("pending") or 0)
+                if docs == 0:
+                    current = 1
+                    note = "点击上方“导入文件…”，或把 PDF / 照片直接拖进窗口。"
+                elif conclusion == "未校对":
+                    current = 2
+                    note = "点击“开始校对”，系统会自动识别文字并执行本地规则。"
+                elif pending_issues or pending_reviews:
+                    current = 3
+                    note = f"还有待处理问题 {pending_issues} 条、待复核 {pending_reviews} 条；点击清单一行可定位原页。"
+                else:
+                    current = 4
+                    note = "可打印或导出清单；回 HIS 修改后，选中文书点“标记已在 HIS 修改”。"
+        spans = []
+        for index, text in enumerate(steps, start=1):
+            if index == current:
+                spans.append(f"<span style='color:#0f766e; font-weight:700;'>{text}</span>")
+            else:
+                spans.append(f"<span style='color:#98a2b3;'>{text}</span>")
+        self.guide_label.setText("　→　".join(spans) + f"　　<span style='color:#344054;'>{note}</span>")
+
     def _build_menus(self) -> None:
         bar = self.menuBar()
         current = {}
@@ -293,6 +521,7 @@ class MainWindow(QMainWindow):
             ("新建患者组…", "Ctrl+N", self.new_case_interactive),
             ("导入文件…", "Ctrl+I", self.import_files_interactive),
             ("导入文件夹…", "Ctrl+Shift+I", self.import_folder_interactive),
+            ("载入演示病例（模拟数据）", "", self.load_demo_interactive),
         ):
             act = QAction(text, self)
             if shortcut:
@@ -308,21 +537,23 @@ class MainWindow(QMainWindow):
         entries = [
             ("规则台账…", "ledger"),
             ("模板与字段管理…", "templates"),
-            ("文书类型管理…", "doc_types"),
-            ("词典管理…", "dictionaries"),
-            ("人员名册…", "roster"),
             ("合并选中的患者组", "merge"),
             ("拆分当前患者组…", "split"),
             ("备份与恢复…", "backup"),
             ("回收站与清理…", "recycle"),
+            ("任务队列…", "tasks"),
             ("操作日志…", "logs"),
             ("模型调用记录…", "ai_calls"),
-            ("任务队列…", "tasks"),
         ]
         for text, key in entries:
             act = QAction(text, self)
             act.triggered.connect(lambda _checked=False, k=key: self._open_manage(k))
             manage_menu.addAction(act)
+        base_menu = manage_menu.addMenu("基础数据 ▾")
+        for text, key in (("文书类型管理…", "doc_types"), ("词典管理…", "dictionaries"), ("人员名册…", "roster")):
+            act = QAction(text, self)
+            act.triggered.connect(lambda _checked=False, k=key: self._open_manage(k))
+            base_menu.addAction(act)
         current["manage"] = manage_menu
 
         settings_menu = bar.addMenu("设置")
@@ -332,10 +563,13 @@ class MainWindow(QMainWindow):
             settings_menu.addAction(act)
 
         help_menu = bar.addMenu("帮助")
+        quick_guide_act = QAction("新手引导", self)
+        quick_guide_act.triggered.connect(self.show_quick_guide)
         guide_act = QAction("使用说明", self)
         guide_act.triggered.connect(self.open_guide)
         about_act = QAction("关于 / 版本信息", self)
         about_act.triggered.connect(self.show_about)
+        help_menu.addAction(quick_guide_act)
         help_menu.addAction(guide_act)
         help_menu.addAction(about_act)
 
@@ -394,16 +628,25 @@ class MainWindow(QMainWindow):
         finally:
             self._updating = False
         self._sync_workbench(target if target is not None else self.current_case_id)
-        self.cases_summary.setText(f"共 {len(cases)} 个患者组；可按结论、分娩方式筛选，按住 Ctrl/Shift 可多选后批量打印或校对。")
+        if cases:
+            self.cases_summary.setText(f"共 {len(cases)} 个患者组（已选 {len(selected_data(self.cases_table))} 个）；可按结论、分娩方式筛选，按住 Ctrl/Shift 可多选后批量打印或校对。")
+        else:
+            total = self.ctx.repo.count("case_group", "is_void = 0")
+            self.cases_summary.setText("没有符合筛选条件的患者组。" if total else "还没有患者组：点击“新建患者组”或“导入文件…”开始，也可以先载入演示病例体验。")
 
     def _sync_workbench(self, case_id: int | None) -> None:
+        has_any = self.ctx.repo.count("case_group", "is_void = 0") > 0
         if case_id is None:
             self.workbench.set_case(None)
+            self.stack.setCurrentWidget(self.workbench if has_any else self.welcome)
+            self._update_guide()
             return
+        self.stack.setCurrentWidget(self.workbench)
         if self.workbench.case_id != case_id:
             self.workbench.set_case(case_id)
         else:
             self.workbench.refresh_all(keep_page=self.workbench.page_index)
+        self._update_guide()
 
     def _on_case_selection(self) -> None:
         if self._updating:
@@ -794,6 +1037,8 @@ class MainWindow(QMainWindow):
         QMessageBox.information(self, "关于 / 版本信息", version_text(self.ctx))
 
     def closeEvent(self, event: Any) -> None:
+        if self._demo_thread is not None and self._demo_thread.isRunning():
+            self._demo_thread.wait(30000)
         if self._batch_tasks:
             if not confirm(self, "还有批量校对任务在进行，确定退出吗？退出后未完成的页不会保留。", "退出确认"):
                 event.ignore()

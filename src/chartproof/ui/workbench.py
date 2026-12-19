@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from PySide6.QtCore import Qt, QTimer
+from PySide6.QtCore import Qt, QTimer, Signal
 from PySide6.QtWidgets import (
     QApplication,
     QCheckBox,
@@ -48,6 +48,7 @@ from chartproof.ui.helpers import (
     fill_table,
     info,
     make_table,
+    primary_button,
     selected_data,
     warn,
 )
@@ -297,6 +298,9 @@ class ManualIssueDialog(QDialog):
 
 # ---------------------------------------------------------------------- 工作台
 class Workbench(QWidget):
+    case_updated = Signal()
+    request_import = Signal()
+
     def __init__(self, ctx: Any, parent: QWidget | None = None):
         super().__init__(parent)
         self.ctx = ctx
@@ -323,7 +327,7 @@ class Workbench(QWidget):
         root.setContentsMargins(6, 6, 6, 6)
         root.setSpacing(4)
 
-        # 顶部：患者组信息与结论
+        # 顶部：患者组信息与结论（只保留主操作；其余收进“更多”菜单）
         header = QHBoxLayout()
         self.title_label = QLabel("请选择左侧的患者组")
         self.title_label.setStyleSheet("font-size: 14px; font-weight: 600;")
@@ -336,13 +340,22 @@ class Workbench(QWidget):
         header.addWidget(self.conclusion_label)
         header.addSpacing(12)
         header.addWidget(self.stats_label, 1)
-        self.btn_case_info = QPushButton("患者信息")
-        self.btn_profile = QPushButton("病例概况")
-        self.btn_proofread_case = QPushButton("校对整组")
+        self.btn_proofread_case = primary_button(QPushButton("开始校对"))
         self.btn_proofread_doc = QPushButton("校对当前文书")
-        self.btn_rerun = QPushButton("重跑本地规则")
         self.btn_his = QPushButton("标记已在 HIS 修改")
-        for btn in (self.btn_case_info, self.btn_profile, self.btn_proofread_case, self.btn_proofread_doc, self.btn_rerun, self.btn_his):
+        self.btn_more = QToolButton()
+        self.btn_more.setText("更多 ▾")
+        self.btn_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        more_menu = QMenu(self.btn_more)
+        self.btn_import_doc = more_menu.addAction("导入文书…")
+        more_menu.addSeparator()
+        self.btn_case_info = more_menu.addAction("患者信息…")
+        self.btn_profile = more_menu.addAction("病例概况…")
+        self.btn_identities = more_menu.addAction("其他身份（母婴/新生儿）…")
+        more_menu.addSeparator()
+        self.btn_rerun = more_menu.addAction("重跑本地规则（不重新识别）")
+        self.btn_more.setMenu(more_menu)
+        for btn in (self.btn_proofread_case, self.btn_proofread_doc, self.btn_his, self.btn_more):
             btn.setCursor(Qt.CursorShape.PointingHandCursor)
             header.addWidget(btn)
         root.addLayout(header)
@@ -462,15 +475,21 @@ class Workbench(QWidget):
         self.btn_next_page = QPushButton("下一页")
         self.page_combo = QComboBox()
         self.page_label = QLabel("—")
-        self.btn_zoom_out = QPushButton("缩小")
-        self.btn_zoom_in = QPushButton("放大")
         self.btn_fit = QPushButton("适应")
-        self.btn_rotate_view = QPushButton("旋转视图")
-        self.btn_ai_vision = QPushButton("AI 多模态识别")
-        self.btn_ai_vision.setToolTip("可选功能：大模型辅助开启并配置多模态模型后，对当前页做 AI 辅助识别（结果标为 AI 来源，须人工核对）")
         self.chk_overlay = QCheckBox("显示文字块")
         self.chk_overlay.setChecked(True)
-        for w in (self.btn_prev_page, self.page_combo, self.btn_next_page, self.page_label, self.btn_zoom_out, self.btn_zoom_in, self.btn_fit, self.btn_rotate_view, self.btn_ai_vision, self.chk_overlay):
+        self.btn_view_more = QToolButton()
+        self.btn_view_more.setText("视图 ▾")
+        self.btn_view_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        view_menu = QMenu(self.btn_view_more)
+        self.btn_zoom_in = view_menu.addAction("放大")
+        self.btn_zoom_out = view_menu.addAction("缩小")
+        self.btn_rotate_view = view_menu.addAction("旋转视图 90°")
+        view_menu.addSeparator()
+        self.btn_ai_vision = view_menu.addAction("AI 多模态识别当前页")
+        self.btn_ai_vision.setToolTip("可选功能：大模型辅助开启并配置多模态模型后，对当前页做 AI 辅助识别（结果标为 AI 来源，须人工核对）")
+        self.btn_view_more.setMenu(view_menu)
+        for w in (self.btn_prev_page, self.page_combo, self.btn_next_page, self.page_label, self.btn_fit, self.chk_overlay, self.btn_view_more):
             preview_bar.addWidget(w)
         preview_bar.addStretch(1)
         center_layout.addLayout(preview_bar)
@@ -501,10 +520,23 @@ class Workbench(QWidget):
         center_layout.addWidget(block_box)
         splitter.addWidget(center)
 
-        # ---------------- 右：清单与记录
+        # ---------------- 右：清单与记录（首屏只显示问题/复核/人工检查，其余收进“更多视图”）
         right = QWidget()
         right_layout = QVBoxLayout(right)
         right_layout.setContentsMargins(0, 0, 0, 0)
+        right_head = QHBoxLayout()
+        right_head.setContentsMargins(4, 0, 4, 0)
+        right_hint = QLabel("点击清单中的一行可在原页定位")
+        right_hint.setStyleSheet("color: #667085; font-size: 11px;")
+        right_head.addWidget(right_hint)
+        right_head.addStretch(1)
+        self.btn_right_more = QToolButton()
+        self.btn_right_more.setText("更多视图 ▾")
+        self.btn_right_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        self.right_more_menu = QMenu(self.btn_right_more)
+        self.btn_right_more.setMenu(self.right_more_menu)
+        right_head.addWidget(self.btn_right_more)
+        right_layout.addLayout(right_head)
         self.right_tabs = QTabWidget()
         right_layout.addWidget(self.right_tabs)
 
@@ -539,14 +571,21 @@ class Workbench(QWidget):
             self.issues_table.setColumnWidth(col, width)
         il.addWidget(self.issues_table, 1)
         ib = QHBoxLayout()
-        self.btn_issue_done = QPushButton("标记已处理")
+        self.btn_issue_done = primary_button(QPushButton("标记已处理"))
         self.btn_issue_ignored = QPushButton("无需处理（误报）")
-        self.btn_issue_reopen = QPushButton("重新打开")
-        self.btn_issue_remark = QPushButton("备注…")
-        self.btn_issue_copy = QPushButton("复制原文")
-        self.btn_issue_add = QPushButton("人工新增…")
-        for btn in (self.btn_issue_done, self.btn_issue_ignored, self.btn_issue_reopen, self.btn_issue_remark, self.btn_issue_copy, self.btn_issue_add):
+        self.btn_issue_more = QToolButton()
+        self.btn_issue_more.setText("更多 ▾")
+        self.btn_issue_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        issue_menu = QMenu(self.btn_issue_more)
+        self.btn_issue_reopen = issue_menu.addAction("重新打开")
+        self.btn_issue_remark = issue_menu.addAction("备注…")
+        self.btn_issue_copy = issue_menu.addAction("复制原文")
+        issue_menu.addSeparator()
+        self.btn_issue_add = issue_menu.addAction("人工新增问题…")
+        self.btn_issue_more.setMenu(issue_menu)
+        for btn in (self.btn_issue_done, self.btn_issue_ignored, self.btn_issue_more):
             ib.addWidget(btn)
+        ib.addStretch(1)
         il.addLayout(ib)
         self.right_tabs.addTab(issues_tab, "问题清单")
 
@@ -569,12 +608,18 @@ class Workbench(QWidget):
             self.reviews_table.setColumnWidth(col, width)
         rl.addWidget(self.reviews_table, 1)
         rb = QHBoxLayout()
-        self.btn_review_verified = QPushButton("已核实（无需处理）")
+        self.btn_review_verified = primary_button(QPushButton("已核实（无需处理）"))
         self.btn_review_corrected = QPushButton("已修正…")
-        self.btn_review_reopen = QPushButton("重新打开")
-        self.btn_review_ai = QPushButton("查看 AI 调用")
-        for btn in (self.btn_review_verified, self.btn_review_corrected, self.btn_review_reopen, self.btn_review_ai):
+        self.btn_review_more = QToolButton()
+        self.btn_review_more.setText("更多 ▾")
+        self.btn_review_more.setPopupMode(QToolButton.ToolButtonPopupMode.InstantPopup)
+        review_menu = QMenu(self.btn_review_more)
+        self.btn_review_reopen = review_menu.addAction("重新打开")
+        self.btn_review_ai = review_menu.addAction("查看 AI 调用")
+        self.btn_review_more.setMenu(review_menu)
+        for btn in (self.btn_review_verified, self.btn_review_corrected, self.btn_review_more):
             rb.addWidget(btn)
+        rb.addStretch(1)
         rl.addLayout(rb)
         self.right_tabs.addTab(reviews_tab, "复核清单")
 
@@ -619,7 +664,7 @@ class Workbench(QWidget):
         for btn in (self.btn_field_edit, self.btn_field_confirm, self.btn_field_add, self.btn_field_delete):
             fb.addWidget(btn)
         fl.addLayout(fb)
-        self.right_tabs.addTab(fields_tab, "字段值")
+        fields_idx = self.right_tabs.addTab(fields_tab, "字段值")
 
         # 规则执行记录
         runs_tab = QWidget()
@@ -639,7 +684,7 @@ class Workbench(QWidget):
         for col, width in ((0, 90), (1, 150), (2, 70), (3, 240), (4, 130)):
             self.runs_table.setColumnWidth(col, width)
         runl.addWidget(self.runs_table, 1)
-        self.right_tabs.addTab(runs_tab, "规则执行")
+        runs_idx = self.right_tabs.addTab(runs_tab, "规则执行")
 
         # 处理留痕
         traces_tab = QWidget()
@@ -653,18 +698,25 @@ class Workbench(QWidget):
         for col, width in ((0, 130), (1, 130), (2, 80), (3, 110), (4, 200)):
             self.traces_table.setColumnWidth(col, width)
         tl.addWidget(self.traces_table, 1)
-        self.right_tabs.addTab(traces_tab, "处理记录")
+        traces_idx = self.right_tabs.addTab(traces_tab, "处理记录")
+        for title, idx in (("字段值（识别/人工修正）", fields_idx), ("规则执行记录", runs_idx), ("处理留痕", traces_idx)):
+            self.right_tabs.setTabVisible(idx, False)
+            action = self.right_more_menu.addAction(title)
+            action.setCheckable(True)
+            action.toggled.connect(lambda checked, i=idx: self._toggle_advanced_tab(i, checked))
         splitter.addWidget(right)
         splitter.setSizes([270, 520, 520])
 
         # ---------------- 信号连接
-        self.btn_case_info.clicked.connect(self._edit_case_info)
-        self.btn_profile.clicked.connect(self._edit_profile)
+        self.btn_case_info.triggered.connect(self._edit_case_info)
+        self.btn_profile.triggered.connect(self._edit_profile)
+        self.btn_identities.triggered.connect(self._edit_identities)
+        self.btn_import_doc.triggered.connect(self.request_import.emit)
         self.btn_profile2.clicked.connect(self._edit_profile)
         self.btn_profile_suggest.clicked.connect(self._suggest_profile)
         self.btn_proofread_case.clicked.connect(lambda: self.start_proofread(None))
         self.btn_proofread_doc.clicked.connect(lambda: self.start_proofread(self.doc_id))
-        self.btn_rerun.clicked.connect(lambda: self.rerun_rules(self.doc_id, audit=True))
+        self.btn_rerun.triggered.connect(lambda: self.rerun_rules(self.doc_id, audit=True))
         self.btn_his.clicked.connect(self._toggle_his_modified)
         self.docs_list.currentRowChanged.connect(self._on_doc_row_changed)
         self.btn_apply_type.clicked.connect(self._apply_type)
@@ -675,11 +727,11 @@ class Workbench(QWidget):
         self.btn_prev_page.clicked.connect(lambda: self._step_page(-1))
         self.btn_next_page.clicked.connect(lambda: self._step_page(1))
         self.page_combo.currentIndexChanged.connect(self._on_page_combo_changed)
-        self.btn_zoom_in.clicked.connect(lambda: self.preview.zoom(1.25))
-        self.btn_zoom_out.clicked.connect(lambda: self.preview.zoom(0.8))
+        self.btn_zoom_in.triggered.connect(lambda: self.preview.zoom(1.25))
+        self.btn_zoom_out.triggered.connect(lambda: self.preview.zoom(0.8))
         self.btn_fit.clicked.connect(self.preview.fit)
-        self.btn_rotate_view.clicked.connect(lambda: self.preview.rotate_view(90))
-        self.btn_ai_vision.clicked.connect(self._ai_multimodal_page)
+        self.btn_rotate_view.triggered.connect(lambda: self.preview.rotate_view(90))
+        self.btn_ai_vision.triggered.connect(self._ai_multimodal_page)
         self.chk_overlay.toggled.connect(self._redraw_preview)
         self.btn_search.clicked.connect(self._search)
         self.search_edit.returnPressed.connect(self._search)
@@ -692,16 +744,16 @@ class Workbench(QWidget):
         self.issue_status_filter.currentIndexChanged.connect(self._refresh_issues)
         self.btn_issue_done.clicked.connect(lambda: self.mark_issues("done"))
         self.btn_issue_ignored.clicked.connect(lambda: self.mark_issues("ignored"))
-        self.btn_issue_reopen.clicked.connect(lambda: self.mark_issues("reopen"))
-        self.btn_issue_remark.clicked.connect(self._remark_issue)
-        self.btn_issue_copy.clicked.connect(self._copy_issue_text)
-        self.btn_issue_add.clicked.connect(self._add_manual_issue)
+        self.btn_issue_reopen.triggered.connect(lambda: self.mark_issues("reopen"))
+        self.btn_issue_remark.triggered.connect(self._remark_issue)
+        self.btn_issue_copy.triggered.connect(self._copy_issue_text)
+        self.btn_issue_add.triggered.connect(self._add_manual_issue)
         self.reviews_table.itemSelectionChanged.connect(self._on_review_selected)
         self.review_status_filter.currentIndexChanged.connect(self._refresh_reviews)
         self.btn_review_verified.clicked.connect(lambda: self.resolve_review("verified"))
         self.btn_review_corrected.clicked.connect(self._resolve_review_corrected)
-        self.btn_review_reopen.clicked.connect(lambda: self.resolve_review("reopen"))
-        self.btn_review_ai.clicked.connect(self._show_ai_call)
+        self.btn_review_reopen.triggered.connect(lambda: self.resolve_review("reopen"))
+        self.btn_review_ai.triggered.connect(self._show_ai_call)
         self.btn_check_ok.clicked.connect(lambda: self.record_check("ok"))
         self.btn_check_na.clicked.connect(lambda: self.record_check("na"))
         self.btn_check_issue.clicked.connect(self._record_check_issue)
@@ -716,6 +768,11 @@ class Workbench(QWidget):
         self._clear()
 
     # ------------------------------------------------------------------ 基础刷新
+    def _toggle_advanced_tab(self, index: int, checked: bool) -> None:
+        self.right_tabs.setTabVisible(index, checked)
+        if checked:
+            self.right_tabs.setCurrentIndex(index)
+
     def _clear(self) -> None:
         self.title_label.setText("请选择左侧的患者组")
         self.conclusion_label.setText("")
@@ -734,6 +791,7 @@ class Workbench(QWidget):
         self.block_edit.setEnabled(False)
         self.btn_save_block.setEnabled(False)
         self.block_info.setText("未选中文字块")
+        self.case_updated.emit()
 
     def _populate_type_combo(self) -> None:
         self.type_combo.clear()
@@ -801,10 +859,12 @@ class Workbench(QWidget):
         if conclusion == NO_ISSUE:
             self.disclaimer_label.setText(DISCLAIMER)
         elif conclusion == "未校对":
-            self.disclaimer_label.setText("尚未校对：请先点击“校对整组”或“校对当前文书”。")
+            self.disclaimer_label.setText("尚未校对：请先点击“开始校对”或“校对当前文书”。")
         else:
             self.disclaimer_label.setText("人工处理标记（已处理/无需处理/人工检查）不改变自动结论，单独显示处理进度。")
+        self.btn_proofread_case.setText("开始校对" if conclusion == "未校对" else "校对整组")
         self._update_his_button()
+        self.case_updated.emit()
 
     def _update_his_button(self) -> None:
         doc = self.ctx.documents.get(self.doc_id) if self.doc_id else None

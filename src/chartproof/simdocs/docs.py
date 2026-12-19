@@ -676,9 +676,12 @@ def write_preset_templates(directory: str | Path) -> list[Path]:
     return written
 
 
-def generate_samples(out_dir: str | Path, *, with_defects: bool = True, write_templates: bool = True) -> dict[str, Any]:
+def generate_samples(
+    out_dir: str | Path, *, with_defects: bool = True, write_templates: bool = True, defects_only: bool = False
+) -> dict[str, Any]:
     """生成整套模拟样本：标准病例、缺陷病例（含答案卡）、图片型 PDF 与照片、配套模板 JSON。
 
+    defects_only=True 时只生成缺陷病例（供“载入演示病例”快速体验）。
     返回 {dir, standard, defects, files, templates, answer_cards}。
     """
     out = Path(out_dir)
@@ -686,18 +689,19 @@ def generate_samples(out_dir: str | Path, *, with_defects: bool = True, write_te
     case_code = "SIM-P20261128-0001"
     result: dict[str, Any] = {"dir": str(out), "files": [], "standard": {}, "defects": {}, "images": [], "templates": []}
     # 标准病例：12 类文书齐全
-    std_dir = out / "standard"
-    standard_files = []
-    cards = []
-    for code in DOC_CODES:
-        doc = build_document(code)
-        file_name = f"{case_code}_测试患者甲_{doc.name}.pdf"
-        path = render_pdf(doc.pages, std_dir / file_name, title=doc.name)
-        result["files"].append(str(path))
-        standard_files.append(file_name)
-        cards.append({"file": file_name, "doc_type": code, "doc_type_name": doc.name, "template_version": doc.template.version, "pages": len(doc.pages), "expected_issues": []})
-    result["standard"] = {"dir": str(std_dir), "case_code": case_code, "identity": dict(DEFAULT_IDENTITY), "profile": dict(STANDARD_PROFILE), "documents": standard_files}
-    write_json_atomic(std_dir / "answer_card.json", {"case_code": case_code, "identity": DEFAULT_IDENTITY, "profile": STANDARD_PROFILE, "documents": cards, "expected_issues": [], "note": "标准病例（开发自造模拟样本）：所有文书齐全、字段完整，预期不命中已配置的 L1 规则"})
+    if not defects_only:
+        std_dir = out / "standard"
+        standard_files = []
+        cards = []
+        for code in DOC_CODES:
+            doc = build_document(code)
+            file_name = f"{case_code}_测试患者甲_{doc.name}.pdf"
+            path = render_pdf(doc.pages, std_dir / file_name, title=doc.name)
+            result["files"].append(str(path))
+            standard_files.append(file_name)
+            cards.append({"file": file_name, "doc_type": code, "doc_type_name": doc.name, "template_version": doc.template.version, "pages": len(doc.pages), "expected_issues": []})
+        result["standard"] = {"dir": str(std_dir), "case_code": case_code, "identity": dict(DEFAULT_IDENTITY), "profile": dict(STANDARD_PROFILE), "documents": standard_files}
+        write_json_atomic(std_dir / "answer_card.json", {"case_code": case_code, "identity": DEFAULT_IDENTITY, "profile": STANDARD_PROFILE, "documents": cards, "expected_issues": [], "note": "标准病例（开发自造模拟样本）：所有文书齐全、字段完整，预期不命中已配置的 L1 规则"})
     # 缺陷病例：顺产，12 类文书齐全，但植入已知缺陷
     if with_defects:
         def_dir = out / "defects"
@@ -713,12 +717,13 @@ def generate_samples(out_dir: str | Path, *, with_defects: bool = True, write_te
         result["defects"] = {"dir": str(def_dir), "case_code": f"{case_code}-D", "identity": dict(DEFAULT_IDENTITY), "profile": dict(DEFECT_PROFILE), "documents": [c["file"] for c in defect_card], "expected_issues": list(DEFECT_EXPECTED_ISSUES)}
         write_json_atomic(def_dir / "answer_card.json", {"case_code": f"{case_code}-D", "identity": DEFAULT_IDENTITY, "profile": DEFECT_PROFILE, "documents": defect_card, "expected_issues": list(DEFECT_EXPECTED_ISSUES), "note": "缺陷病例：注入已知错误（入院体温漏填、大便只填一项、分娩日体重漏填、卡孕栓途径写成肠线、Apgar 5分钟漏填、胎心间隔超过4小时、破膜时间与产程单等不一致），用于端到端回归"})
     # 图片型 PDF 与照片（验证 OCR 路径与照片页序）
-    tw_pdf = std_dir / f"{case_code}_测试患者甲_体温单.pdf"
-    if tw_pdf.exists():
-        img_pdf = render_image_pdf(tw_pdf, out / "ocr" / "体温单_图片型.pdf")
-        result["images"].append(str(img_pdf))
-        photos = render_photo(tw_pdf, out / "photos", name="体温单")
-        result["images"].extend(str(p) for p in photos)
+    if not defects_only:
+        tw_pdf = out / "standard" / f"{case_code}_测试患者甲_体温单.pdf"
+        if tw_pdf.exists():
+            img_pdf = render_image_pdf(tw_pdf, out / "ocr" / "体温单_图片型.pdf")
+            result["images"].append(str(img_pdf))
+            photos = render_photo(tw_pdf, out / "photos", name="体温单")
+            result["images"].extend(str(p) for p in photos)
     if write_templates:
         result["templates"] = [str(p) for p in write_preset_templates(out / "templates")]
     write_json_atomic(out / "manifest.json", {"format": "chartproof-sim-samples", "generated_at": now_iso(), "dir": str(out), "standard": result["standard"], "defects": result["defects"], "images": result["images"], "templates": result["templates"]})
