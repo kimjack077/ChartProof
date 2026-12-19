@@ -1,0 +1,3827 @@
+{
+  "pack_version": 1,
+  "note": "规则台账第二层。全部为“待科室确认”；参数采用历年汇总的默认说法。",
+  "rules": [
+    {
+      "rule_no": "R-ALL-01",
+      "name": "年份或日期时间明显错误",
+      "problem_types": [
+        60,
+        7,
+        82
+      ],
+      "rule_family": "fulltext",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "全文中出现明显不合理的年份（默认口径：早于 2020 年或晚于 2029 年）",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "fulltext_search",
+        "patterns": [
+          "(?<!\\d)(19\\d{2}|20[01]\\d)(?=\\s*[-/.年])",
+          "(?<!\\d)(20[3-9]\\d|2[1-9]\\d{2})(?=\\s*[-/.年])"
+        ],
+        "must": "absent",
+        "case_sensitive": false
+      },
+      "params": {},
+      "locator": {},
+      "message": "发现疑似错误年份“{hit}”，请核对",
+      "suggestion": "核对日期年份，更正录入错误",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总《3-分文书查看重点》通用条目：年份明显错误（如录成 2000 年）",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-ALL-90",
+      "name": "应有文书：所有病例",
+      "problem_types": [
+        70
+      ],
+      "rule_family": "expected_doc",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "历年批次中各类分娩方式的病例都普遍具备这三类文书",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "document_presence",
+        "expected": [
+          "TW",
+          "YZ",
+          "XSE"
+        ],
+        "when": {},
+        "item_names": {
+          "TW": "体温单",
+          "YZ": "医嘱单",
+          "XSE": "新生儿单"
+        }
+      },
+      "params": {},
+      "locator": {},
+      "message": "应有文书缺失",
+      "suggestion": "",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年批次检查表统计（V7 6.9），待科室确认",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-ALL-91",
+      "name": "应有文书：顺产",
+      "problem_types": [
+        70
+      ],
+      "rule_family": "expected_doc",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "分娩方式为顺产",
+      "requires_profile": [
+        "delivery_mode"
+      ],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "document_presence",
+        "expected": [
+          "FM",
+          "CC",
+          "HC",
+          "TZ"
+        ],
+        "when": {
+          "delivery_mode": [
+            "顺产"
+          ]
+        },
+        "item_names": {
+          "FM": "分娩单",
+          "CC": "产程单",
+          "HC": "核查单",
+          "TZ": "体征单"
+        }
+      },
+      "params": {},
+      "locator": {},
+      "message": "应有文书缺失",
+      "suggestion": "",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年批次检查表统计（V7 6.9），待科室确认",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-ALL-92",
+      "name": "应有文书：剖宫产",
+      "problem_types": [
+        70
+      ],
+      "rule_family": "expected_doc",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "分娩方式为剖宫产",
+      "requires_profile": [
+        "delivery_mode"
+      ],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "document_presence",
+        "expected": [
+          "DC"
+        ],
+        "when": {
+          "delivery_mode": [
+            "剖宫产"
+          ]
+        },
+        "item_names": {
+          "DC": "待产单"
+        }
+      },
+      "params": {},
+      "locator": {},
+      "message": "应有文书缺失",
+      "suggestion": "",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年批次检查表统计（V7 6.9），待科室确认",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-01",
+      "name": "入院生命体征",
+      "problem_types": [
+        3
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "入院日期已确认且模板适用",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "adm_T",
+          "adm_P",
+          "adm_R",
+          "adm_Bp"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "入院当日生命体征缺少：{fields}",
+      "suggestion": "补齐入院当日体温、脉搏、呼吸、血压",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-02",
+      "name": "大便记录成对",
+      "problem_types": [
+        2
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "适用范围内的每一日",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "pair",
+        "fields": [
+          "stool_count",
+          "stool_amount"
+        ]
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行大便次数与大便量只填了一项",
+      "suggestion": "大便次数与大便量须成对记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第8项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-03",
+      "name": "疼痛评估时点缺失",
+      "problem_types": [
+        1,
+        73
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW",
+        "HL"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "已确认分娩方式",
+      "requires_profile": [
+        "delivery_mode"
+      ],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "pain_admission",
+          "pain_delivery",
+          "pain_full",
+          "pain_post2h"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "缺少疼痛评估：{fields}",
+      "suggestion": "补齐相应时点的疼痛评分",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第4项、护理单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-04",
+      "name": "疼痛复评缺失",
+      "problem_types": [
+        1,
+        73
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW",
+        "HL"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "存在疼痛评分记录",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "followup_required",
+        "trigger_field": "pain_score",
+        "op": ">=",
+        "value": 4.0,
+        "measure_field": "pain_measure",
+        "time_field": "pain_time"
+      },
+      "params": {},
+      "locator": {},
+      "message": "疼痛评分 {score} 分后未见复评，也无止痛措施记录",
+      "suggestion": "评分≥4分必须有复评和止痛措施记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 体温单第2条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-05",
+      "name": "无痛后体温频次",
+      "problem_types": [
+        11,
+        78
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW",
+        "TZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "无痛分娩，自无痛开始时间起每 2 小时测体温",
+      "requires_profile": [
+        "analgesia"
+      ],
+      "profile_when": {
+        "analgesia": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "frequency",
+        "field": "temperature_times",
+        "every_minutes": 120.0,
+        "start_field": "analgesia_start",
+        "end_field": null,
+        "duration_minutes": null,
+        "anchor_times": [],
+        "tolerance_minutes": 20.0,
+        "per_day": null
+      },
+      "params": {},
+      "locator": {},
+      "message": "无痛后每2小时体温缺少 {count} 个时点：{missing}",
+      "suggestion": "补齐体温监测记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第10项、体征单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-06",
+      "name": "体重记录缺失",
+      "problem_types": [
+        4
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "入院、分娩当日应有体重或“卧床”说明",
+      "requires_profile": [
+        "delivery_mode"
+      ],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "weight_admission",
+          "weight_delivery"
+        ],
+        "ignore_values": [
+          "卧床",
+          "平车"
+        ]
+      },
+      "params": {},
+      "locator": {},
+      "message": "缺少体重记录：{fields}",
+      "suggestion": "补齐体重；不能测量的如实写“卧床”",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第6项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-07",
+      "name": "分娩/手术当日生命体征",
+      "problem_types": [
+        3,
+        8
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "分娩或手术当日",
+      "requires_profile": [
+        "delivery_mode"
+      ],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "dlv_T",
+          "dlv_P",
+          "dlv_R",
+          "dlv_Bp"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "分娩/手术当日生命体征缺少：{fields}",
+      "suggestion": "补齐当日体温、脉搏、呼吸、血压",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第2项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-08",
+      "name": "术后3天7点体温",
+      "problem_types": [
+        3
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "手术结束后 3 天内，每天 7 点应有体温记录",
+      "requires_profile": [
+        "surgery"
+      ],
+      "profile_when": {
+        "surgery": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "frequency",
+        "field": "temperature_times",
+        "every_minutes": null,
+        "start_field": "surgery_end",
+        "end_field": null,
+        "duration_minutes": 4321.0,
+        "anchor_times": [
+          "07:00"
+        ],
+        "tolerance_minutes": 60.0,
+        "per_day": null
+      },
+      "params": {},
+      "locator": {},
+      "message": "术后7点体温缺少 {count} 个时点：{missing}",
+      "suggestion": "补齐术后3天7点体温",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第3项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-09",
+      "name": "tid血压勾选心电显示",
+      "problem_types": [
+        10
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW",
+        "TZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L2",
+      "output_kind": "review",
+      "severity": "提示",
+      "premise": "有 tid 血压记录",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "region_presence",
+        "field": "bp_tid_ecg_check",
+        "expect": "present"
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行 tid 血压未勾选“心电显示”",
+      "suggestion": "请核对并补勾“心电显示”",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第11项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-10",
+      "name": "术前疼痛评估",
+      "problem_types": [
+        1
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "有手术",
+      "requires_profile": [
+        "surgery"
+      ],
+      "profile_when": {
+        "surgery": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "pain_preop"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "缺少疼痛评估：{fields}",
+      "suggestion": "补齐术前疼痛评分",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 体温单第2条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-11",
+      "name": "无痛后半小时疼痛评估",
+      "problem_types": [
+        1,
+        73
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW",
+        "HL"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "无痛分娩",
+      "requires_profile": [
+        "analgesia"
+      ],
+      "profile_when": {
+        "analgesia": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "pain_analgesia_30m"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "缺少疼痛评估：{fields}",
+      "suggestion": "补齐无痛后半小时疼痛评分",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 护理单第2项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-12",
+      "name": "术后体温频次",
+      "problem_types": [
+        11,
+        78
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW",
+        "TZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "手术结束后 2 小时内每 2 小时测体温",
+      "requires_profile": [
+        "surgery"
+      ],
+      "profile_when": {
+        "surgery": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "frequency",
+        "field": "temperature_times",
+        "every_minutes": 120.0,
+        "start_field": "surgery_end",
+        "end_field": null,
+        "duration_minutes": null,
+        "anchor_times": [],
+        "tolerance_minutes": 20.0,
+        "per_day": null
+      },
+      "params": {},
+      "locator": {},
+      "message": "术后每2小时体温缺少 {count} 个时点：{missing}",
+      "suggestion": "补齐体温监测记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体征单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-13",
+      "name": "手术当日体重",
+      "problem_types": [
+        4
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "手术当日应有体重或“卧床”说明",
+      "requires_profile": [
+        "surgery"
+      ],
+      "profile_when": {
+        "surgery": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "weight_surgery_day"
+        ],
+        "ignore_values": [
+          "卧床",
+          "平车"
+        ]
+      },
+      "params": {},
+      "locator": {},
+      "message": "缺少体重记录：{fields}",
+      "suggestion": "补齐手术当日体重",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第6项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TW-14",
+      "name": "出院前VTE与自理能力评估",
+      "problem_types": [
+        6
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TW"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "已出院",
+      "requires_profile": [
+        "discharged"
+      ],
+      "profile_when": {
+        "discharged": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "vte_assessment",
+          "selfcare_assessment"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "出院前缺少评估：{fields}",
+      "suggestion": "出院当日完成VTE、自理能力评估",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 体温单第9条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-YZ-01",
+      "name": "临时医嘱执行签名",
+      "problem_types": [
+        12
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "YZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "有效且未取消的临时医嘱逐条核对",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "region_presence",
+        "field": "nurse_sign",
+        "expect": "present"
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行临时医嘱缺少执行护士签名",
+      "suggestion": "补签执行护士",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 医嘱单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-YZ-02",
+      "name": "临时医嘱执行时间",
+      "problem_types": [
+        12
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "YZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "有效且未取消的临时医嘱逐条核对",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "exec_datetime"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行临时医嘱缺少执行时间",
+      "suggestion": "补填执行时间",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 医嘱单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-YZ-03",
+      "name": "医嘱未接/未执行",
+      "problem_types": [
+        13
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "YZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "医嘱单显示执行状态",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "text_match",
+        "field": "order_status",
+        "mode": "in",
+        "values": [
+          "未接",
+          "未执行"
+        ],
+        "pattern": null
+      },
+      "params": {},
+      "locator": {},
+      "message": "医嘱状态为“{value}”：{field}",
+      "suggestion": "核对并执行或由医生取消",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 医嘱单第2条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-YZ-04",
+      "name": "会诊医嘱未接/未签",
+      "problem_types": [
+        15
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "YZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "医嘱内容含“会诊”",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_when",
+        "when_field": "order_content",
+        "required_field": "exec_datetime",
+        "when_nonempty": false,
+        "equals_any": [],
+        "contains_any": [
+          "会诊"
+        ],
+        "hit_when_none": false
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行会诊医嘱“{when}”未见执行记录",
+      "suggestion": "会诊医嘱须已接，未到须有“未到”说明",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 医嘱单第3项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-YZ-05",
+      "name": "新生儿医嘱归属",
+      "problem_types": [
+        14
+      ],
+      "rule_family": "fulltext",
+      "doc_types": [
+        "YZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L2",
+      "output_kind": "review",
+      "severity": "严重",
+      "premise": "医嘱单中出现新生儿医嘱",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "fulltext_search",
+        "patterns": [
+          "婴儿\\s*\\d*",
+          "之[男女]"
+        ],
+        "must": "absent",
+        "case_sensitive": false
+      },
+      "params": {},
+      "locator": {},
+      "message": "本单含新生儿医嘱（“{hit}”），请核对是否改到正确婴儿、有无重复或被覆盖",
+      "suggestion": "人工核对新生儿医嘱归属",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 医嘱单第5项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-YZ-06",
+      "name": "接医嘱者=执行者=记录者",
+      "problem_types": [
+        16
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "YZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L2",
+      "output_kind": "review",
+      "severity": "提示",
+      "premise": "同一行有接医嘱签名与执行签名",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "person_relation",
+        "left": "order_nurse_sign",
+        "right": "nurse_sign",
+        "relation": "same",
+        "threshold": 0.85
+      },
+      "params": {},
+      "locator": {},
+      "message": "接医嘱签名与执行签名图样相似度 {similarity}，疑似不是同一人",
+      "suggestion": "人工核对是否为同一人",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 医嘱单第6项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-YZ-07",
+      "name": "接生与护婴不是同一人",
+      "problem_types": [
+        12
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "YZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L2",
+      "output_kind": "review",
+      "severity": "严重",
+      "premise": "接生医嘱与护婴医嘱均有签名",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "person_relation",
+        "left": "accoucheur_sign",
+        "right": "baby_nurse_sign",
+        "relation": "different",
+        "threshold": 0.85
+      },
+      "params": {},
+      "locator": {},
+      "message": "接生者与护婴者签名图样相似度 {similarity}，疑似同一人",
+      "suggestion": "接生与护婴不得为同一人，请核对",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 医嘱单第8项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-YZ-08",
+      "name": "检查与用药医嘱未接",
+      "problem_types": [
+        13
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "YZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "检查、会诊、用药类医嘱逐项核对",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_when",
+        "when_field": "order_content",
+        "required_field": "exec_datetime",
+        "when_nonempty": false,
+        "equals_any": [],
+        "contains_any": [
+          "B超",
+          "彩超",
+          "心彩",
+          "心脏彩超",
+          "合血",
+          "血气",
+          "糖化",
+          "缩宫素",
+          "卡孕栓",
+          "米索",
+          "头孢",
+          "吸氧"
+        ],
+        "hit_when_none": false
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行医嘱“{when}”未见执行记录",
+      "suggestion": "核对医嘱是否已接；未做的请医生取消",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 医嘱单第2、4项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-FM-01",
+      "name": "卡孕栓用法词典",
+      "problem_types": [
+        20
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "FM"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "识别到词典中已维护的药名",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "dictionary_match",
+        "term_field": "drug_name",
+        "value_field": "drug_route",
+        "dict_type": "drug_route",
+        "allowed_attr": "allowed"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{term}的给药途径“{value}”不在允许范围（{allowed}）",
+      "suggestion": "更正给药途径（卡孕栓不得写“肠线”）",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 分娩单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-FM-02",
+      "name": "诊断完整性提示",
+      "problem_types": [
+        19
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "FM"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L3",
+      "output_kind": "checklist",
+      "severity": "提示",
+      "premise": "需要结合分娩情况判断",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "manual"
+      },
+      "params": {},
+      "locator": {},
+      "message": "",
+      "suggestion": "",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": true,
+      "ai_instruction": "根据分娩单内容，按“出生体重≥4000g须有巨大儿、总产程短须有急产、绕颈/球拍胎盘/胎窘/死胎须有诊断”等口径，提示诊断可能不完整之处，并引用原文依据；无法判断时如实说明。",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 分娩单第3、4项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-FM-03",
+      "name": "手术/操作名称完整",
+      "problem_types": [
+        21
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "FM"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "分娩单有手术/操作记录区",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "operation_names"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "手术/操作名称为空：{fields}",
+      "suggestion": "补全手术或操作名称（如会阴裂伤缝合术、清宫术）",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 分娩单第2项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-FM-04",
+      "name": "缩宫素/益母草用法",
+      "problem_types": [
+        27
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "FM"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "识别到缩宫素或益母草",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "dictionary_match",
+        "term_field": "drug_name",
+        "value_field": "drug_route",
+        "dict_type": "drug_route",
+        "allowed_attr": "allowed"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{term}的给药途径“{value}”不在允许范围（{allowed}）",
+      "suggestion": "补全或更正用法、途径、剂量",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 分娩单第4条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-FM-05",
+      "name": "产后2小时膀胱评估",
+      "problem_types": [
+        23
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "FM"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "产后 2 小时观察记录",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "bladder_assessment_post2h"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "产后2小时膀胱评估为空：{fields}",
+      "suggestion": "补记膀胱充盈度/是否排尿",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 分娩单第7项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-FM-06",
+      "name": "接生者、巡回者签名",
+      "problem_types": [
+        24
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "FM"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "分娩单签名区",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "region_presence",
+        "field": "accoucheur_sign",
+        "expect": "present"
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行接生者签名为空",
+      "suggestion": "补签接生者手写签名",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 分娩单第7条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-FM-07",
+      "name": "接生者与护婴者不得同一人",
+      "problem_types": [
+        24
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "FM"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L2",
+      "output_kind": "review",
+      "severity": "提示",
+      "premise": "接生者与护婴者均有签名",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "person_relation",
+        "left": "accoucheur_sign",
+        "right": "baby_nurse_sign",
+        "relation": "different",
+        "threshold": 0.85
+      },
+      "params": {},
+      "locator": {},
+      "message": "接生者与护婴者签名图样相似度 {similarity}，疑似同一人",
+      "suggestion": "接生与护婴不得为同一人，请核对",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 分娩单第8项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-FM-08",
+      "name": "“舌下”错写为“设下”",
+      "problem_types": [
+        26
+      ],
+      "rule_family": "fulltext",
+      "doc_types": [
+        "FM"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "全文检索",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "fulltext_search",
+        "patterns": [
+          "设下"
+        ],
+        "must": "absent",
+        "case_sensitive": false
+      },
+      "params": {},
+      "locator": {},
+      "message": "发现错别字“{hit}”",
+      "suggestion": "更正为“舌下”",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 分娩单 错别字/备注错误",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-CC-01",
+      "name": "先露位置/检查方式未写",
+      "problem_types": [
+        30
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "CC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "每次查体记录逐行核对",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "fetal_station",
+          "exam_method"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行查体记录缺少：{fields}",
+      "suggestion": "补写先露位置和检查方式",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 产程单第2项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-CC-02",
+      "name": "转入产房时间",
+      "problem_types": [
+        40,
+        57
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "CC",
+        "DC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "有转入产房记录区",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "transfer_labor_room_time"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "转入产房时间为空：{fields}",
+      "suggestion": "补记转入产房时间",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 产程单第9项、待产单第3项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-CC-03",
+      "name": "膀胱/小便评估",
+      "problem_types": [
+        35,
+        46
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "CC",
+        "CY"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "每次宫缩记录同步评估小便",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "bladder_assessment"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行未评估膀胱/小便：{fields}",
+      "suggestion": "补记膀胱/小便评估；2小时未解须导尿并记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 产程单第5项、催产单第7项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-CC-04",
+      "name": "胎次完整",
+      "problem_types": [
+        33,
+        43
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "CC",
+        "CY"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "表头胎次",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "gravida_para"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "胎次为空：{fields}",
+      "suggestion": "补写胎次",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 产程单第10项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-CC-05",
+      "name": "接手术室时间",
+      "problem_types": [
+        40,
+        57
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "CC",
+        "DC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "有手术",
+      "requires_profile": [
+        "surgery"
+      ],
+      "profile_when": {
+        "surgery": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "to_or_time"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "接手术室时间为空：{fields}",
+      "suggestion": "补记接手术室时间",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 产程单第9项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-CC-06",
+      "name": "宫颈韧度/硬度记录",
+      "problem_types": [
+        31
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "CC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L3",
+      "output_kind": "checklist",
+      "severity": "提示",
+      "premise": "需结合产程阶段判断",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "manual"
+      },
+      "params": {},
+      "locator": {},
+      "message": "",
+      "suggestion": "",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": true,
+      "ai_instruction": "核对产程单各阶段的宫颈韧度/硬度记录：宫口开大各阶段应有宫颈硬度记录，开全后仍记录韧度属于错误。请引用原文说明。",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 产程单第3项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-CY-01",
+      "name": "停滴须写停止时间",
+      "problem_types": [
+        45
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "CY"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "滴注状态为停滴",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_when",
+        "when_field": "oxytocin_status",
+        "required_field": "stop_time",
+        "when_nonempty": false,
+        "equals_any": [
+          "停滴",
+          "停"
+        ],
+        "contains_any": [],
+        "hit_when_none": false
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行已“{when}”但未写停止时间",
+      "suggestion": "补写停滴的停止时间",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 催产单第4条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-CY-02",
+      "name": "催产期间每2小时评估小便",
+      "problem_types": [
+        46
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "CY"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "催产全程",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "frequency",
+        "field": "voiding_time",
+        "every_minutes": 120.0,
+        "start_field": "oxytocin_start",
+        "end_field": null,
+        "duration_minutes": null,
+        "anchor_times": [],
+        "tolerance_minutes": 20.0,
+        "per_day": null
+      },
+      "params": {},
+      "locator": {},
+      "message": "每2小时小便评估缺少 {count} 个时点：{missing}",
+      "suggestion": "补齐每2小时膀胱/小便评估",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 催产单第7项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-XSE-01",
+      "name": "Apgar评分齐全",
+      "problem_types": [
+        51
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "XSE"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "模板要求适用",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "apgar1",
+          "apgar5",
+          "apgar10"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "Apgar评分缺少：{fields}",
+      "suggestion": "补齐1、5、10分钟Apgar评分",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 新生儿单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-XSE-02",
+      "name": "转科时间、原因、医嘱齐全",
+      "problem_types": [
+        50
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "XSE"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "新生儿转科",
+      "requires_profile": [
+        "newborn_transfer"
+      ],
+      "profile_when": {
+        "newborn_transfer": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "transfer_time",
+          "transfer_reason",
+          "transfer_order"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "转科记录缺少：{fields}",
+      "suggestion": "转出时间、转科原因、转科医嘱须齐全一致",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 新生儿单第3项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-DC-01",
+      "name": "胎心时间间隔（默认阈值）",
+      "problem_types": [
+        56
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "DC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "待产时段内存在至少两条可信胎心记录，且没有可依据的医嘱频次",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "max_gap",
+        "field": "fh_time",
+        "threshold_minutes": 240.0,
+        "start_field": null,
+        "end_field": null
+      },
+      "params": {},
+      "locator": {},
+      "message": "相邻胎心记录间隔超过4小时：{prev_time} 至 {next_time}（{gap}）",
+      "suggestion": "核对并补齐缺失的胎心记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 待产单第2条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-DC-02",
+      "name": "入院胎心未记录",
+      "problem_types": [
+        59
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "DC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "入院即刻应记录一次胎心",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "fh_admission"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "入院胎心为空：{fields}",
+      "suggestion": "补记入院胎心",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 待产单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-DC-03",
+      "name": "胎心记录符合医嘱频次",
+      "problem_types": [
+        56,
+        34,
+        48
+      ],
+      "rule_family": "order_frequency",
+      "doc_types": [
+        "DC",
+        "CC",
+        "CY"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "医嘱单中有胎心监测医嘱且频次可解析",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "order_frequency",
+        "order_term": "胎心监测",
+        "order_term_dict": "order_terms",
+        "order_content_field": "order_content",
+        "order_frequency_field": "order_frequency",
+        "order_start_field": "order_start",
+        "order_stop_field": "order_stop",
+        "order_doc_types": [
+          "YZ"
+        ],
+        "record_field": "fh_time",
+        "default_every_minutes": null,
+        "default_per_day": null,
+        "tolerance_minutes": 20.0
+      },
+      "params": {},
+      "locator": {},
+      "message": "胎心记录缺少 {count} 个时点：{missing}",
+      "suggestion": "按医嘱频次补齐胎心记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 待产单/产程单/催产单",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-DC-04",
+      "name": "基本信息完整",
+      "problem_types": [
+        62
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "DC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "待产单表头",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "edc",
+          "gpa",
+          "past_history",
+          "allergy_history"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "基本信息缺少：{fields}",
+      "suggestion": "补齐预产期、孕产史、既往史、过敏史",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 待产单第6项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-HC-01",
+      "name": "核查单应建已建",
+      "problem_types": [
+        70,
+        71
+      ],
+      "rule_family": "expected_doc",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "分娩方式为顺产或顺转剖",
+      "requires_profile": [
+        "delivery_mode"
+      ],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "document_presence",
+        "expected": [
+          "HC"
+        ],
+        "when": {
+          "delivery_mode": [
+            "顺产",
+            "顺转剖"
+          ]
+        },
+        "item_names": {
+          "HC": "核查单"
+        }
+      },
+      "params": {},
+      "locator": {},
+      "message": "应有文书缺失",
+      "suggestion": "",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 核查单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-HC-02",
+      "name": "核查单空项",
+      "problem_types": [
+        64
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "HC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "严重",
+      "premise": "表头、临产、接产、产后2小时、特殊情况五段",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "hc_header",
+          "hc_labor",
+          "hc_delivery",
+          "hc_post2h",
+          "hc_special"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "核查单缺少内容：{fields}",
+      "suggestion": "逐栏补齐，特殊情况无则注明“无”",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 核查单第2项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-HC-03",
+      "name": "只显示医师工号不显示姓名",
+      "problem_types": [
+        66
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "HC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L2",
+      "output_kind": "review",
+      "severity": "警告",
+      "premise": "有医师工号",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "expression",
+        "expr": {
+          "and": [
+            {
+              "not": {
+                "missing": {
+                  "var": "doctor_no"
+                }
+              }
+            },
+            {
+              "missing": {
+                "var": "doctor_name"
+              }
+            }
+          ]
+        }
+      },
+      "params": {},
+      "locator": {},
+      "message": "只显示医师工号，未显示医师姓名",
+      "suggestion": "人工核对医师工号与姓名",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 核查单第4条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-HC-04",
+      "name": "医师签名",
+      "problem_types": [
+        66
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "HC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L2",
+      "output_kind": "review",
+      "severity": "警告",
+      "premise": "医师签名区",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "region_presence",
+        "field": "doctor_sign",
+        "expect": "present"
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行医师签名为空",
+      "suggestion": "请医生补签",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 核查单第4项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-HC-05",
+      "name": "操作者与清点者不是同一人",
+      "problem_types": [
+        72
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "HC"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L2",
+      "output_kind": "review",
+      "severity": "提示",
+      "premise": "两处签名均存在",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "person_relation",
+        "left": "operator_sign",
+        "right": "counter_sign",
+        "relation": "different",
+        "threshold": 0.85
+      },
+      "params": {},
+      "locator": {},
+      "message": "操作者与清点者签名图样相似度 {similarity}，疑似同一人",
+      "suggestion": "操作者与清点者不得为同一人，请核对",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 核查单第8项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-HL-01",
+      "name": "入院护理记录与出入量",
+      "problem_types": [
+        74
+      ],
+      "rule_family": "fulltext",
+      "doc_types": [
+        "HL"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "一般护理记录单全文",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "fulltext_search",
+        "patterns": [
+          "护理记录",
+          "出入量"
+        ],
+        "must": "present",
+        "case_sensitive": false
+      },
+      "params": {},
+      "locator": {},
+      "message": "未见“{hit}”",
+      "suggestion": "补记入院一般护理记录和出入量",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 护理单第4项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TZ-01",
+      "name": "tid血压时点漏记",
+      "problem_types": [
+        77
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "没有医嘱频次可依据时，按每班三次核对",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "frequency",
+        "field": "bp_time",
+        "every_minutes": null,
+        "start_field": "record_start",
+        "end_field": "record_end",
+        "duration_minutes": null,
+        "anchor_times": [],
+        "tolerance_minutes": 20.0,
+        "per_day": 3
+      },
+      "params": {},
+      "locator": {},
+      "message": "血压记录缺少 {count} 个时段：{missing}",
+      "suggestion": "补齐每班血压记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 体征单第2条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TZ-02",
+      "name": "心电监护勾选",
+      "problem_types": [
+        79
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L2",
+      "output_kind": "review",
+      "severity": "警告",
+      "premise": "有心电监护记录",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "region_presence",
+        "field": "ecg_monitor_check",
+        "expect": "present"
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行未勾选“心电显示”",
+      "suggestion": "核对医嘱后补勾",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体征单第3项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TZ-03",
+      "name": "血压记录符合医嘱频次",
+      "problem_types": [
+        77
+      ],
+      "rule_family": "order_frequency",
+      "doc_types": [
+        "TZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "医嘱单中有测血压医嘱且频次可解析",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "order_frequency",
+        "order_term": "测血压",
+        "order_term_dict": "order_terms",
+        "order_content_field": "order_content",
+        "order_frequency_field": "order_frequency",
+        "order_start_field": "order_start",
+        "order_stop_field": "order_stop",
+        "order_doc_types": [
+          "YZ"
+        ],
+        "record_field": "bp_time",
+        "default_every_minutes": null,
+        "default_per_day": null,
+        "tolerance_minutes": 20.0
+      },
+      "params": {},
+      "locator": {},
+      "message": "血压记录缺少 {count} 个时点：{missing}",
+      "suggestion": "按医嘱频次补齐血压记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 体征单第2条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TZ-04",
+      "name": "血氧漏记",
+      "problem_types": [
+        81
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "心电监测记录逐行核对",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "spo2"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行血氧饱和度为空：{fields}",
+      "suggestion": "补记血氧饱和度",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体征单第4项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TZ-05",
+      "name": "固定时点漏记",
+      "problem_types": [
+        80
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "记录期内每个固定时点",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "frequency",
+        "field": "vital_time",
+        "every_minutes": null,
+        "start_field": "record_start",
+        "end_field": "record_end",
+        "duration_minutes": null,
+        "anchor_times": [
+          "00:00",
+          "07:00",
+          "15:00",
+          "21:00"
+        ],
+        "tolerance_minutes": 60.0,
+        "per_day": null
+      },
+      "params": {},
+      "locator": {},
+      "message": "固定时点生命体征缺少 {count} 个：{missing}",
+      "suggestion": "补齐0点、7点、15点、21点生命体征",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体征单第6项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-TZ-06",
+      "name": "分娩后2小时生命体征",
+      "problem_types": [
+        83
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "TZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L3",
+      "output_kind": "checklist",
+      "severity": "提示",
+      "premise": "需结合分娩时间判断",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "manual"
+      },
+      "params": {},
+      "locator": {},
+      "message": "",
+      "suggestion": "",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": true,
+      "ai_instruction": "核对体征单：从分娩时间起 2 小时内是否有连续的生命体征记录（体温、脉搏、呼吸、血压），不能只到分娩即刻。请引用原文说明所依据的时间点；文书中找不到分娩时间或无法判断时如实说明。",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体征单第5项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-XT-01",
+      "name": "血糖时点齐全",
+      "problem_types": [
+        85
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "XT"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "监测期内逐日核对",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "glu_fasting",
+          "glu_post_breakfast",
+          "glu_post_lunch",
+          "glu_post_dinner",
+          "glu_bedtime"
+        ],
+        "ignore_values": [
+          "未进食"
+        ]
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行血糖时点缺少：{fields}",
+      "suggestion": "补齐各时点血糖；未进食也要记录说明",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 血糖单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-XT-02",
+      "name": "血糖监测符合医嘱",
+      "problem_types": [
+        89
+      ],
+      "rule_family": "order_frequency",
+      "doc_types": [
+        "XT"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "医嘱单中有血糖监测医嘱且频次可解析",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "order_frequency",
+        "order_term": "血糖监测",
+        "order_term_dict": "order_terms",
+        "order_content_field": "order_content",
+        "order_frequency_field": "order_frequency",
+        "order_start_field": "order_start",
+        "order_stop_field": "order_stop",
+        "order_doc_types": [
+          "YZ"
+        ],
+        "record_field": "glucose_time",
+        "default_every_minutes": null,
+        "default_per_day": null,
+        "tolerance_minutes": 30.0
+      },
+      "params": {},
+      "locator": {},
+      "message": "血糖记录缺少 {count} 个时点：{missing}",
+      "suggestion": "按医嘱频次测量并记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 血糖单第4项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-BZ-01",
+      "name": "下病重即刻生命体征与首次评估",
+      "problem_types": [
+        90
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "BZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "下病重或转 ICU",
+      "requires_profile": [
+        "critical"
+      ],
+      "profile_when": {
+        "critical": true
+      },
+      "required_fields": [],
+      "condition": {
+        "type": "required_empty",
+        "fields": [
+          "vs_T",
+          "vs_P",
+          "vs_R",
+          "vs_Bp",
+          "first_assessment"
+        ],
+        "ignore_values": []
+      },
+      "params": {},
+      "locator": {},
+      "message": "下病重即刻记录缺少：{fields}",
+      "suggestion": "补齐下病重即刻生命体征与首次评估/小结",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 病重单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-BZ-02",
+      "name": "每班接班评估",
+      "problem_types": [
+        91
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "BZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "病重期间每班（含夜班）应有接班评估",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "frequency",
+        "field": "shift_assessment_time",
+        "every_minutes": null,
+        "start_field": "critical_start",
+        "end_field": "last_record_time",
+        "duration_minutes": null,
+        "anchor_times": [],
+        "tolerance_minutes": 20.0,
+        "per_day": 3
+      },
+      "params": {},
+      "locator": {},
+      "message": "接班评估缺少 {count} 个班次：{missing}",
+      "suggestion": "补齐每班接班评估",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 病重单第2项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-BZ-03",
+      "name": "大便性状颜色",
+      "problem_types": [
+        94
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "BZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "记录了大便量",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_when",
+        "when_field": "stool_amount",
+        "required_field": "stool_character",
+        "when_nonempty": true,
+        "equals_any": [],
+        "contains_any": [],
+        "hit_when_none": false
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行记录了大便量但未写性状颜色",
+      "suggestion": "补写大便性状、颜色",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 病重单第3项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-BZ-04",
+      "name": "小便性状颜色",
+      "problem_types": [
+        94
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "BZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "记录了尿量",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "required_when",
+        "when_field": "urine_amount",
+        "required_field": "urine_character",
+        "when_nonempty": true,
+        "equals_any": [],
+        "contains_any": [],
+        "hit_when_none": false
+      },
+      "params": {},
+      "locator": {},
+      "message": "第{row}行记录了尿量但未写性状颜色",
+      "suggestion": "补写小便性状、颜色",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 病重单第3项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-BZ-05",
+      "name": "转产后应停止病重记录",
+      "problem_types": [
+        90
+      ],
+      "rule_family": "single",
+      "doc_types": [
+        "BZ"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "有转产后时间",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "time_order",
+        "earlier": "last_record_time",
+        "later": "postpartum_transfer_time",
+        "allow_equal": false,
+        "max_gap_minutes": null
+      },
+      "params": {},
+      "locator": {},
+      "message": "转产后仍有病重护理记录（末次记录 {earlier}，晚于转出时间 {later}）",
+      "suggestion": "转产后停止病重记录",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 病重单第6项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-X-01",
+      "name": "破膜时间一致",
+      "problem_types": [
+        22,
+        36,
+        47
+      ],
+      "rule_family": "cross",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "同一事件的破膜时间在不同文书中均可识别",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "cross_doc_equal",
+        "field": "rom_time",
+        "docs": [
+          "DC",
+          "CC",
+          "CY",
+          "FM"
+        ],
+        "tolerance_minutes": 0.0,
+        "tolerance": 0.0,
+        "normalize": "datetime"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{field}不一致：{values}",
+      "suggestion": "核对各文书破膜时间并统一",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 分娩单第6项、产程单第6项、催产单第2项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-X-02",
+      "name": "预产期一致",
+      "problem_types": [
+        32,
+        42,
+        62
+      ],
+      "rule_family": "cross",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "预产期在至少两份文书中出现",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "cross_doc_equal",
+        "field": "edc",
+        "docs": [
+          "CC",
+          "CY",
+          "DC"
+        ],
+        "tolerance_minutes": 0.0,
+        "tolerance": 0.0,
+        "normalize": "none"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{field}不一致：{values}",
+      "suggestion": "核对预产期并统一",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 产程单第1项、催产单第1项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-X-03",
+      "name": "分娩时间一致",
+      "problem_types": [
+        22,
+        68
+      ],
+      "rule_family": "cross",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "分娩时间在至少两份文书中出现",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "cross_doc_equal",
+        "field": "delivery_time",
+        "docs": [
+          "FM",
+          "XSE",
+          "TW",
+          "CC",
+          "HC"
+        ],
+        "tolerance_minutes": 0.0,
+        "tolerance": 0.0,
+        "normalize": "datetime"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{field}不一致：{values}",
+      "suggestion": "核对分娩时间并统一",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "历年汇总 查看重点 分娩单第5条",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-X-04",
+      "name": "新生儿出生体重一致",
+      "problem_types": [
+        28,
+        53
+      ],
+      "rule_family": "cross",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "出生体重在至少两份文书中出现",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "cross_doc_equal",
+        "field": "birth_weight",
+        "docs": [
+          "FM",
+          "XSE",
+          "TW"
+        ],
+        "tolerance_minutes": 0.0,
+        "tolerance": 0.0,
+        "normalize": "number"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{field}不一致：{values}",
+      "suggestion": "核对出生体重并统一",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 分娩单第9项、新生儿单第5项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-X-05",
+      "name": "新生儿转科时间一致",
+      "problem_types": [
+        6,
+        50
+      ],
+      "rule_family": "cross",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "新生儿转科时间在至少两份文书中出现",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "cross_doc_equal",
+        "field": "newborn_transfer_time",
+        "docs": [
+          "TW",
+          "XSE",
+          "YZ"
+        ],
+        "tolerance_minutes": 0.0,
+        "tolerance": 0.0,
+        "normalize": "datetime"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{field}不一致：{values}",
+      "suggestion": "核对转科时间并统一",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 体温单第12项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-X-06",
+      "name": "规律宫缩/临产时间一致",
+      "problem_types": [
+        22,
+        68
+      ],
+      "rule_family": "cross",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "警告",
+      "premise": "规律宫缩（临产）时间在至少两份文书中出现",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "cross_doc_equal",
+        "field": "labor_onset_time",
+        "docs": [
+          "HC",
+          "FM",
+          "CC"
+        ],
+        "tolerance_minutes": 0.0,
+        "tolerance": 0.0,
+        "normalize": "datetime"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{field}不一致：{values}",
+      "suggestion": "核对规律宫缩时间并统一",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 核查单第3项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-X-07",
+      "name": "胎位一致",
+      "problem_types": [
+        33,
+        53
+      ],
+      "rule_family": "cross",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "胎位在至少两份文书中出现",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "cross_doc_equal",
+        "field": "fetal_position",
+        "docs": [
+          "CC",
+          "FM",
+          "XSE"
+        ],
+        "tolerance_minutes": 0.0,
+        "tolerance": 0.0,
+        "normalize": "text"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{field}不一致：{values}",
+      "suggestion": "核对胎位并统一",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 产程单第10项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    },
+    {
+      "rule_no": "R-X-08",
+      "name": "孕周/孕产次一致",
+      "problem_types": [
+        53
+      ],
+      "rule_family": "cross",
+      "doc_types": [
+        "*"
+      ],
+      "template_versions": [
+        "*"
+      ],
+      "tier": "L1",
+      "output_kind": "issue",
+      "severity": "提示",
+      "premise": "孕周在至少两份文书中出现",
+      "requires_profile": [],
+      "profile_when": null,
+      "required_fields": [],
+      "condition": {
+        "type": "cross_doc_equal",
+        "field": "gestational_weeks",
+        "docs": [
+          "XSE",
+          "FM",
+          "DC"
+        ],
+        "tolerance_minutes": 0.0,
+        "tolerance": 0.0,
+        "normalize": "text"
+      },
+      "params": {},
+      "locator": {},
+      "message": "{field}不一致：{values}",
+      "suggestion": "核对孕周并统一",
+      "quality": {
+        "min_confidence": null,
+        "on_low_confidence": "needs_review"
+      },
+      "exceptions": [],
+      "ai_assist": false,
+      "ai_instruction": "",
+      "confirmation_status": "待科室确认",
+      "basis": "勾选表 新生儿单第5项",
+      "owner": "待定",
+      "enabled": true,
+      "draft": false,
+      "version": "0.1",
+      "test_cases": [],
+      "preset_version": 1
+    }
+  ]
+}

@@ -1,0 +1,121 @@
+{
+  "case_code": "SIM-P20261128-0001",
+  "identity": {
+    "patient_name": "测试患者甲",
+    "sex": "女",
+    "age": "28",
+    "department": "产科",
+    "bed_no": "12",
+    "inpatient_no": "T000001",
+    "admission_datetime": "2026-11-28 08:00"
+  },
+  "profile": {
+    "delivery_mode": "顺产",
+    "analgesia": false,
+    "critical": false,
+    "surgery": false,
+    "newborn_transfer": false,
+    "discharged": false,
+    "fetus_count": 1
+  },
+  "documents": [
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_体温单.pdf",
+      "doc_type": "TW",
+      "doc_type_name": "体温单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_医嘱单.pdf",
+      "doc_type": "YZ",
+      "doc_type_name": "医嘱单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_分娩单.pdf",
+      "doc_type": "FM",
+      "doc_type_name": "分娩单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_产程单.pdf",
+      "doc_type": "CC",
+      "doc_type_name": "产程单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_催产单.pdf",
+      "doc_type": "CY",
+      "doc_type_name": "催产单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_新生儿单.pdf",
+      "doc_type": "XSE",
+      "doc_type_name": "新生儿单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_待产单.pdf",
+      "doc_type": "DC",
+      "doc_type_name": "待产单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_核查单.pdf",
+      "doc_type": "HC",
+      "doc_type_name": "核查单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_护理单.pdf",
+      "doc_type": "HL",
+      "doc_type_name": "护理单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_体征单.pdf",
+      "doc_type": "TZ",
+      "doc_type_name": "体征单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_血糖单.pdf",
+      "doc_type": "XT",
+      "doc_type_name": "血糖单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001_测试患者甲_病重单.pdf",
+      "doc_type": "BZ",
+      "doc_type_name": "病重单",
+      "template_version": "v1",
+      "pages": 1,
+      "expected_issues": []
+    }
+  ],
+  "expected_issues": [],
+  "note": "标准病例（开发自造模拟样本）：所有文书齐全、字段完整，预期不命中已配置的 L1 规则"
+}

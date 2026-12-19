@@ -1,0 +1,163 @@
+{
+  "case_code": "SIM-P20261128-0001-D",
+  "identity": {
+    "patient_name": "测试患者甲",
+    "sex": "女",
+    "age": "28",
+    "department": "产科",
+    "bed_no": "12",
+    "inpatient_no": "T000001",
+    "admission_datetime": "2026-11-28 08:00"
+  },
+  "profile": {
+    "delivery_mode": "顺产",
+    "analgesia": false,
+    "critical": false,
+    "surgery": false,
+    "newborn_transfer": false,
+    "discharged": false,
+    "fetus_count": 1
+  },
+  "documents": [
+    {
+      "file": "SIM-P20261128-0001-D_体温单.pdf",
+      "doc_type": "TW",
+      "doc_type_name": "体温单",
+      "injected": {
+        "adm_T": "",
+        "weight_delivery": "",
+        "stool_amount": [
+          "少量",
+          ""
+        ]
+      },
+      "defects": [],
+      "expected_issues": [
+        "R-TW-01",
+        "R-TW-02",
+        "R-TW-06"
+      ]
+    },
+    {
+      "file": "SIM-P20261128-0001-D_医嘱单.pdf",
+      "doc_type": "YZ",
+      "doc_type_name": "医嘱单",
+      "injected": {},
+      "defects": [],
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001-D_分娩单.pdf",
+      "doc_type": "FM",
+      "doc_type_name": "分娩单",
+      "injected": {
+        "drug_route": "肠线",
+        "rom_time": "2026-11-28 07:10"
+      },
+      "defects": [],
+      "expected_issues": [
+        "R-FM-01",
+        "R-X-01"
+      ]
+    },
+    {
+      "file": "SIM-P20261128-0001-D_产程单.pdf",
+      "doc_type": "CC",
+      "doc_type_name": "产程单",
+      "injected": {},
+      "defects": [],
+      "expected_issues": [
+        "R-X-01"
+      ]
+    },
+    {
+      "file": "SIM-P20261128-0001-D_催产单.pdf",
+      "doc_type": "CY",
+      "doc_type_name": "催产单",
+      "injected": {},
+      "defects": [],
+      "expected_issues": [
+        "R-X-01"
+      ]
+    },
+    {
+      "file": "SIM-P20261128-0001-D_新生儿单.pdf",
+      "doc_type": "XSE",
+      "doc_type_name": "新生儿单",
+      "injected": {
+        "apgar5": ""
+      },
+      "defects": [],
+      "expected_issues": [
+        "R-XSE-01"
+      ]
+    },
+    {
+      "file": "SIM-P20261128-0001-D_待产单.pdf",
+      "doc_type": "DC",
+      "doc_type_name": "待产单",
+      "injected": {
+        "fh_time": [
+          "2026-11-28 08:00",
+          "2026-11-28 14:00",
+          "2026-11-28 16:00"
+        ]
+      },
+      "defects": [],
+      "expected_issues": [
+        "R-DC-01",
+        "R-X-01"
+      ]
+    },
+    {
+      "file": "SIM-P20261128-0001-D_核查单.pdf",
+      "doc_type": "HC",
+      "doc_type_name": "核查单",
+      "injected": {},
+      "defects": [],
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001-D_护理单.pdf",
+      "doc_type": "HL",
+      "doc_type_name": "护理单",
+      "injected": {},
+      "defects": [],
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001-D_体征单.pdf",
+      "doc_type": "TZ",
+      "doc_type_name": "体征单",
+      "injected": {},
+      "defects": [],
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001-D_血糖单.pdf",
+      "doc_type": "XT",
+      "doc_type_name": "血糖单",
+      "injected": {},
+      "defects": [],
+      "expected_issues": []
+    },
+    {
+      "file": "SIM-P20261128-0001-D_病重单.pdf",
+      "doc_type": "BZ",
+      "doc_type_name": "病重单",
+      "injected": {},
+      "defects": [],
+      "expected_issues": []
+    }
+  ],
+  "expected_issues": [
+    "R-TW-01",
+    "R-TW-02",
+    "R-TW-06",
+    "R-FM-01",
+    "R-XSE-01",
+    "R-DC-01",
+    "R-X-01"
+  ],
+  "note": "缺陷病例：注入已知错误（入院体温漏填、大便只填一项、分娩日体重漏填、卡孕栓途径写成肠线、Apgar 5分钟漏填、胎心间隔超过4小时、破膜时间与产程单等不一致），用于端到端回归"
+}

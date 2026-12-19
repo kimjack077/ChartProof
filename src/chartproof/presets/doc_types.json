@@ -1,0 +1,90 @@
+{
+  "pack_version": 1,
+  "note": "预置文书类型（V7 FR-16）：历年汇总中的 12 类，简称用于规则编号。",
+  "doc_types": [
+    {
+      "code": "TW",
+      "abbreviation": "TW",
+      "name": "体温单",
+      "description": "体温记录单（含曲线、出入量、体重、大便、疼痛评分等）",
+      "sort_order": 1
+    },
+    {
+      "code": "YZ",
+      "abbreviation": "YZ",
+      "name": "医嘱单",
+      "description": "长期医嘱单、临时医嘱单",
+      "sort_order": 2
+    },
+    {
+      "code": "FM",
+      "abbreviation": "FM",
+      "name": "分娩单",
+      "description": "分娩记录单",
+      "sort_order": 3
+    },
+    {
+      "code": "CC",
+      "abbreviation": "CC",
+      "name": "产程单",
+      "description": "产程记录单",
+      "sort_order": 4
+    },
+    {
+      "code": "CY",
+      "abbreviation": "CY",
+      "name": "催产单",
+      "description": "催产素静滴记录单",
+      "sort_order": 5
+    },
+    {
+      "code": "XSE",
+      "abbreviation": "XSE",
+      "name": "新生儿单",
+      "description": "新生儿记录单",
+      "sort_order": 6
+    },
+    {
+      "code": "DC",
+      "abbreviation": "DC",
+      "name": "待产单",
+      "description": "待产记录单",
+      "sort_order": 7
+    },
+    {
+      "code": "HC",
+      "abbreviation": "HC",
+      "name": "核查单",
+      "description": "产房护理核查单（临产、接产、产后 2 小时）",
+      "sort_order": 8
+    },
+    {
+      "code": "HL",
+      "abbreviation": "HL",
+      "name": "护理单",
+      "description": "一般护理记录单",
+      "sort_order": 9
+    },
+    {
+      "code": "TZ",
+      "abbreviation": "TZ",
+      "name": "体征单",
+      "description": "生命体征、心电监护记录单",
+      "sort_order": 10
+    },
+    {
+      "code": "XT",
+      "abbreviation": "XT",
+      "name": "血糖单",
+      "description": "血糖监测记录单",
+      "sort_order": 11
+    },
+    {
+      "code": "BZ",
+      "abbreviation": "BZ",
+      "name": "病重单",
+      "description": "病重（病危）患者护理记录单",
+      "sort_order": 12
+    }
+  ]
+}

@@ -1,0 +1,782 @@
+{
+  "format": "chartproof-template",
+  "template": {
+    "doc_type_code": "YZ",
+    "name": "医嘱单（模拟样本模板）",
+    "version": "v1",
+    "status": "enabled",
+    "layout": "single",
+    "page_count_hint": 1,
+    "note": "开发自造模拟样本配套模板；真实 HIS 导出 PDF 到位后替换或另建模板",
+    "sample_page_size": [
+      595.2755905511812,
+      841.8897637795277
+    ],
+    "match": {
+      "required_texts": [
+        "医嘱单",
+        "医嘱内容",
+        "护士签名"
+      ],
+      "title_text": "医嘱单",
+      "min_match_ratio": 0.7,
+      "page_markers": {}
+    },
+    "fields": [
+      {
+        "field_code": "patient_name",
+        "name": "姓名",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.1259920634920635,
+          0.024349981294425734,
+          0.23014550264550263,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.1259920634920635,
+              0.024349981294425734,
+              0.23014550264550263,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "sex",
+        "name": "性别",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.30238095238095236,
+          0.024349981294425734,
+          0.34269841269841267,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.30238095238095236,
+              0.024349981294425734,
+              0.34269841269841267,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 1,
+        "preset_key": null
+      },
+      {
+        "field_code": "age",
+        "name": "年龄",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.4149338624338624,
+          0.024349981294425734,
+          0.4653306878306878,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.4149338624338624,
+              0.024349981294425734,
+              0.4653306878306878,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 2,
+        "preset_key": null
+      },
+      {
+        "field_code": "department",
+        "name": "科室",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.5375661375661375,
+          0.024349981294425734,
+          0.6047619047619047,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.5375661375661375,
+              0.024349981294425734,
+              0.6047619047619047,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 3,
+        "preset_key": null
+      },
+      {
+        "field_code": "bed_no",
+        "name": "床号",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.6769973544973544,
+          0.024349981294425734,
+          0.7173148148148147,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.6769973544973544,
+              0.024349981294425734,
+              0.7173148148148147,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 4,
+        "preset_key": null
+      },
+      {
+        "field_code": "inpatient_no",
+        "name": "住院号",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.8152116402116403,
+          0.024349981294425734,
+          0.9361640211640212,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.8152116402116403,
+              0.024349981294425734,
+              0.9361640211640212,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 5,
+        "preset_key": null
+      },
+      {
+        "field_code": "admission_date",
+        "name": "入院日期",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.15455026455026455,
+          0.046918256640478856,
+          0.3158201058201058,
+          0.06473531612420501
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.15455026455026455,
+              0.046918256640478856,
+              0.3158201058201058,
+              0.06473531612420501
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 6,
+        "preset_key": null
+      },
+      {
+        "field_code": "admission_datetime",
+        "name": "入院时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.15455026455026455,
+          0.046918256640478856,
+          0.3158201058201058,
+          0.06473531612420501
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.15455026455026455,
+              0.046918256640478856,
+              0.3158201058201058,
+              0.06473531612420501
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 7,
+        "preset_key": null
+      },
+      {
+        "field_code": "order_content",
+        "name": "医嘱内容",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.13439153439153437,
+          0.12174990647212867,
+          0.2654232804232804,
+          0.1633230452674897
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.13439153439153437,
+              0.12174990647212867,
+              0.2654232804232804,
+              0.1633230452674897
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "yz",
+        "min_rows": 2,
+        "sort_order": 8,
+        "preset_key": null
+      },
+      {
+        "field_code": "order_frequency",
+        "name": "频次",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.27214285714285713,
+          0.12174990647212867,
+          0.33597883597883593,
+          0.1633230452674897
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.27214285714285713,
+              0.12174990647212867,
+              0.33597883597883593,
+              0.1633230452674897
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "yz",
+        "min_rows": 2,
+        "sort_order": 9,
+        "preset_key": null
+      },
+      {
+        "field_code": "order_status",
+        "name": "医嘱状态",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.34269841269841267,
+          0.12174990647212867,
+          0.40989417989417987,
+          0.1633230452674897
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.34269841269841267,
+              0.12174990647212867,
+              0.40989417989417987,
+              0.1633230452674897
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "yz",
+        "min_rows": 2,
+        "sort_order": 10,
+        "preset_key": null
+      },
+      {
+        "field_code": "order_start",
+        "name": "开始时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.4166137566137566,
+          0.12174990647212867,
+          0.5510052910052909,
+          0.1633230452674897
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.4166137566137566,
+              0.12174990647212867,
+              0.5510052910052909,
+              0.1633230452674897
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "yz",
+        "min_rows": 2,
+        "sort_order": 11,
+        "preset_key": null
+      },
+      {
+        "field_code": "order_stop",
+        "name": "停止时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.5577248677248676,
+          0.12174990647212867,
+          0.692116402116402,
+          0.1633230452674897
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.5577248677248676,
+              0.12174990647212867,
+              0.692116402116402,
+              0.1633230452674897
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "yz",
+        "min_rows": 2,
+        "sort_order": 12,
+        "preset_key": null
+      },
+      {
+        "field_code": "exec_datetime",
+        "name": "执行时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.6988359788359788,
+          0.12174990647212867,
+          0.8332275132275132,
+          0.1633230452674897
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.6988359788359788,
+              0.12174990647212867,
+              0.8332275132275132,
+              0.1633230452674897
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "yz",
+        "min_rows": 2,
+        "sort_order": 13,
+        "preset_key": null
+      },
+      {
+        "field_code": "nurse_sign",
+        "name": "护士签名",
+        "data_type": "bool",
+        "region_type": "signature",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.8483465608465608,
+          0.1211560044893378,
+          0.9273015873015872,
+          0.1425364758698092
+        ],
+        "extractors": [
+          {
+            "kind": "signature",
+            "bbox": null,
+            "page_index": null,
+            "anchor": "临时",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": [
+              0.7668716931216931,
+              -0.005642068836513275,
+              0.8172685185185184,
+              0.005642068836513303
+            ],
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "yz",
+        "min_rows": 0,
+        "sort_order": 14,
+        "preset_key": null
+      },
+      {
+        "field_code": "newborn_transfer_time",
+        "name": "新生儿转科时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.1973875661375661,
+          0.17638888888888887,
+          0.392255291005291,
+          0.194205948372615
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.1973875661375661,
+              0.17638888888888887,
+              0.392255291005291,
+              0.194205948372615
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 15,
+        "preset_key": null
+      }
+    ],
+    "preset_key": null,
+    "preset_version": 1
+  }
+}

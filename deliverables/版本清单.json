@@ -1,0 +1,488 @@
+{
+  "app_version": "0.1.0",
+  "python": "3.11.9",
+  "components": [
+    [
+      "PySide6",
+      "6.8.3"
+    ],
+    [
+      "rapidocr",
+      "3.10.1"
+    ],
+    [
+      "onnxruntime",
+      "1.32.0"
+    ],
+    [
+      "numpy",
+      "2.4.6"
+    ],
+    [
+      "opencv-python-headless",
+      "5.1.0.95"
+    ],
+    [
+      "Pillow",
+      "13.0.0"
+    ],
+    [
+      "pillow-heif",
+      "1.9.0"
+    ],
+    [
+      "pypdfium2",
+      "5.15.2"
+    ],
+    [
+      "pdfplumber",
+      "0.11.11"
+    ],
+    [
+      "openpyxl",
+      "3.1.5"
+    ],
+    [
+      "PyYAML",
+      "6.0.5"
+    ],
+    [
+      "pydantic",
+      "2.14.4"
+    ],
+    [
+      "reportlab",
+      "5.1.3"
+    ]
+  ],
+  "ocr": {
+    "directory": "D:\\software\\ChartProof\\.venv\\Lib\\site-packages\\rapidocr\\models",
+    "files": [
+      {
+        "name": "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+        "path": "D:\\software\\ChartProof\\.venv\\Lib\\site-packages\\rapidocr\\models\\ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+        "size": 585532,
+        "size_label": "571.8 KB"
+      },
+      {
+        "name": "PP-OCRv6_det_small.onnx",
+        "path": "D:\\software\\ChartProof\\.venv\\Lib\\site-packages\\rapidocr\\models\\PP-OCRv6_det_small.onnx",
+        "size": 9929594,
+        "size_label": "9.5 MB"
+      },
+      {
+        "name": "PP-OCRv6_rec_small.onnx",
+        "path": "D:\\software\\ChartProof\\.venv\\Lib\\site-packages\\rapidocr\\models\\PP-OCRv6_rec_small.onnx",
+        "size": 21234383,
+        "size_label": "20.3 MB"
+      }
+    ]
+  },
+  "platform": "Windows-10-10.0.26300-SP0",
+  "schema_version": 2,
+  "presets_version": 1,
+  "rules_total": 75,
+  "rules_user_modified": 0,
+  "templates_total": 12,
+  "templates_enabled": 12,
+  "dictionaries_total": 25,
+  "roster_total": 0,
+  "problem_types": 94,
+  "db_size": "4.0 KB",
+  "generated_at": "2026-12-19T17:09:15",
+  "install_requirements": "Windows 10/11 64 位；Python 3.11（安装包已随带运行时）；默认离线；OCR 模型随包（RapidOCR 自带的 PP-OCR 模型）",
+  "ocr_models": [
+    {
+      "name": "ch_ppocr_mobile_v2.0_cls_mobile.onnx",
+      "size": 585532,
+      "size_label": "571.8 KB",
+      "sha256": "e47acedf663230f8863ff1ab0e64dd2d82b838fceb5957146dab185a89d6215c"
+    },
+    {
+      "name": "PP-OCRv6_det_small.onnx",
+      "size": 9929594,
+      "size_label": "9.5 MB",
+      "sha256": "090f04abcd9d9a7498bc4ebf677e4cb9bdce1fe4197ddb7e529f1ef44e1ff94f"
+    },
+    {
+      "name": "PP-OCRv6_rec_small.onnx",
+      "size": 21234383,
+      "size_label": "20.3 MB",
+      "sha256": "6f327246b50388f3c176ae304bd95767ea6dc0c9ae92153ef8cbe210b3c14884"
+    }
+  ],
+  "presets_files": [
+    {
+      "file": "chartproof/presets/check_items.json",
+      "sha256": "90b2e2738138b56d3c740474a71f2f0d250a7c1b2fa96dd950293a9133c4c885",
+      "size": 28706
+    },
+    {
+      "file": "chartproof/presets/dictionaries.json",
+      "sha256": "6233e091bd93587cab883d285cda03f63af35c14c2e4daef0a8bd02a6a28fd3e",
+      "size": 9083
+    },
+    {
+      "file": "chartproof/presets/doc_types.json",
+      "sha256": "cd0f1550eb04b4cbb50ff4415ce8fe37560767978052a539b301fa9561e491dc",
+      "size": 2242
+    },
+    {
+      "file": "chartproof/presets/field_names.json",
+      "sha256": "61920b1d38a8effb123f6ced072ddb5baf24d12a64815edd51f5751d0b9b82d8",
+      "size": 6270
+    },
+    {
+      "file": "chartproof/presets/problem_types.json",
+      "sha256": "a22cf00bd9d8176e18efe8acfbebd55bf12cab2b6fc67efc38f86c9226e35a05",
+      "size": 45179
+    },
+    {
+      "file": "chartproof/presets/rules.json",
+      "sha256": "39196cbc63e263c18d9501ff31a8fa5ebbb38d514f00712de4a2875373d5a284",
+      "size": 102726
+    },
+    {
+      "file": "chartproof/presets/templates/BZ.json",
+      "sha256": "065a5428015138f222ba1e83724b5eb1492f70fe4bee0ef4958f743ab3b25c3b",
+      "size": 28038
+    },
+    {
+      "file": "chartproof/presets/templates/CC.json",
+      "sha256": "e4cba97fa252525e119e512557d464c62df556db6d426dbf399c1bdb643bcab4",
+      "size": 26790
+    },
+    {
+      "file": "chartproof/presets/templates/CY.json",
+      "sha256": "08085a2e4ec84391a395ba77bb2465189750ca50765588bfea718e4d8f395d44",
+      "size": 18956
+    },
+    {
+      "file": "chartproof/presets/templates/DC.json",
+      "sha256": "14e706611ff768bb938c8406ff529d1d5b0172b73852053f95c6576e81289a5c",
+      "size": 25434
+    },
+    {
+      "file": "chartproof/presets/templates/FM.json",
+      "sha256": "77d9983bb1ccf9195cb9f862a71721039e5bb0f336d3ac4d72f90d4f8d0c5a2b",
+      "size": 28098
+    },
+    {
+      "file": "chartproof/presets/templates/HC.json",
+      "sha256": "14bee8b0dd0babfaf7e92643336b9a7450330c4d2d66354b7c825a6f707ffc6a",
+      "size": 26769
+    },
+    {
+      "file": "chartproof/presets/templates/HL.json",
+      "sha256": "2eb873adbf7e3db2c5e943dec3fcb793684e7d2a61d0c1aedadd9b89b03daa27",
+      "size": 22866
+    },
+    {
+      "file": "chartproof/presets/templates/TW.json",
+      "sha256": "d5a60301de07237bd4e9bf0f7313d7aeaf753e8b4fc40d982e8f3735eff0723b",
+      "size": 51980
+    },
+    {
+      "file": "chartproof/presets/templates/TZ.json",
+      "sha256": "154222ef3029188d209c6d230a2d8b53a450a4e1e5e4261ba80e20d90a6b6960",
+      "size": 21633
+    },
+    {
+      "file": "chartproof/presets/templates/XSE.json",
+      "sha256": "05ced38ae11e963b7a43e3c196fa7b0f016c9f3137d85a5537f84b032c2efe6f",
+      "size": 26792
+    },
+    {
+      "file": "chartproof/presets/templates/XT.json",
+      "sha256": "d00f2d41917c04ef081a01ab43abe789a3aafec3a12e3c7f7c6895eb18c85540",
+      "size": 17657
+    },
+    {
+      "file": "chartproof/presets/templates/YZ.json",
+      "sha256": "c2a511f971feda9589de4a3ca1c1b8b80e76d81fb6cdc5172a6d17fbb9551551",
+      "size": 21565
+    }
+  ],
+  "source_files": [
+    {
+      "file": "src/chartproof/__init__.py",
+      "sha256": "ca8081393d07963c9689389b96358f382fe97b9c3a872144ad02b918a34b9b02"
+    },
+    {
+      "file": "src/chartproof/__main__.py",
+      "sha256": "dde6c7af48b84430fcfbe3bb5ae3c02fbf561f4bb5276008bf7f5a3b5950e5df"
+    },
+    {
+      "file": "src/chartproof/config.py",
+      "sha256": "3b53740e554d11f9fde0435656843882ff32fe8b2fc3655d08436f383f76145f"
+    },
+    {
+      "file": "src/chartproof/core/__init__.py",
+      "sha256": "e66146e47b34cea13761df12091e324682919e74603f1bed9ce4c915860096c0"
+    },
+    {
+      "file": "src/chartproof/core/imaging/__init__.py",
+      "sha256": "45746220b8a761b0b0a9f954ddbfe7ead8da3ac28a18364beaa714401002633c"
+    },
+    {
+      "file": "src/chartproof/core/imaging/curves.py",
+      "sha256": "d38a10db1db25ef8631d422d0c7ba93b9dd00926e05153fc33f4f3d586fbb476"
+    },
+    {
+      "file": "src/chartproof/core/imaging/preprocess.py",
+      "sha256": "ae51f11a5225543b287214d698b8dad07f8439a4a0083fee33d61e4a32826868"
+    },
+    {
+      "file": "src/chartproof/core/imaging/regions.py",
+      "sha256": "0f8380d5ad19e48899b69e175dea89a7c79a17f13242d981b753c056ad6749e6"
+    },
+    {
+      "file": "src/chartproof/core/ocr.py",
+      "sha256": "4d4ee316a07822b874ad315be21d7529a071356e61f0f318a50f1365347756a9"
+    },
+    {
+      "file": "src/chartproof/core/pdf.py",
+      "sha256": "82b3d21ea6cfdbf007961324780b389e07d2fea01ebadba549d4dd2f6cc15b02"
+    },
+    {
+      "file": "src/chartproof/core/quality.py",
+      "sha256": "138d6209ba85df506bcac2871b0bd7661650bd7f36fb948c4c6e5363ba1c8374"
+    },
+    {
+      "file": "src/chartproof/core/rules/__init__.py",
+      "sha256": "0bb52df28a8d84da72b3eaacbe3660da5eef2353497e48d2c9cabbf58c637059"
+    },
+    {
+      "file": "src/chartproof/core/rules/conclusion.py",
+      "sha256": "d3aa0da925f81e00e3ffcb502f5c572c181fea621d8bd0868aae7c1fac198522"
+    },
+    {
+      "file": "src/chartproof/core/rules/conditions.py",
+      "sha256": "b9ec21aacf8d01ea19512a554cff780c4d5bd1eb44c3976463b3ac8d23955c4d"
+    },
+    {
+      "file": "src/chartproof/core/rules/context.py",
+      "sha256": "f7acb2ba06af8c4649bb3176614b0d914302085c632e46ea5a347f65db301e53"
+    },
+    {
+      "file": "src/chartproof/core/rules/engine.py",
+      "sha256": "2b2f450caae5fedf54fdb8b403e267d96f80401e28615b0b6a8aa1af5fdf35d4"
+    },
+    {
+      "file": "src/chartproof/core/rules/expressions.py",
+      "sha256": "8f1eeaedbb32c8c5d1b355f199c51f872f07987b1953b07501034721faffb91a"
+    },
+    {
+      "file": "src/chartproof/core/rules/model.py",
+      "sha256": "f2e31e574d8626a0730390f531f200dcffbd7fefe5822dc7d4851285da251c63"
+    },
+    {
+      "file": "src/chartproof/core/rules/regexgen.py",
+      "sha256": "e9dd677359d1a768bc5bf549324d852af7d426c9eb00d7ed51c38aae6d6b1ec7"
+    },
+    {
+      "file": "src/chartproof/core/rules/samples.py",
+      "sha256": "d6607d4846f8d3968b91809f240743fe32741772df161136ca672cca916b8df9"
+    },
+    {
+      "file": "src/chartproof/core/rules/stdcases.py",
+      "sha256": "d103e0182f8dc42a6657316977d3285a10b2d2e1467ae3c2dd7a431b18f2e6c2"
+    },
+    {
+      "file": "src/chartproof/core/rules/testcases.py",
+      "sha256": "3d7b3b713557d42d6d6903d7b19e65ac99726ecba92c56c143188104de1a538a"
+    },
+    {
+      "file": "src/chartproof/core/rules/values.py",
+      "sha256": "97f3a3420a4624214534321900ebcd653e93eb06583c2aede46b994f4cc06d1f"
+    },
+    {
+      "file": "src/chartproof/core/templates/__init__.py",
+      "sha256": "4bca02e874caaa6f71dea6daaeade273fa93eaecbd8deaa9f6c802df2ded1e04"
+    },
+    {
+      "file": "src/chartproof/core/templates/extract.py",
+      "sha256": "05da1b5ef2af8db14430bebad7a45998694083d61e2bb4824d989d65c9eccee9"
+    },
+    {
+      "file": "src/chartproof/core/templates/identity.py",
+      "sha256": "40197ac201e7dfbf6b5cfc07d66c5bba92d59b26d75aa50bd806993a785a7794"
+    },
+    {
+      "file": "src/chartproof/core/templates/model.py",
+      "sha256": "874550571ae7463d98bdeb76a3b9a4da7feefa739e039d2e0f2562281cf94a7f"
+    },
+    {
+      "file": "src/chartproof/db/__init__.py",
+      "sha256": "39ee52bd51d426244de791fdb83ae3520ffd78a477d35d10a2f33693cb513963"
+    },
+    {
+      "file": "src/chartproof/db/connection.py",
+      "sha256": "284c687b6e6cf9dadb1f0986cd0d7647d7362cac02f00a3de920f2b6fafddc76"
+    },
+    {
+      "file": "src/chartproof/db/migrations.py",
+      "sha256": "c67849ae431188bd1c9730f59ca9bbf570ae90c15bd97cebef614bd948fc61da"
+    },
+    {
+      "file": "src/chartproof/db/repo.py",
+      "sha256": "9118200d1feb5e572c9962e1a0552b9c85b3f2362bd3ebd8cb7b13f2364e313c"
+    },
+    {
+      "file": "src/chartproof/db/schema.py",
+      "sha256": "56fce2ee5aef623a99863688c6a54608b2962a49130d1d41c02dc5731e92bd44"
+    },
+    {
+      "file": "src/chartproof/launch.py",
+      "sha256": "6c42db79339447c628ba2606c1ac212b3aba0fc9d78756b1eb4a280f12a94f6e"
+    },
+    {
+      "file": "src/chartproof/ledger.py",
+      "sha256": "e4eabb1650a8e1e344e86c40c50d2170a184b15c500560fef6adc855db796308"
+    },
+    {
+      "file": "src/chartproof/operator.py",
+      "sha256": "707304f088b6f95f8635c1d1278bcbd451165cada9a670c873f90e6d85257561"
+    },
+    {
+      "file": "src/chartproof/presets.py",
+      "sha256": "f7de5055deae95032a00ea5874ca03dffc796622132dda9c0624bd0abc17e26c"
+    },
+    {
+      "file": "src/chartproof/services/__init__.py",
+      "sha256": "e44927656cf41c8b766d0645297a44da01deba48ad821561c2ceaad7c6a52f95"
+    },
+    {
+      "file": "src/chartproof/services/ai.py",
+      "sha256": "03c514f4870f17ef3a6cb36724b6b29c34a00a3e9e4f0fab99d361009d247f4c"
+    },
+    {
+      "file": "src/chartproof/services/audit.py",
+      "sha256": "7b080859c24a2c32c2a0e1284a5a51123d853e4f6c93a4d5ee004a9a008a2dd3"
+    },
+    {
+      "file": "src/chartproof/services/backup.py",
+      "sha256": "e79d62463dc118490959a90aadf591c0788da22f291c8f87b468d539337be416"
+    },
+    {
+      "file": "src/chartproof/services/cases.py",
+      "sha256": "4ac499c31e31b550464f43518ae70a63d4e5d0e3484272a80f767e72bef5425a"
+    },
+    {
+      "file": "src/chartproof/services/corrections.py",
+      "sha256": "2d98d2cf51608d101bc4049c9ec1c77aa41ec468a38746f2eb8c3ee5c8fd794e"
+    },
+    {
+      "file": "src/chartproof/services/dictionaries.py",
+      "sha256": "a43df730d55edb4ed074135be4dce53d5f7cadff5882b64c0d6ce0f37733223c"
+    },
+    {
+      "file": "src/chartproof/services/documents.py",
+      "sha256": "f8fccd877b7edff052e66ced34b1ccdf2eb16d1d4eddc9208f868db4952a5af5"
+    },
+    {
+      "file": "src/chartproof/services/exports.py",
+      "sha256": "79c224656c38731df3d763456a380ccf517ad50388603d208b546855dffcc3ae"
+    },
+    {
+      "file": "src/chartproof/services/pipeline.py",
+      "sha256": "078b6addd87a0589a9d92eb4136eef47af44d305b51cbde2168ed3c59673c819"
+    },
+    {
+      "file": "src/chartproof/services/queries.py",
+      "sha256": "17a626889611224e2822369650bd7a65c4f46d9128654a8f4ed3e03b6460aba5"
+    },
+    {
+      "file": "src/chartproof/services/recognize.py",
+      "sha256": "14e5186338180636e85f92c3988ab7dcea0a82d4c12efc035858813f2ac7b97a"
+    },
+    {
+      "file": "src/chartproof/services/results.py",
+      "sha256": "6abea4f7a2d7c611dc4186ef4c86e8222ce835801fde4bf84714371e2788cd08"
+    },
+    {
+      "file": "src/chartproof/services/settings.py",
+      "sha256": "af4cbe618b76d89f9119cbb2e49725d04ae7850c8a86773d6a3ce87f59eb5732"
+    },
+    {
+      "file": "src/chartproof/services/staff.py",
+      "sha256": "56dd1a7e1d8255347916baef714f55cc973c35758fecd317b9224a388fba7a6c"
+    },
+    {
+      "file": "src/chartproof/services/tasks.py",
+      "sha256": "5f555a10b1343cc8fc713537e8cdbe39c0dbe1b90e3ceb3b4276373b3b8f6a79"
+    },
+    {
+      "file": "src/chartproof/services/templates.py",
+      "sha256": "768dbd17b2795b3a68c242c03c17bb421c567c7ac8e2260b077969758ebba32f"
+    },
+    {
+      "file": "src/chartproof/simdocs/__init__.py",
+      "sha256": "77fa55df5ee97dd0a323b6fc56070b625058daeb1cc67501991055d5f3209aae"
+    },
+    {
+      "file": "src/chartproof/simdocs/docs.py",
+      "sha256": "680acfbfa109ac730c1dec6e4158da3ac278c41882b15411816dbdf5682e206d"
+    },
+    {
+      "file": "src/chartproof/simdocs/layout.py",
+      "sha256": "4ea57c51e7bc79275a83b5798fa9f14ea2edfd49b85a7f556a2e9a70878918bd"
+    },
+    {
+      "file": "src/chartproof/ui/__init__.py",
+      "sha256": "0e9118756b14261f9ef445f889822fbcf62f41da3bb90f6c60ba1b89e0d40ab9"
+    },
+    {
+      "file": "src/chartproof/ui/context.py",
+      "sha256": "f6db9181cc5f5ea5181c658ec7c7953b281452793b8842fceaa0d4add78cf69a"
+    },
+    {
+      "file": "src/chartproof/ui/helpers.py",
+      "sha256": "a39e3f1307bc601da45b4fcd3fe8b1c3aeec39656fc0e31924b2190cc7ed3c71"
+    },
+    {
+      "file": "src/chartproof/ui/ledger_window.py",
+      "sha256": "50434a4eee268835fb794ba44cc1ed19cf978c302c46d654cd8990cabe0d0d58"
+    },
+    {
+      "file": "src/chartproof/ui/main_window.py",
+      "sha256": "c0b4906af293c1af803e1039ad4c02148f53d9eddba67bdbbc63ae5ceee11581"
+    },
+    {
+      "file": "src/chartproof/ui/manage_windows.py",
+      "sha256": "74183e054c54356be034f857b8bbba4f9efa3a9caf12039cc0a91ce408311876"
+    },
+    {
+      "file": "src/chartproof/ui/operator_dialog.py",
+      "sha256": "15ddb718ec1cd055dd494669a77469e335e480458c6ae042ce868725ebe3f878"
+    },
+    {
+      "file": "src/chartproof/ui/preview.py",
+      "sha256": "21abf8519852304bff0f8e56c115e270129584ceec865a4e3340bb9076e8cf94"
+    },
+    {
+      "file": "src/chartproof/ui/printing.py",
+      "sha256": "1e267e8ffeec63d82e32c8cd8bef44ed283f3816186a959cb5a6e2507dc07c85"
+    },
+    {
+      "file": "src/chartproof/ui/template_window.py",
+      "sha256": "d297b4d9cdbde3cf5071041d15c508a08500482d2f8855526832476d18992f24"
+    },
+    {
+      "file": "src/chartproof/ui/workbench.py",
+      "sha256": "fc698ae6ed33893ecc86d7d1cc3d204e40d0abb9b444e3eb2f4cf433a5cc6d5b"
+    },
+    {
+      "file": "src/chartproof/util.py",
+      "sha256": "656e42c801c40601a22bd828bbd640f60e564670d87102bbc2481d227e872b4c"
+    },
+    {
+      "file": "src/chartproof/version.py",
+      "sha256": "c62e1074eaca257c212b2e57ae824a614daf296968bb8b904ea6e8e596dc09b1"
+    }
+  ],
+  "build_tools": {
+    "pyinstaller": "6.22.3",
+    "inno_setup": "Inno Setup 6.7.4（已编译 ChartProof-Setup-0.1.0.exe）"
+  }
+}

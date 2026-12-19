@@ -1,0 +1,829 @@
+{
+  "format": "chartproof-template",
+  "template": {
+    "doc_type_code": "HL",
+    "name": "护理单（模拟样本模板）",
+    "version": "v1",
+    "status": "enabled",
+    "layout": "single",
+    "page_count_hint": 1,
+    "note": "开发自造模拟样本配套模板；真实 HIS 导出 PDF 到位后替换或另建模板",
+    "sample_page_size": [
+      595.2755905511812,
+      841.8897637795277
+    ],
+    "match": {
+      "required_texts": [
+        "护理单",
+        "一般护理记录",
+        "记录时间"
+      ],
+      "title_text": "护理单",
+      "min_match_ratio": 0.7,
+      "page_markers": {}
+    },
+    "fields": [
+      {
+        "field_code": "patient_name",
+        "name": "姓名",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.1259920634920635,
+          0.024349981294425734,
+          0.23014550264550263,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.1259920634920635,
+              0.024349981294425734,
+              0.23014550264550263,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "sex",
+        "name": "性别",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.30238095238095236,
+          0.024349981294425734,
+          0.34269841269841267,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.30238095238095236,
+              0.024349981294425734,
+              0.34269841269841267,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 1,
+        "preset_key": null
+      },
+      {
+        "field_code": "age",
+        "name": "年龄",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.4149338624338624,
+          0.024349981294425734,
+          0.4653306878306878,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.4149338624338624,
+              0.024349981294425734,
+              0.4653306878306878,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 2,
+        "preset_key": null
+      },
+      {
+        "field_code": "department",
+        "name": "科室",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.5375661375661375,
+          0.024349981294425734,
+          0.6047619047619047,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.5375661375661375,
+              0.024349981294425734,
+              0.6047619047619047,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 3,
+        "preset_key": null
+      },
+      {
+        "field_code": "bed_no",
+        "name": "床号",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.6769973544973544,
+          0.024349981294425734,
+          0.7173148148148147,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.6769973544973544,
+              0.024349981294425734,
+              0.7173148148148147,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 4,
+        "preset_key": null
+      },
+      {
+        "field_code": "inpatient_no",
+        "name": "住院号",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.8152116402116403,
+          0.024349981294425734,
+          0.9361640211640212,
+          0.04216704077815188
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.8152116402116403,
+              0.024349981294425734,
+              0.9361640211640212,
+              0.04216704077815188
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 5,
+        "preset_key": null
+      },
+      {
+        "field_code": "admission_date",
+        "name": "入院日期",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.15455026455026455,
+          0.046918256640478856,
+          0.3158201058201058,
+          0.06473531612420501
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.15455026455026455,
+              0.046918256640478856,
+              0.3158201058201058,
+              0.06473531612420501
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 6,
+        "preset_key": null
+      },
+      {
+        "field_code": "admission_datetime",
+        "name": "入院时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.15455026455026455,
+          0.046918256640478856,
+          0.3158201058201058,
+          0.06473531612420501
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.15455026455026455,
+              0.046918256640478856,
+              0.3158201058201058,
+              0.06473531612420501
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 7,
+        "preset_key": null
+      },
+      {
+        "field_code": "record_time",
+        "name": "记录时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.15455026455026455,
+          0.1276889263000374,
+          0.4166137566137566,
+          0.14550598578376353
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.15455026455026455,
+              0.1276889263000374,
+              0.4166137566137566,
+              0.14550598578376353
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 8,
+        "preset_key": null
+      },
+      {
+        "field_code": "nursing_note",
+        "name": "护理记录内容",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.06383597883597883,
+          0.14669378974934527,
+          0.9361640211640212,
+          0.18826692854470628
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.06383597883597883,
+              0.14669378974934527,
+              0.9361640211640212,
+              0.18826692854470628
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 9,
+        "preset_key": null
+      },
+      {
+        "field_code": "pain_admission",
+        "name": "入院疼痛评估",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.15455026455026455,
+          0.1965815563037785,
+          0.2822222222222222,
+          0.21439861578750463
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.15455026455026455,
+              0.1965815563037785,
+              0.2822222222222222,
+              0.21439861578750463
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 10,
+        "preset_key": null
+      },
+      {
+        "field_code": "pain_delivery",
+        "name": "分娩疼痛评估",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.37965608465608464,
+          0.1965815563037785,
+          0.5073280423280423,
+          0.21439861578750463
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.37965608465608464,
+              0.1965815563037785,
+              0.5073280423280423,
+              0.21439861578750463
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 11,
+        "preset_key": null
+      },
+      {
+        "field_code": "pain_full",
+        "name": "开全疼痛评估",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.6047619047619047,
+          0.1965815563037785,
+          0.7324338624338623,
+          0.21439861578750463
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.6047619047619047,
+              0.1965815563037785,
+              0.7324338624338623,
+              0.21439861578750463
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 12,
+        "preset_key": null
+      },
+      {
+        "field_code": "pain_post2h",
+        "name": "产后2h疼痛评估",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.8441468253968253,
+          0.1965815563037785,
+          0.971818783068783,
+          0.21439861578750463
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.8441468253968253,
+              0.1965815563037785,
+              0.971818783068783,
+              0.21439861578750463
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 13,
+        "preset_key": null
+      },
+      {
+        "field_code": "pain_score",
+        "name": "疼痛评分",
+        "data_type": "number",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.15455026455026455,
+          0.21558641975308637,
+          0.2654232804232804,
+          0.23340347923681254
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.15455026455026455,
+              0.21558641975308637,
+              0.2654232804232804,
+              0.23340347923681254
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 14,
+        "preset_key": null
+      },
+      {
+        "field_code": "pain_measure",
+        "name": "止痛措施",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.3628571428571428,
+          0.21558641975308637,
+          0.5241269841269841,
+          0.23340347923681254
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.3628571428571428,
+              0.21558641975308637,
+              0.5241269841269841,
+              0.23340347923681254
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 15,
+        "preset_key": null
+      },
+      {
+        "field_code": "pain_time",
+        "name": "疼痛复评时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.6215608465608465,
+          0.21558641975308637,
+          0.8332275132275132,
+          0.23340347923681254
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.6215608465608465,
+              0.21558641975308637,
+              0.8332275132275132,
+              0.23340347923681254
+            ],
+            "page_index": null,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 16,
+        "preset_key": null
+      }
+    ],
+    "preset_key": null,
+    "preset_version": 1
+  }
+}

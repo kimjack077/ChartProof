@@ -1,0 +1,67 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "chartproof"
+version = "0.1.0"
+description = "护理病例校对审核系统：HIS 录入后的护理文书质量检查辅助工具（单机、默认离线）"
+readme = "README.md"
+requires-python = ">=3.11,<3.12"
+license = { text = "Proprietary" }
+dependencies = [
+    "PySide6==6.8.3",
+    "rapidocr>=3.0",
+    "onnxruntime>=1.18",
+    "numpy>=1.26",
+    "opencv-python>=4.9",
+    "Pillow>=10",
+    "pypdfium2>=4.30",
+    "pdfplumber>=0.11",
+    "openpyxl>=3.1",
+    "PyYAML>=6",
+    "pydantic>=2.7",
+    "pillow-heif>=0.20",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest>=8",
+    "pytest-qt>=4.4",
+    "ruff>=0.5",
+    "reportlab>=4",
+]
+
+[project.scripts]
+chartproof = "chartproof.launch:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+chartproof = [
+    "llm_defaults.json",
+    "assets/*.ico",
+    "assets/*.png",
+    "presets/*.json",
+    "presets/templates/*.json",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+qt_api = "pyside6"
+markers = [
+    "slow: 需要加载 OCR 模型或耗时较长的测试",
+    "ocr: 依赖本机 OCR 引擎的测试",
+]
+addopts = "-m 'not slow'"
+
+[tool.ruff]
+line-length = 130
+target-version = "py311"
+extend-exclude = [".venv", "build", "dist"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "B", "UP"]
+ignore = ["E501", "B008", "UP017"]

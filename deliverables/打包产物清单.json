@@ -1,0 +1,49 @@
+{
+  "product": "ChartProof 护理病例校对审核系统",
+  "app_version": "0.1.0",
+  "build_time": "2026-12-19T17:10:19",
+  "platform": "Windows x64",
+  "build_tools": {
+    "pyinstaller": "6.22.3",
+    "inno_setup": "Inno Setup 6.7.4（已编译 ChartProof-Setup-0.1.0.exe 并静默安装自检通过）"
+  },
+  "distribution": {
+    "program_dir": "dist/ChartProof/ChartProof.exe + _internal/ (随带运行时、OCR 模型、预置数据、docs、deliverables)",
+    "offline_zip": "packaging/output/ChartProof-0.1.0-win64.zip",
+    "installer": "packaging/output/ChartProof-Setup-0.1.0.exe",
+    "installer_verified": "静默安装到测试目录后 /VERYSILENT 安装版自检通过（预置/OCR/PDF/GUI 全通过）",
+    "self_test_command": "ChartProof.exe --self-test --self-test-out=selftest.json",
+    "self_test": {
+      "ok": true,
+      "checks": {
+        "presets": true,
+        "ocr_engine": true,
+        "pdf_export": true,
+        "gui": true
+      }
+    }
+  },
+  "exe": {
+    "file": "ChartProof.exe",
+    "size": 11449539,
+    "size_label": "10.9 MB",
+    "sha256": "00b03298a6fbbe9c44e8ee8c6f28dfdd16604ae6152d0e980f9864aad902ea73"
+  },
+  "installer": {
+    "file": "ChartProof-Setup-0.1.0.exe",
+    "location": "packaging/output/ChartProof-Setup-0.1.0.exe",
+    "sha256_and_size": "见 packaging/output/SHA256SUMS.txt（安装包内的清单无法包含安装包自身的哈希）"
+  },
+  "dist_size": 442683063,
+  "dist_size_label": "422.2 MB",
+  "dist_files": 533,
+  "included": {
+    "rules": 75,
+    "problem_types": 94,
+    "doc_templates": 12,
+    "ocr_models": 3,
+    "docs": "docs/*.md + *.docx",
+    "deliverables": "规则台账、模拟样本、版本清单、requirements.lock、打包产物清单"
+  },
+  "offline": "安装/首次运行/日常使用不联网；大模型辅助默认关闭，关闭时不发起网络请求"
+}

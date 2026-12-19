@@ -1,0 +1,381 @@
+{
+  "pack_version": 1,
+  "note": "预置词典只收录历年汇总和勾选表中出现的词，其余由维护人员逐步添加。",
+  "dictionaries": [
+    {
+      "dict_type": "drug_route",
+      "term": "卡孕栓",
+      "aliases": [
+        "卡前列甲酯栓"
+      ],
+      "attrs": {
+        "allowed": [
+          "舌下含服",
+          "口服",
+          "肌注",
+          "直肠给药"
+        ]
+      },
+      "note": "不得出现“肠线”等写法",
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "drug_route",
+      "term": "缩宫素",
+      "aliases": [
+        "催产素"
+      ],
+      "attrs": {
+        "allowed": [
+          "入液静滴",
+          "静滴",
+          "肌注"
+        ]
+      },
+      "note": "缩宫素入液静滴途径",
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "drug_route",
+      "term": "益母草",
+      "aliases": [],
+      "attrs": {
+        "allowed": []
+      },
+      "note": "途径未在资料中给出，待科室补充",
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "drug_route",
+      "term": "米索",
+      "aliases": [
+        "米索前列醇"
+      ],
+      "attrs": {
+        "allowed": []
+      },
+      "note": "待科室补充",
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "order_terms",
+      "term": "胎心监测",
+      "aliases": [
+        "胎心监护",
+        "持续胎心监护",
+        "胎心"
+      ],
+      "attrs": {
+        "records": [
+          "fh_time"
+        ]
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "order_terms",
+      "term": "测血压",
+      "aliases": [
+        "血压监测",
+        "BP tid",
+        "测血压 tid"
+      ],
+      "attrs": {
+        "records": [
+          "bp_time"
+        ]
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "order_terms",
+      "term": "血糖监测",
+      "aliases": [
+        "测血糖",
+        "末梢血糖",
+        "血糖"
+      ],
+      "attrs": {
+        "records": [
+          "glucose_time"
+        ]
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "order_terms",
+      "term": "会诊",
+      "aliases": [
+        "call_doctor"
+      ],
+      "attrs": {},
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "qd",
+      "aliases": [
+        "QD"
+      ],
+      "attrs": {
+        "per_day": 1
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "bid",
+      "aliases": [
+        "BID"
+      ],
+      "attrs": {
+        "per_day": 2
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "tid",
+      "aliases": [
+        "TID"
+      ],
+      "attrs": {
+        "per_day": 3
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "qid",
+      "aliases": [
+        "QID"
+      ],
+      "attrs": {
+        "per_day": 4
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "q1h",
+      "aliases": [
+        "Q1H"
+      ],
+      "attrs": {
+        "every_minutes": 60
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "q2h",
+      "aliases": [
+        "Q2H"
+      ],
+      "attrs": {
+        "every_minutes": 120
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "q4h",
+      "aliases": [
+        "Q4H"
+      ],
+      "attrs": {
+        "every_minutes": 240
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "q6h",
+      "aliases": [
+        "Q6H"
+      ],
+      "attrs": {
+        "every_minutes": 360
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "q8h",
+      "aliases": [
+        "Q8H"
+      ],
+      "attrs": {
+        "every_minutes": 480
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "qn",
+      "aliases": [
+        "QN",
+        "每晚"
+      ],
+      "attrs": {
+        "per_day": 1
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "prn",
+      "aliases": [
+        "PRN",
+        "必要时"
+      ],
+      "attrs": {},
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "frequency_codes",
+      "term": "st",
+      "aliases": [
+        "ST",
+        "即刻"
+      ],
+      "attrs": {},
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "synonyms",
+      "term": "破膜",
+      "aliases": [
+        "破水",
+        "胎膜破裂"
+      ],
+      "attrs": {},
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "forbidden_terms",
+      "term": "肠线",
+      "aliases": [],
+      "attrs": {
+        "context": "卡孕栓给药途径"
+      },
+      "note": "“舌下”误写等情况之外的错误途径",
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "forbidden_terms",
+      "term": "设下",
+      "aliases": [],
+      "attrs": {
+        "context": "舌下"
+      },
+      "note": "“舌下”的错别字",
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "special_values",
+      "term": "卧床",
+      "aliases": [
+        "平车"
+      ],
+      "attrs": {
+        "fields": [
+          "weight_admission",
+          "weight_delivery",
+          "weight_surgery_day"
+        ]
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    },
+    {
+      "dict_type": "special_values",
+      "term": "未进食",
+      "aliases": [],
+      "attrs": {
+        "fields": [
+          "glu_fasting",
+          "glu_post_breakfast",
+          "glu_post_lunch",
+          "glu_post_dinner",
+          "glu_bedtime"
+        ]
+      },
+      "enabled": 1,
+      "confirmation_status": "待科室确认",
+      "source": "历年汇总/现场抽查勾选表",
+      "version": 1
+    }
+  ]
+}

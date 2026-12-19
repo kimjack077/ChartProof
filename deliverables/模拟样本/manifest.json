@@ -1,0 +1,104 @@
+{
+  "format": "chartproof-sim-samples",
+  "generated_at": "2026-12-19T17:09:15",
+  "dir": "D:\\software\\ChartProof\\deliverables\\模拟样本",
+  "standard": {
+    "dir": "D:\\software\\ChartProof\\deliverables\\模拟样本\\standard",
+    "case_code": "SIM-P20261128-0001",
+    "identity": {
+      "patient_name": "测试患者甲",
+      "sex": "女",
+      "age": "28",
+      "department": "产科",
+      "bed_no": "12",
+      "inpatient_no": "T000001",
+      "admission_datetime": "2026-11-28 08:00"
+    },
+    "profile": {
+      "delivery_mode": "顺产",
+      "analgesia": false,
+      "critical": false,
+      "surgery": false,
+      "newborn_transfer": false,
+      "discharged": false,
+      "fetus_count": 1
+    },
+    "documents": [
+      "SIM-P20261128-0001_测试患者甲_体温单.pdf",
+      "SIM-P20261128-0001_测试患者甲_医嘱单.pdf",
+      "SIM-P20261128-0001_测试患者甲_分娩单.pdf",
+      "SIM-P20261128-0001_测试患者甲_产程单.pdf",
+      "SIM-P20261128-0001_测试患者甲_催产单.pdf",
+      "SIM-P20261128-0001_测试患者甲_新生儿单.pdf",
+      "SIM-P20261128-0001_测试患者甲_待产单.pdf",
+      "SIM-P20261128-0001_测试患者甲_核查单.pdf",
+      "SIM-P20261128-0001_测试患者甲_护理单.pdf",
+      "SIM-P20261128-0001_测试患者甲_体征单.pdf",
+      "SIM-P20261128-0001_测试患者甲_血糖单.pdf",
+      "SIM-P20261128-0001_测试患者甲_病重单.pdf"
+    ]
+  },
+  "defects": {
+    "dir": "D:\\software\\ChartProof\\deliverables\\模拟样本\\defects",
+    "case_code": "SIM-P20261128-0001-D",
+    "identity": {
+      "patient_name": "测试患者甲",
+      "sex": "女",
+      "age": "28",
+      "department": "产科",
+      "bed_no": "12",
+      "inpatient_no": "T000001",
+      "admission_datetime": "2026-11-28 08:00"
+    },
+    "profile": {
+      "delivery_mode": "顺产",
+      "analgesia": false,
+      "critical": false,
+      "surgery": false,
+      "newborn_transfer": false,
+      "discharged": false,
+      "fetus_count": 1
+    },
+    "documents": [
+      "SIM-P20261128-0001-D_体温单.pdf",
+      "SIM-P20261128-0001-D_医嘱单.pdf",
+      "SIM-P20261128-0001-D_分娩单.pdf",
+      "SIM-P20261128-0001-D_产程单.pdf",
+      "SIM-P20261128-0001-D_催产单.pdf",
+      "SIM-P20261128-0001-D_新生儿单.pdf",
+      "SIM-P20261128-0001-D_待产单.pdf",
+      "SIM-P20261128-0001-D_核查单.pdf",
+      "SIM-P20261128-0001-D_护理单.pdf",
+      "SIM-P20261128-0001-D_体征单.pdf",
+      "SIM-P20261128-0001-D_血糖单.pdf",
+      "SIM-P20261128-0001-D_病重单.pdf"
+    ],
+    "expected_issues": [
+      "R-TW-01",
+      "R-TW-02",
+      "R-TW-06",
+      "R-FM-01",
+      "R-XSE-01",
+      "R-DC-01",
+      "R-X-01"
+    ]
+  },
+  "images": [
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\ocr\\体温单_图片型.pdf",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\photos\\体温单_1.png"
+  ],
+  "templates": [
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\TW.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\YZ.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\FM.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\CC.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\CY.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\XSE.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\DC.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\HC.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\HL.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\TZ.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\XT.json",
+    "D:\\software\\ChartProof\\deliverables\\模拟样本\\templates\\BZ.json"
+  ]
+}
