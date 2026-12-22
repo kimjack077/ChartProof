@@ -183,6 +183,10 @@ def test_ledger_and_template_windows(ctx, tmp_path, qtbot):
     ledger.types_table.selectRow(0)
     qtbot.wait(20)
     assert "【" in ledger.type_detail.toPlainText()
+    assert ledger.qual_table.rowCount() == 95
+    ledger.qual_table.selectRow(0)
+    qtbot.wait(20)
+    assert "【QS-01】" in ledger.qual_detail.toPlainText()
     ledger.close()
 
     template_window = TemplateWindow(ctx)

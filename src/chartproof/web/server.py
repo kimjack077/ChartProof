@@ -745,7 +745,7 @@ class WebApp:
                     "manual_items": item.manual_items,
                 }
             )
-        return {"summary": ledger.summary(), "rules": rules, "types": types}
+        return {"summary": ledger.summary(), "rules": rules, "types": types, "quality_standards": ledger.quality_standards}
 
     def _templates(self) -> list[dict[str, Any]]:
         ctx = self.ctx

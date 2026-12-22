@@ -1,6 +1,6 @@
 """预置数据加载（V7 FR-16、FR-21、FR-46、8.7）。
 
-预置包随安装包发布：文书类型、94 类问题类型、现场勾选表、字段名称、词典、规则台账。
+预置包随安装包发布：文书类型、94 类问题类型、现场勾选表、字段名称、词典、规则台账、质量评价标准台账。
 启动时逐个文件校验数据结构；任何一处不合格都抛出 PresetError，指明文件与原因，不静默使用错误配置。
 """
 
@@ -27,6 +27,15 @@ class PresetError(Exception):
         self.reason = reason
 
 
+QUALITY_DISPOSITION_LABELS = {
+    "mapped": "已映射现有规则",
+    "candidate": "候选新增规则（待确认）",
+    "manual": "仅人工检查",
+    "out_of_scope": "不适用/超出范围",
+}
+QUALITY_DISPOSITIONS = tuple(QUALITY_DISPOSITION_LABELS)
+
+
 @dataclass
 class PresetPack:
     directory: Path
@@ -37,6 +46,7 @@ class PresetPack:
     field_names: dict[str, str] = field(default_factory=dict)
     dictionaries: list[dict[str, Any]] = field(default_factory=list)
     rules: list[Rule] = field(default_factory=list)
+    quality_standards: list[dict[str, Any]] = field(default_factory=list)
 
     @property
     def pack_version(self) -> int:
@@ -170,6 +180,24 @@ def load_presets(directory: str | Path) -> PresetPack:
         if item["doc_type_code"] not in codes:
             raise PresetError("check_items.json", f"勾选表第 {item['id']} 项的文书类型“{item['doc_type_code']}”不存在")
 
+    qs_data = _read_json(directory, "quality_standards.json")
+    quality_standards = _require(qs_data, "quality_standards.json", "standards", list)
+    _check_keys(quality_standards, "quality_standards.json", "质量评价标准", ("id", "seq", "category", "text", "disposition"))
+    _unique(quality_standards, "quality_standards.json", "质量评价标准", "id")
+    _unique(quality_standards, "quality_standards.json", "质量评价标准", "seq")
+    for item in quality_standards:
+        disposition = item.get("disposition")
+        if disposition not in QUALITY_DISPOSITIONS:
+            raise PresetError("quality_standards.json", f"质量评价标准第 {item['id']} 项的处置方式“{disposition}”无效")
+        code = item.get("doc_type_code")
+        if code and code not in codes:
+            raise PresetError("quality_standards.json", f"质量评价标准第 {item['id']} 项引用了不存在的文书类型“{code}”")
+        missing = [x for x in (item.get("rule_nos") or []) if x not in rule_nos]
+        if missing:
+            raise PresetError("quality_standards.json", f"质量评价标准第 {item['id']} 项引用了不存在的规则 {missing}")
+        if disposition == "mapped" and not item.get("rule_nos"):
+            raise PresetError("quality_standards.json", f"质量评价标准第 {item['id']} 项标为已映射现有规则但未列出规则编号")
+
     return PresetPack(
         directory=directory,
         version=int(doc_data.get("pack_version", 1)),
@@ -179,6 +207,7 @@ def load_presets(directory: str | Path) -> PresetPack:
         field_names=field_names,
         dictionaries=dictionaries,
         rules=rules,
+        quality_standards=quality_standards,
     )
 
 

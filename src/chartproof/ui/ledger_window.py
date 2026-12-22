@@ -322,6 +322,7 @@ class LedgerWindow(QMainWindow):
         self._ledger: Ledger | None = None
         self._type_by_no: dict[int, LedgerType] = {}
         self._rule_by_no: dict[str, Rule] = {}
+        self._std_by_id: dict[str, dict[str, Any]] = {}
         self._build_ui()
         self.reload()
 
@@ -421,6 +422,19 @@ class LedgerWindow(QMainWindow):
         rl.addWidget(self.cases_table)
         self.tabs.addTab(rules_tab, "规则与测试用例")
 
+        # 第三层：质量评价标准
+        qual_tab = QWidget()
+        ql = QVBoxLayout(qual_tab)
+        self.qual_table = make_table(["编号", "类别", "评价标准原文", "分值/扣分", "处置方式", "对应文书", "对应规则"], parent=qual_tab)
+        for col, width in ((0, 62), (1, 100), (2, 330), (3, 66), (4, 130), (5, 66), (6, 150)):
+            self.qual_table.setColumnWidth(col, width)
+        ql.addWidget(self.qual_table, 3)
+        self.qual_detail = QPlainTextEdit()
+        self.qual_detail.setReadOnly(True)
+        self.qual_detail.setMaximumHeight(120)
+        ql.addWidget(self.qual_detail)
+        self.tabs.addTab(qual_tab, "质量评价标准（95 项）")
+
         # 信号
         self.doc_filter.currentIndexChanged.connect(self.reload)
         self.tier_filter.currentIndexChanged.connect(self.reload)
@@ -429,6 +443,7 @@ class LedgerWindow(QMainWindow):
         self.keyword.textChanged.connect(lambda _t: self.reload())
         self.types_table.itemSelectionChanged.connect(self._on_type_selected)
         self.rules_table.itemSelectionChanged.connect(self._on_rule_selected)
+        self.qual_table.itemSelectionChanged.connect(self._on_qual_selected)
         self.btn_pt_edit.clicked.connect(lambda: self._edit_problem_type(None))
         self.btn_pt_add.clicked.connect(self._add_problem_type)
         self.btn_pt_start.clicked.connect(self._new_rule_from_type)
@@ -457,6 +472,7 @@ class LedgerWindow(QMainWindow):
         self._ledger = data
         self._type_by_no = {t.no: t for t in data.types}
         self._rule_by_no = {r.rule_no: r for r in data.rules}
+        self._std_by_id = {s["id"]: s for s in data.quality_standards}
         summary = data.summary()
         tiers = summary["rules_by_tier"]
         coverage = summary["types_by_coverage"]
@@ -511,8 +527,26 @@ class LedgerWindow(QMainWindow):
                 )
             )
         fill_table(self.rules_table, rule_rows)
+        # 质量评价标准表
+        def _num(value: Any) -> Any:
+            return int(value) if isinstance(value, float) and value.is_integer() else (value if value is not None else "—")
+
+        qual_rows = []
+        for s in data.quality_standards:
+            rule_text = "、".join(s["rule_nos"]) if s["rule_nos"] else ("待新增规则" if s["disposition"] == "candidate" else "—")
+            color = {"mapped": "#067647", "candidate": "#b54708", "manual": "#175cd3", "out_of_scope": "#667085"}.get(s["disposition"], "#1f2937")
+            qual_rows.append(
+                (
+                    [s["id"], s["category"], s["text"], f"{_num(s.get('score'))} / {_num(s.get('deduction'))}", s["disposition_label"], s.get("doc_type_name") or "—", rule_text],
+                    s["id"],
+                    {4: color},
+                    None,
+                )
+            )
+        fill_table(self.qual_table, qual_rows)
         self.type_detail.setPlainText("")
         self.rule_detail.setPlainText("")
+        self.qual_detail.setPlainText("")
         self.cases_table.setRowCount(0)
 
     def _on_type_selected(self) -> None:
@@ -532,6 +566,29 @@ class LedgerWindow(QMainWindow):
             "对应规则：" + ("；".join(f"{r.rule_no} {r.name}（{r.tier}，{'启用' if r.active else '未启用'}）" for r in t.rules) if t.rules else "暂无可执行规则（进入人工检查清单）"),
         ]
         self.type_detail.setPlainText("\n".join(lines))
+
+    def _on_qual_selected(self) -> None:
+        sid = current_data(self.qual_table)
+        if sid is None:
+            return
+        s = self._std_by_id.get(str(sid))
+        if s is None:
+            return
+        rules_text = "；".join(f"{r['rule_no']} {r['name']}（{r['tier']}）" for r in s.get("rules") or []) or "（无对应规则，见处置方式）"
+
+        def _num(value: Any) -> Any:
+            return int(value) if isinstance(value, float) and value.is_integer() else (value if value is not None else "—")
+
+        lines = [
+            f"【{s['id']}】{s['category']}（第 {s['seq']} 项）",
+            f"评价标准原文：{s['text']}",
+            f"分值：{_num(s.get('score'))}　扣分标准：{_num(s.get('deduction'))}　处置方式：{s['disposition_label']}",
+            f"对应文书：{s.get('doc_type_name') or '—'}　确认状态：{s.get('confirmation_status') or '待科室确认'}　来源：Excel 第 {s.get('source_row') or '—'} 行",
+            f"对应规则：{rules_text}",
+            f"说明：{s.get('note') or '—'}",
+            "提示：候选新增规则本次未启用自动判定；仅人工检查项已进入相应文书“人工检查”清单。",
+        ]
+        self.qual_detail.setPlainText("\n".join(lines))
 
     def _on_rule_selected(self) -> None:
         rule_no = current_data(self.rules_table)

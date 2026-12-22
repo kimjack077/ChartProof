@@ -496,7 +496,31 @@ ALTER TABLE field_value ADD COLUMN block_ids_json TEXT NOT NULL DEFAULT '[]';
 ALTER TABLE field_value ADD COLUMN note TEXT
 """
 
+# v3：质量评价标准台账（需求方 95 项护理文书质量评价标准，第三层台账）
+SCHEMA_V3 = """
+CREATE TABLE quality_standard (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    standard_no TEXT NOT NULL UNIQUE,
+    seq INTEGER NOT NULL,
+    category TEXT NOT NULL,
+    text TEXT NOT NULL,
+    score REAL,
+    deduction REAL,
+    disposition TEXT NOT NULL,
+    doc_type_code TEXT,
+    rule_nos_json TEXT NOT NULL DEFAULT '[]',
+    note TEXT,
+    confirmation_status TEXT NOT NULL DEFAULT '待科室确认',
+    source_row INTEGER,
+    preset_key TEXT UNIQUE,
+    preset_version INTEGER NOT NULL DEFAULT 0,
+    user_modified INTEGER NOT NULL DEFAULT 0,
+    enabled INTEGER NOT NULL DEFAULT 1
+)
+"""
+
 MIGRATIONS: list[tuple[int, str]] = [
     (1, SCHEMA_V1),
     (2, SCHEMA_V2),
+    (3, SCHEMA_V3),
 ]

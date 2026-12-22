@@ -907,8 +907,11 @@
       return true;
     });
     const coverLabels = { auto: "自动判定", hint: "自动提示 + 人工", manual: "仅人工检查", disabled: "规则已停用", none: "暂无规则" };
+    const stds = data.quality_standards || [];
+    const disp = sum.quality_standards_by_disposition || {};
+    const dispBadge = { mapped: "badge-ok", candidate: "badge-warn", manual: "badge-info", out_of_scope: "badge-muted" };
     mainEl.innerHTML = `
-      <div class="page-head"><div><h1 class="page-title">规则台账</h1><div class="page-sub">两层台账：94 类问题类型 → 具体规则。规则维护与测试用例编辑请在桌面版进行；网页版只读查看。</div></div></div>
+      <div class="page-head"><div><h1 class="page-title">规则台账</h1><div class="page-sub">两层台账：94 类问题类型 → 具体规则，并附需求方质量评价标准 ${stds.length} 项对照。规则维护与测试用例编辑请在桌面版进行；网页版只读查看。</div></div></div>
       <div class="stat-grid">
         <div class="stat-card primary"><div class="stat-num">${sum.problem_types || 0}</div><div class="stat-label">问题类型（94 类）</div></div>
         <div class="stat-card"><div class="stat-num">${sum.rules_active || 0}<span class="muted" style="font-size:12px;font-weight:400;"> / ${sum.rules || 0}</span></div><div class="stat-label">启用规则 / 规则总数</div></div>
@@ -963,6 +966,27 @@
                   <td class="nowrap">${esc(t.effective_tier || t.tier || "—")}</td>
                   <td class="mono xs">${esc((t.rule_nos || []).join("、") || "—")}</td>
                 </tr>`).join("")}
+            </tbody>
+          </table>
+        </div>
+      </details>
+      <details class="card">
+        <summary style="cursor:pointer;font-weight:700;">质量评价标准（${stds.length} 项）· 已映射现有规则 ${disp.mapped || 0} / 候选新增 ${disp.candidate || 0} / 仅人工检查 ${disp.manual || 0} / 不适用或超出范围 ${disp.out_of_scope || 0}</summary>
+        <div class="muted xs" style="margin-top:6px;">需求方《护理信息（护理文书）质量评价标准》对照台账（全部待科室确认）。候选新增规则本次未启用自动判定；仅人工检查项已进入相应文书的人工检查清单。</div>
+        <div class="table-wrap" style="margin-top:10px;">
+          <table class="tbl">
+            <thead><tr><th>编号</th><th>类别</th><th>评价标准原文</th><th>分值/扣分</th><th>处置方式</th><th>文书</th><th>对应规则 / 说明</th></tr></thead>
+            <tbody>
+              ${stds.map((s) => `
+                <tr>
+                  <td class="mono xs nowrap">${esc(s.id)}</td>
+                  <td class="nowrap xs">${esc(s.category)}</td>
+                  <td>${esc(s.text)}</td>
+                  <td class="nowrap xs">${s.score !== null && s.score !== undefined ? Number(s.score) : "—"} / ${s.deduction !== null && s.deduction !== undefined ? Number(s.deduction) : "—"}</td>
+                  <td class="nowrap">${badge(s.disposition_label || s.disposition, dispBadge[s.disposition] || "badge-muted")}</td>
+                  <td class="nowrap xs">${esc(s.doc_type_name || "—")}</td>
+                  <td class="xs">${(s.rule_nos || []).length ? `<span class="mono">${esc(s.rule_nos.join("、"))}</span>` : ""}${s.note ? `<div class="muted">${esc(s.note)}</div>` : ""}</td>
+                </tr>`).join("") || '<tr><td colspan="7" class="empty-row">暂无质量评价标准数据。</td></tr>'}
             </tbody>
           </table>
         </div>

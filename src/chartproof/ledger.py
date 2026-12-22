@@ -25,7 +25,7 @@ from chartproof.core.rules.stdcases import StdCase, standard_cases
 from chartproof.core.rules.testcases import run_test_case_detail
 from chartproof.db.repo import Repo
 from chartproof.operator import Operator
-from chartproof.presets import PresetPack
+from chartproof.presets import QUALITY_DISPOSITION_LABELS, QUALITY_DISPOSITIONS, PresetPack
 from chartproof.services.audit import RULE_CHANGE, RULE_TEST, AuditLog
 from chartproof.util import json_dumps, json_loads, now_iso, read_json, write_json_atomic
 
@@ -146,6 +146,7 @@ class Ledger:
     rules: list[Rule]
     stats: dict[str, TestStat] = field(default_factory=dict)
     user_modified: set[str] = field(default_factory=set)
+    quality_standards: list[dict[str, Any]] = field(default_factory=list)
 
     def stat(self, rule_no: str) -> TestStat:
         return self.stats.get(rule_no, TestStat())
@@ -181,6 +182,10 @@ class Ledger:
             "tests_not_run": sum(1 for s in self.stats.values() if s.ok is None and s.total),
             "rules_without_tests": [r.rule_no for r in self.rules if r.tier != "L3" and self.stat(r.rule_no).total == 0],
             "rules_tests_failing": sorted(rule_no for rule_no, s in self.stats.items() if s.failed),
+            "quality_standards": len(self.quality_standards),
+            "quality_standards_by_disposition": {
+                d: sum(1 for s in self.quality_standards if s["disposition"] == d) for d in QUALITY_DISPOSITIONS
+            },
         }
 
 
@@ -368,6 +373,31 @@ class RuleService:
                         "text": row["text"],
                         "how_to": row.get("how_to"),
                         "problem_types_json": row.get("problem_types") or [],
+                        "enabled": 1,
+                    },
+                    pack.version,
+                    conn,
+                    stats,
+                )
+            for row in pack.quality_standards:
+                self._sync_row(
+                    "quality_standard",
+                    "preset_key",
+                    row["id"],
+                    {
+                        "preset_key": row["id"],
+                        "standard_no": row["id"],
+                        "seq": int(row["seq"]),
+                        "category": row["category"],
+                        "text": row["text"],
+                        "score": row.get("score"),
+                        "deduction": row.get("deduction"),
+                        "disposition": row["disposition"],
+                        "doc_type_code": row.get("doc_type_code"),
+                        "rule_nos_json": list(row.get("rule_nos") or []),
+                        "note": row.get("note"),
+                        "confirmation_status": row.get("confirmation_status") or "待科室确认",
+                        "source_row": row.get("source_row"),
                         "enabled": 1,
                     },
                     pack.version,
@@ -752,6 +782,37 @@ class RuleService:
         return no
 
     # ------------------------------------------------------------------ 两层台账
+    def quality_standards(self) -> list[dict[str, Any]]:
+        """质量评价标准台账（95 项）：原文、分值、处置方式、映射规则与说明。"""
+        rules = {r.rule_no: r for r in self.rules()}
+        doc_names = self.doc_type_labels()
+        out: list[dict[str, Any]] = []
+        for row in self.repo.list("quality_standard", "enabled = 1", order="seq"):
+            rule_nos = _decoded(row.get("rule_nos_json"), list)
+            out.append(
+                {
+                    "id": row["preset_key"] or row["standard_no"],
+                    "seq": int(row["seq"]),
+                    "category": row["category"],
+                    "text": row["text"],
+                    "score": row.get("score"),
+                    "deduction": row.get("deduction"),
+                    "disposition": row["disposition"],
+                    "disposition_label": QUALITY_DISPOSITION_LABELS.get(row["disposition"], row["disposition"]),
+                    "doc_type_code": row.get("doc_type_code"),
+                    "doc_type_name": doc_names.get(row.get("doc_type_code"), row.get("doc_type_code") or ""),
+                    "rule_nos": rule_nos,
+                    "rules": [
+                        {"rule_no": no, "name": rules[no].name if no in rules else "", "tier": rules[no].tier if no in rules else ""}
+                        for no in rule_nos
+                    ],
+                    "note": row.get("note") or "",
+                    "confirmation_status": row.get("confirmation_status") or "待科室确认",
+                    "source_row": row.get("source_row"),
+                }
+            )
+        return out
+
     def ledger(self) -> Ledger:
         rules = self.rules()
         doc_names = self.doc_type_labels()
@@ -797,7 +858,7 @@ class RuleService:
             if not t.rules and not t.manual_items:
                 # 既无规则也不在现场勾选表里的类型（如“其他记录问题”“错别字”）：按问题类型自动补一条人工检查项
                 t.manual_items = [f"{t.doc_type_code}-P{t.no:02d} {t.name}（通读全文人工核对）"]
-        return Ledger(types=types, rules=rules, stats=stats, user_modified=user_modified)
+        return Ledger(types=types, rules=rules, stats=stats, user_modified=user_modified, quality_standards=self.quality_standards())
 
     def export_ledger(self, path: str | Path, *, fmt: str | None = None) -> Path:
         """导出台账：xlsx（映射表 + 规则台账 + 测试用例 + 说明）、csv / json（映射表与规则）。"""
@@ -807,7 +868,17 @@ class RuleService:
         path.parent.mkdir(parents=True, exist_ok=True)
         if fmt == "json":
             types = [{**asdict(t), "rules": [r.rule_no for r in t.rules]} for t in data.types]
-            write_json_atomic(path, {"format": "chartproof-ledger", "exported_at": now_iso(), "summary": data.summary(), "types": types, "rules": [r.model_dump(mode="json") for r in data.rules]})
+            write_json_atomic(
+                path,
+                {
+                    "format": "chartproof-ledger",
+                    "exported_at": now_iso(),
+                    "summary": data.summary(),
+                    "types": types,
+                    "rules": [r.model_dump(mode="json") for r in data.rules],
+                    "quality_standards": data.quality_standards,
+                },
+            )
             return path
         if fmt == "csv":
             with open(path, "w", encoding="utf-8-sig", newline="") as f:
@@ -838,6 +909,32 @@ def _case_payload(case: dict[str, Any]) -> dict[str, Any]:
         "note": case.get("note"),
         "source": case.get("source"),
     }
+
+
+def quality_standard_rows(data: Ledger) -> list[list[Any]]:
+    """《质量评价标准（95 项）—规则映射表》的表格行（含表头）。"""
+    rows = [["编号", "序号", "类别", "评价标准原文", "分值", "扣分标准", "处置方式", "对应文书", "对应规则编号", "规则名称", "说明/待确认事项", "确认状态", "来源行"]]
+    for s in data.quality_standards:
+        score = s.get("score")
+        deduction = s.get("deduction")
+        rows.append(
+            [
+                s["id"],
+                s["seq"],
+                s["category"],
+                s["text"],
+                int(score) if isinstance(score, float) and score.is_integer() else (score if score is not None else "—"),
+                int(deduction) if isinstance(deduction, float) and deduction.is_integer() else (deduction if deduction is not None else "—"),
+                s["disposition_label"],
+                s.get("doc_type_name") or "—",
+                "、".join(s.get("rule_nos") or []) or "—",
+                "；".join(f"{r['rule_no']} {r['name']}" for r in s.get("rules") or []) or "—",
+                s.get("note") or "—",
+                s.get("confirmation_status") or "待科室确认",
+                s.get("source_row") or "—",
+            ]
+        )
+    return rows
 
 
 def ledger_mapping_rows(data: Ledger) -> list[list[Any]]:
@@ -943,16 +1040,19 @@ def write_ledger_xlsx(path: Path, data: Ledger, cases_of: Callable[[str], list[d
         for c in cases_of(rule.rule_no):
             case_rows.append([rule.rule_no, c.get("case_no"), c.get("case_type"), c.get("title"), c.get("expected_result"), c.get("actual_result"), "是" if c.get("passed") == 1 else "否", c.get("diff_reason") or "", c.get("note") or ""])
     fill_sheet(ws3, case_rows, [12, 30, 22, 14, 11, 11, 9, 46, 30])
+    ws_std = wb.create_sheet("质量评价标准")
+    fill_sheet(ws_std, quality_standard_rows(data), [9, 5, 14, 52, 5, 7, 16, 8, 22, 36, 46, 10, 7])
     ws4 = wb.create_sheet("说明")
     summary = data.summary()
     lines = [
-        "ChartProof 规则台账（两层：问题类型 → 规则）。层级与参数均为初拟，以科室书面确认版为准。",
+        "ChartProof 规则台账（两层：问题类型 → 规则；另附需求方《护理信息（护理文书）质量评价标准》95 项对照）。层级与参数均为初拟，以科室书面确认版为准。",
         f"问题类型 {summary['problem_types']} 类；规则 {summary['rules']} 条（启用 {summary['rules_active']}）；"
         f"可自动查 {summary['types_by_coverage'][COVERAGE_AUTO]} 类、仅辅助提示 {summary['types_by_coverage'][COVERAGE_HINT]} 类、"
         f"仍需人工查 {summary['types_by_coverage'][COVERAGE_MANUAL]} 类、暂无可执行规则 {summary['types_by_coverage'][COVERAGE_NONE]} 类。",
         "覆盖情况按“启用的规则”计算：有 L1 规则＝可自动查；只有 L2 规则＝仅辅助提示；只有 L3 规则＝仍需人工查。",
         "问题类型与规则是多对多关系；一种问题类型可挂多条规则，一条规则也可对应多个问题类型。",
         "标“待科室确认”的规则默认启用，命中时在界面和打印件中带该标记。",
+        "“质量评价标准”工作表：95 项评价标准原文、分值/扣分、处置方式（已映射现有规则 / 候选新增规则 / 仅人工检查 / 不适用或超出范围）及映射规则；候选新增规则本次未启用自动判定。",
         f"导出时间：{now_iso()}",
     ]
     for line in lines:
@@ -979,6 +1079,7 @@ __all__ = [
     "coverage_of",
     "explain_difference",
     "ledger_mapping_rows",
+    "quality_standard_rows",
     "rule_diff",
     "rule_table_rows",
     "write_ledger_xlsx",

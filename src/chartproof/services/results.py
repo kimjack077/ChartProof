@@ -254,6 +254,18 @@ class ManualCheckService:
                 if rule_no not in seen:
                     seen.add(rule_no)
                     items.append({"rule_no": rule_no, "text": row["text"], "how_to": row.get("how_to") or "", "kind": "勾选表"})
+            for row in self.repo.list("quality_standard", "doc_type_code = ? AND disposition = 'manual' AND enabled = 1", (code,), order="seq"):
+                key = row.get("preset_key") or f"QS-{int(row['seq']):02d}"
+                if key not in seen:
+                    seen.add(key)
+                    items.append(
+                        {
+                            "rule_no": key,
+                            "text": row["text"],
+                            "how_to": row.get("note") or "按质量评价标准人工核对（待科室确认）",
+                            "kind": "质量评价标准",
+                        }
+                    )
             if self.ledger is not None:
                 try:
                     data = self.ledger.ledger()

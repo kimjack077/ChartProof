@@ -144,6 +144,7 @@ def test_web_import_proofread_actions_print_export_backup(web, tmp_path):
     status, detail, _ = _json(base, f"/api/documents/{doc_id}")
     assert status == 200
     assert detail["pages"] and detail["pages"][0]["blocks"] and detail["fields"] and detail["checks"] and detail["runs"]
+    assert any(c.get("kind") == "质量评价标准" for c in detail["checks"])
     page_no = detail["pages"][0]["page_index"]
     status, image, headers = _http(base, f"/api/documents/{doc_id}/pages/{page_no}/image")
     assert status == 200 and image[:2] == b"\xff\xd8" and headers.get("Content-Type") == "image/jpeg"
@@ -210,6 +211,8 @@ def test_web_import_proofread_actions_print_export_backup(web, tmp_path):
     # 规则台账与模板（只读）
     status, ledger, _ = _json(base, "/api/rules")
     assert status == 200 and len(ledger["types"]) == 94 and len(ledger["rules"]) >= 70
+    assert len(ledger["quality_standards"]) == 95 and ledger["quality_standards"][0]["id"] == "QS-01"
+    assert ledger["summary"]["quality_standards_by_disposition"]["mapped"] == 19
     status, templates, _ = _json(base, "/api/templates")
     assert status == 200 and len(templates["templates"]) == 22
     assert len([t for t in templates["templates"] if t["status"] == "enabled"]) == 12

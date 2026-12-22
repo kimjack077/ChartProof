@@ -17,7 +17,7 @@ def test_migrate_creates_all_tables(db):
         "ocr_block", "field_value", "dictionary", "problem_type", "rule", "rule_version",
         "rule_test_case", "rule_run", "issue", "review_item", "check_item", "manual_check_record",
         "expected_document", "ai_call", "task", "operation_log", "issue_action_log", "backup_record",
-        "app_setting",
+        "app_setting", "quality_standard",
     }
     missing = expected - names
     assert not missing, f"缺少数据表: {missing}"

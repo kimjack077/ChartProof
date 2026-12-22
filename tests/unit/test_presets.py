@@ -31,6 +31,12 @@ def test_preset_pack_loads_and_is_complete(pack):
     assert len(pack.doc_types) == 12, "预置应为历年汇总的 12 类文书"
     assert [p["no"] for p in pack.problem_types] == list(range(1, 95)), "问题类型序号应为 1～94 且连续"
     assert len(pack.check_items) == 94, "现场勾选表应为 94 项"
+    assert len(pack.quality_standards) == 95, "需求方质量评价标准应为 95 项"
+    by_disp = {}
+    for item in pack.quality_standards:
+        by_disp[item["disposition"]] = by_disp.get(item["disposition"], 0) + 1
+    assert by_disp == {"mapped": 19, "candidate": 20, "manual": 22, "out_of_scope": 34}
+    assert all(item["confirmation_status"] == "待科室确认" for item in pack.quality_standards)
     assert len(pack.rules) >= 70
     assert len(pack.dictionaries) >= 20
     assert all(p["confirmation_status"] == "待科室确认" for p in pack.problem_types)
@@ -138,7 +144,7 @@ def test_preset_samples_are_fabricated(pack):
 def _copy_pack(tmp_path: Path) -> Path:
     target = tmp_path / "presets"
     target.mkdir(parents=True)
-    for name in ("doc_types", "problem_types", "check_items", "field_names", "dictionaries", "rules"):
+    for name in ("doc_types", "problem_types", "check_items", "field_names", "dictionaries", "rules", "quality_standards"):
         (target / f"{name}.json").write_bytes((PRESETS / f"{name}.json").read_bytes())
     return target
 
@@ -185,6 +191,24 @@ def test_load_reports_unknown_field_and_dangling_reference(tmp_path):
     with pytest.raises(PresetError) as info:
         load_presets(target)
     assert info.value.file == "check_items.json" and "R-XX-99" in info.value.reason
+
+
+def test_load_reports_invalid_quality_standard(tmp_path):
+    target = _copy_pack(tmp_path / "qs")
+    data = json.loads((target / "quality_standards.json").read_text(encoding="utf-8"))
+    data["standards"][0]["rule_nos"].append("R-XX-99")
+    (target / "quality_standards.json").write_text(json.dumps(data, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(PresetError) as info:
+        load_presets(target)
+    assert info.value.file == "quality_standards.json" and "R-XX-99" in info.value.reason
+
+    target2 = _copy_pack(tmp_path / "qs2")
+    data2 = json.loads((target2 / "quality_standards.json").read_text(encoding="utf-8"))
+    data2["standards"][0]["disposition"] = "未知处置"
+    (target2 / "quality_standards.json").write_text(json.dumps(data2, ensure_ascii=False), encoding="utf-8")
+    with pytest.raises(PresetError) as info2:
+        load_presets(target2)
+    assert info2.value.file == "quality_standards.json" and "处置方式" in info2.value.reason
 
 
 def test_dictionary_set_filters_disabled_entries(pack):

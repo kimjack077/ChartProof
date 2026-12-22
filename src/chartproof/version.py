@@ -66,6 +66,7 @@ def version_info(ctx: Any = None) -> dict[str, Any]:
     info["dictionaries_total"] = repo.count("dictionary")
     info["roster_total"] = repo.count("staff")
     info["problem_types"] = repo.count("problem_type")
+    info["quality_standards"] = repo.count("quality_standard")
     info["db_size"] = human_size(ctx.paths.db_path.stat().st_size) if ctx.paths.db_path.exists() else "—"
     info["backup_root"] = str(ctx.backup.backup_root())
     return info
@@ -78,7 +79,7 @@ def version_text(ctx: Any = None) -> str:
         f"数据目录：{info['data_dir'] or '—'}",
         f"数据库结构版本：{info.get('schema_version', '—')}（{info['db_size']}）",
         f"预置包版本：{info.get('presets_version', '—')}",
-        f"规则：{info.get('rules_total', 0)} 条（用户修改 {info.get('rules_user_modified', 0)} 条）　问题类型：{info.get('problem_types', 0)} 类",
+        f"规则：{info.get('rules_total', 0)} 条（用户修改 {info.get('rules_user_modified', 0)} 条）　问题类型：{info.get('problem_types', 0)} 类　质量评价标准：{info.get('quality_standards', 0)} 项",
         f"文书模板：{info.get('templates_total', 0)} 份（启用 {info.get('templates_enabled', 0)} 份）　词典词条：{info.get('dictionaries_total', 0)} 条　名册人数：{info.get('roster_total', 0)} 人",
         f"Python：{info['python']}　平台：{info['platform']}",
         "",

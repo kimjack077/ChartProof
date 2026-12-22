@@ -65,9 +65,10 @@ def self_test(out_path: str | None = None) -> int:
         rule_count = ctx.repo.count("rule")
         pt_count = ctx.repo.count("problem_type")
         tpl_count = ctx.repo.count("doc_template")
+        qs_count = ctx.repo.count("quality_standard")
         ocr_models = len(info["ocr"]["files"])
-        report["checks"]["presets"] = {"ok": rule_count >= 50 and pt_count >= 90 and tpl_count >= 12 and ocr_models >= 3, "rules": rule_count, "problem_types": pt_count, "templates": tpl_count, "ocr_models": ocr_models}
-        report["versions"] = {k: info.get(k) for k in ("app_version", "schema_version", "presets_version", "rules_total", "problem_types", "templates_total")}
+        report["checks"]["presets"] = {"ok": rule_count >= 50 and pt_count >= 90 and tpl_count >= 12 and qs_count >= 95 and ocr_models >= 3, "rules": rule_count, "problem_types": pt_count, "templates": tpl_count, "quality_standards": qs_count, "ocr_models": ocr_models}
+        report["versions"] = {k: info.get(k) for k in ("app_version", "schema_version", "presets_version", "rules_total", "problem_types", "templates_total", "quality_standards")}
         # 本地 OCR 引擎实际加载并识别一张空白图（验证随包模型与推理运行时可用，离线）
         import numpy as np
 

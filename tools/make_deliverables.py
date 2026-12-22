@@ -18,6 +18,7 @@ if str(SRC) not in sys.path:
     sys.path.insert(0, str(SRC))
 
 from chartproof.config import AppPaths  # noqa: E402
+from chartproof.ledger import quality_standard_rows  # noqa: E402
 from chartproof.simdocs import generate_samples  # noqa: E402
 from chartproof.ui.context import AppContext  # noqa: E402
 from chartproof.util import now_iso, remove_tree, sha256_file, write_json_atomic  # noqa: E402
@@ -57,6 +58,11 @@ def main() -> int:
         json_path = ctx.rules.export_ledger(deliverables / "规则台账_94类问题类型与规则映射.json", fmt="json")
         csv_path = ctx.rules.export_ledger(deliverables / "94类问题类型-规则映射表.csv", fmt="csv")
         print("台账导出：", xlsx.name, json_path.name, csv_path.name)
+        # 1.1) 需求方质量评价标准（95 项）对照表
+        standards_csv = deliverables / "质量评价标准_95项-规则映射表.csv"
+        with open(standards_csv, "w", encoding="utf-8-sig", newline="") as f:
+            csv.writer(f).writerows(quality_standard_rows(ctx.rules.ledger()))
+        print("质量评价标准对照表已导出：", standards_csv.name)
         # 2) 应有文书清单（初稿，待科室确认）
         with open(deliverables / "应有文书清单_初稿_待科室确认.csv", "w", encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)

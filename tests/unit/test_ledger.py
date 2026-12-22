@@ -47,6 +47,8 @@ def test_sync_presets_populates_tables(synced, repo, pack):
     assert repo.count("doc_type") == 12
     assert repo.count("problem_type") == 94
     assert repo.count("check_item") == 94
+    assert repo.count("quality_standard") == 95
+    assert repo.count("quality_standard", "disposition = 'mapped'") == 19
     assert repo.count("dictionary") == len(pack.dictionaries)
     assert repo.count("rule") == len(pack.rules)
     assert repo.count("rule", "user_modified = 1") == 0
@@ -277,6 +279,14 @@ def test_ledger_two_levels(synced, pack):
     summary = data.summary()
     assert sum(summary["types_by_coverage"].values()) == 94
     assert summary["rules_pending_confirm"] == len(pack.rules), "科室确认前所有规则都是“待科室确认”"
+    assert len(data.quality_standards) == 95 and summary["quality_standards"] == 95
+    assert summary["quality_standards_by_disposition"] == {"mapped": 19, "candidate": 20, "manual": 22, "out_of_scope": 34}
+    rule_nos = {r.rule_no for r in data.rules}
+    for s in data.quality_standards:
+        assert set(s["rule_nos"]) <= rule_nos, s["id"]
+        assert s["note"], s["id"]
+        if s["disposition"] == "mapped":
+            assert s["rule_nos"], s["id"]
 
     csv_path = synced.export_ledger(synced.paths.exports_dir / "ledger.csv")
     with open(csv_path, encoding="utf-8-sig", newline="") as f:
@@ -295,14 +305,16 @@ def test_export_ledger_formats(synced, tmp_path):
     from openpyxl import load_workbook
 
     wb = load_workbook(xlsx)
-    assert wb.sheetnames == ["问题类型-规则映射", "规则台账", "测试用例", "说明"]
+    assert wb.sheetnames == ["问题类型-规则映射", "规则台账", "测试用例", "质量评价标准", "说明"]
     assert wb["问题类型-规则映射"].max_row == 95
     header = [c.value for c in wb["规则台账"][1]]
     assert header[:6] == ["规则编号", "规则名称", "问题类型", "规则族", "适用文书", "模板版本"] and header[-2:] == ["关联测试用例", "用例通过情况"]
     assert wb["规则台账"].max_row == len(synced.rules()) + 1
+    assert wb["质量评价标准"].max_row == 96
 
     js = json.loads(synced.export_ledger(tmp_path / "台账.json").read_text(encoding="utf-8"))
     assert js["format"] == "chartproof-ledger" and len(js["types"]) == 94 and js["summary"]["problem_types"] == 94
+    assert len(js["quality_standards"]) == 95 and js["quality_standards"][0]["id"] == "QS-01"
     with pytest.raises(ValueError):
         synced.export_ledger(tmp_path / "台账.docx")
 

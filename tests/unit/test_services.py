@@ -220,6 +220,9 @@ def test_manual_checklist(env):
     items = service.items_for_document(document)
     assert items and all(item["rule_no"] for item in items)
     assert any(item["kind"] == "勾选表" for item in items)
+    qs_items = [item for item in items if item["kind"] == "质量评价标准"]
+    assert len(qs_items) == 7, "体温单应带出 7 条质量评价标准人工检查项"
+    assert all(item["rule_no"].startswith("QS-") for item in qs_items)
     first = items[0]["rule_no"]
     service.record(document_id, first, "ok", operator=OP)
     with pytest.raises(ValueError, match="问题项"):
