@@ -61,7 +61,10 @@ def _run_card(env, card_dir: Path) -> tuple[int, dict]:
     for item in card["documents"]:
         result = env["documents"].import_files([card_dir / item["file"]], case_id=case_id, operator=OP)[0]
         assert result["ok"], result.get("error")
-        env["documents"].set_doc_type(result["document_id"], item["doc_type"], operator=OP)
+        # 模拟样本明确绑定配套的模拟样本模板 v1（默认启用的 v2 是按真实 HIS 版式校准的模板）
+        v1 = env["repo"].find("doc_template", "preset_key = ?", (f"{item['doc_type']}@v1",))
+        assert v1 is not None
+        env["documents"].set_doc_type(result["document_id"], item["doc_type"], operator=OP, template_id=v1["id"])
         assert env["documents"].get(result["document_id"])["template_version"] == "v1"
     summary = env["proofreader"].proofread_case(case_id, operator=OP)
     return case_id, summary
@@ -70,20 +73,26 @@ def _run_card(env, card_dir: Path) -> tuple[int, dict]:
 def test_preset_templates_are_complete():
     templates = load_templates(PRESETS / "templates")
     assert {t.doc_type_code for t in templates} == set(DOC_CODES)
-    by_code = {t.doc_type_code: t for t in templates}
-    # 关键规则的字段编码必须出现在对应模板里
-    tw = {f.field_code for f in by_code["TW"].fields}
-    assert {"adm_T", "adm_P", "adm_R", "adm_Bp", "stool_count", "stool_amount", "weight_admission", "weight_delivery", "bp_tid_ecg_check"} <= tw
-    dc = {f.field_code for f in by_code["DC"].fields}
-    assert {"fh_time", "fh_admission", "rom_time", "edc"} <= dc
-    fm = {f.field_code for f in by_code["FM"].fields}
-    assert {"drug_name", "drug_route", "rom_time", "accoucheur_sign", "baby_nurse_sign"} <= fm
-    # 重复记录、勾选、签名、曲线的提取方式
-    fh = by_code["DC"].field("fh_time")
-    assert fh.repeating and fh.extractors[0].occurrence == -1
-    assert by_code["TW"].field("bp_tid_ecg_check").region_type == "checkbox"
-    assert by_code["FM"].field("accoucheur_sign").region_type == "signature"
-    curve = by_code["TW"].field("temp_curve")
+    # 每种文书类型当前只启用一个版本；10 类有真实 HIS 样本的为 v2，YZ/HL 仍为模拟 v1
+    enabled = {t.doc_type_code: t for t in templates if t.status == "enabled"}
+    assert set(enabled) == set(DOC_CODES)
+    assert all(enabled[c].version == "v2" for c in DOC_CODES if c not in ("YZ", "HL"))
+    assert all(enabled[c].version == "v1" for c in ("YZ", "HL"))
+    # 模拟样本 v1 仍保留（已停用）供回归与演示病例使用
+    fm_versions = {t.version for t in templates if t.doc_type_code == "FM"}
+    assert {"v1", "v2"} <= fm_versions
+    # 真实 HIS 版式模板的关键字段与提取方式
+    tw = {f.field_code for f in enabled["TW"].fields}
+    assert {"admission_date", "weight_admission", "blood_pressure", "stool_count", "resp_rate", "temp_curve"} <= tw
+    dc = {f.field_code for f in enabled["DC"].fields}
+    assert {"fh_time", "fh_admission", "fh_value", "gestational_weeks", "allergy_history"} <= dc
+    fm = {f.field_code for f in enabled["FM"].fields}
+    assert {"drug_name", "drug_route", "rom_time", "accoucheur_sign", "birth_weight", "gestational_weeks"} <= fm
+    fh = enabled["DC"].field("fh_time")
+    assert fh is not None and fh.repeating and fh.extractors[0].kind == "region"
+    assert "merge_bboxes" in fh.extractors[0].options and fh.extractors[0].page_index == "*"
+    assert enabled["FM"].field("accoucheur_sign").region_type == "signature"
+    curve = enabled["TW"].field("temp_curve")
     assert curve.region_type == "curve" and curve.extractors[0].kind == "curve_points" and curve.extractors[0].options.get("y_values")
 
 

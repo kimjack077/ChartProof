@@ -83,13 +83,13 @@
   "presets_version": 1,
   "rules_total": 75,
   "rules_user_modified": 0,
-  "templates_total": 12,
+  "templates_total": 22,
   "templates_enabled": 12,
   "dictionaries_total": 25,
   "roster_total": 0,
   "problem_types": 94,
-  "db_size": "4.0 KB",
-  "generated_at": "2026-12-20T01:31:01",
+  "db_size": "668.0 KB",
+  "generated_at": "2026-12-22T17:26:10",
   "install_requirements": "Windows 10/11 64 位；Python 3.11（安装包已随带运行时）；默认离线；OCR 模型随包（RapidOCR 自带的 PP-OCR 模型）",
   "ocr_models": [
     {
@@ -119,8 +119,8 @@
     },
     {
       "file": "chartproof/presets/dictionaries.json",
-      "sha256": "6233e091bd93587cab883d285cda03f63af35c14c2e4daef0a8bd02a6a28fd3e",
-      "size": 9083
+      "sha256": "eb9e47b9a9bd42a1eb761ee8e9d63e0acdc3cbc37631d3d135303ae71791b876",
+      "size": 9165
     },
     {
       "file": "chartproof/presets/doc_types.json",
@@ -139,38 +139,68 @@
     },
     {
       "file": "chartproof/presets/rules.json",
-      "sha256": "39196cbc63e263c18d9501ff31a8fa5ebbb38d514f00712de4a2875373d5a284",
-      "size": 102726
+      "sha256": "f84031b3f599baa8ef1e286dd4f3b72aa9932f0f52d24465544cbb7d34377a7e",
+      "size": 103000
     },
     {
       "file": "chartproof/presets/templates/BZ.json",
-      "sha256": "065a5428015138f222ba1e83724b5eb1492f70fe4bee0ef4958f743ab3b25c3b",
-      "size": 28038
+      "sha256": "b213326cc998c0cc980b852a6a773e62650adbeb40412c4aadcba8575aa1afb0",
+      "size": 28040
+    },
+    {
+      "file": "chartproof/presets/templates/BZ_his.json",
+      "sha256": "6c2bfe963f1b8ff974ce601c4e8effdf7dbc8b323d56e1c9c9ac30504514df05",
+      "size": 12963
     },
     {
       "file": "chartproof/presets/templates/CC.json",
-      "sha256": "e4cba97fa252525e119e512557d464c62df556db6d426dbf399c1bdb643bcab4",
-      "size": 26790
+      "sha256": "e2d7bba23d110c25b04f45171aa2b3bab0a8c7ed2306778de00f737075c043e3",
+      "size": 26792
+    },
+    {
+      "file": "chartproof/presets/templates/CC_his.json",
+      "sha256": "2727f5818f782f6c92f914e5ba02e37da08c5434c99a57e8be60d19f0668354a",
+      "size": 10982
     },
     {
       "file": "chartproof/presets/templates/CY.json",
-      "sha256": "08085a2e4ec84391a395ba77bb2465189750ca50765588bfea718e4d8f395d44",
-      "size": 18956
+      "sha256": "2ae013f9578b59b7610d6cc3906a602b51c0f283d4f620896841cf0796eabbcf",
+      "size": 18958
+    },
+    {
+      "file": "chartproof/presets/templates/CY_his.json",
+      "sha256": "ac51285a4c9acdbfeaf3cab6eda37b408cff5d4d4ff15eefff04cfe3e0d941ef",
+      "size": 14472
     },
     {
       "file": "chartproof/presets/templates/DC.json",
-      "sha256": "14e706611ff768bb938c8406ff529d1d5b0172b73852053f95c6576e81289a5c",
-      "size": 25434
+      "sha256": "c49ea7bc2d491447687cfacb04a1f2cfa3d0a8fce05903db81edceea2766eb9f",
+      "size": 25436
+    },
+    {
+      "file": "chartproof/presets/templates/DC_his.json",
+      "sha256": "cb0b5e13a6570ae366f221ed96066bdb820e52bd33c8e6cf1febc92f7f21b721",
+      "size": 16437
     },
     {
       "file": "chartproof/presets/templates/FM.json",
-      "sha256": "77d9983bb1ccf9195cb9f862a71721039e5bb0f336d3ac4d72f90d4f8d0c5a2b",
-      "size": 28098
+      "sha256": "29ec8467c5561d744d92763dc0eb50aa153fb8177b6b1cda637b58302c62693e",
+      "size": 28100
+    },
+    {
+      "file": "chartproof/presets/templates/FM_his.json",
+      "sha256": "5527ded9e2d126add38b8916c75163766c232b547c78c17db7e7b8170cfc795d",
+      "size": 17807
     },
     {
       "file": "chartproof/presets/templates/HC.json",
-      "sha256": "14bee8b0dd0babfaf7e92643336b9a7450330c4d2d66354b7c825a6f707ffc6a",
-      "size": 26769
+      "sha256": "8dd36dc85d493308df1f206e334e2110866d27d510b6ffa76aa6f9ec74009fb0",
+      "size": 26771
+    },
+    {
+      "file": "chartproof/presets/templates/HC_his.json",
+      "sha256": "0e8df850fd4f7173c4f5c432de5aa11c960442fed3e4e4475247544134a8232d",
+      "size": 6659
     },
     {
       "file": "chartproof/presets/templates/HL.json",
@@ -179,23 +209,43 @@
     },
     {
       "file": "chartproof/presets/templates/TW.json",
-      "sha256": "d5a60301de07237bd4e9bf0f7313d7aeaf753e8b4fc40d982e8f3735eff0723b",
-      "size": 51980
+      "sha256": "80407fee2e895ac06c308edab7ff101b54161a0616219380118b3dd74d9dc3e8",
+      "size": 51982
+    },
+    {
+      "file": "chartproof/presets/templates/TW_his.json",
+      "sha256": "76eb4d1c976386765b52081b34a7529d22f7d9a22562f2e78d42310af63da917",
+      "size": 14460
     },
     {
       "file": "chartproof/presets/templates/TZ.json",
-      "sha256": "154222ef3029188d209c6d230a2d8b53a450a4e1e5e4261ba80e20d90a6b6960",
-      "size": 21633
+      "sha256": "cc8d72f5d5eb7f6ddf2e795affdb79347a1b369f55e51d85b7ffe8b549a0395d",
+      "size": 21635
+    },
+    {
+      "file": "chartproof/presets/templates/TZ_his.json",
+      "sha256": "305c9f3741c26dde1aee18e53941f150c596d40e59a0ff2bdcf5da01494a40a4",
+      "size": 10878
     },
     {
       "file": "chartproof/presets/templates/XSE.json",
-      "sha256": "05ced38ae11e963b7a43e3c196fa7b0f016c9f3137d85a5537f84b032c2efe6f",
-      "size": 26792
+      "sha256": "9fbfe072811d7c0e94b29f741348832c1c488b97357983db61b7e6cd09adbb96",
+      "size": 26794
+    },
+    {
+      "file": "chartproof/presets/templates/XSE_his.json",
+      "sha256": "869466d7c090763c6d46223e6a6b36d3a4726f4d44816ea0e546acc69775e4d2",
+      "size": 15074
     },
     {
       "file": "chartproof/presets/templates/XT.json",
-      "sha256": "d00f2d41917c04ef081a01ab43abe789a3aafec3a12e3c7f7c6895eb18c85540",
-      "size": 17657
+      "sha256": "c8eefc24d79e62b7c48bf95a829c70d5fa68f0339bd0ce466a306cfa439101fa",
+      "size": 17659
+    },
+    {
+      "file": "chartproof/presets/templates/XT_his.json",
+      "sha256": "135c432be37682d3d7868eb34654c08f67aa839ea06d3839de3a595a62f40076",
+      "size": 16290
     },
     {
       "file": "chartproof/presets/templates/YZ.json",
@@ -258,7 +308,7 @@
     },
     {
       "file": "src/chartproof/core/rules/conditions.py",
-      "sha256": "b9ec21aacf8d01ea19512a554cff780c4d5bd1eb44c3976463b3ac8d23955c4d"
+      "sha256": "ed99a24b3cb8b7fceba0c85df5978bd7fa0590ce107e24c244a66d3707dc6648"
     },
     {
       "file": "src/chartproof/core/rules/context.py",
@@ -294,7 +344,7 @@
     },
     {
       "file": "src/chartproof/core/rules/values.py",
-      "sha256": "97f3a3420a4624214534321900ebcd653e93eb06583c2aede46b994f4cc06d1f"
+      "sha256": "7a8c6b6d4916ee3298d03a5dd650c67b23dcdbcf9adccd504d570058ebbc9d99"
     },
     {
       "file": "src/chartproof/core/templates/__init__.py",
@@ -302,11 +352,11 @@
     },
     {
       "file": "src/chartproof/core/templates/extract.py",
-      "sha256": "05da1b5ef2af8db14430bebad7a45998694083d61e2bb4824d989d65c9eccee9"
+      "sha256": "aadf75955653d6f8feae37f603103c0a09bafef0a83470cacd9d7fcd8c8dde0e"
     },
     {
       "file": "src/chartproof/core/templates/identity.py",
-      "sha256": "40197ac201e7dfbf6b5cfc07d66c5bba92d59b26d75aa50bd806993a785a7794"
+      "sha256": "fe86c781806f77450e937072290e5b7db2e79b9b9c68d390497f88e08c8e2c2b"
     },
     {
       "file": "src/chartproof/core/templates/model.py",
@@ -374,7 +424,7 @@
     },
     {
       "file": "src/chartproof/services/demo.py",
-      "sha256": "366e5a861199b6ca4cd6517ef035ce44fc61922a7d54708c0344dc10ea31f66f"
+      "sha256": "ebbd5d8c784cf12fc368bb45da7a5eba9a5a2a61014539c8371d7c0489c70229"
     },
     {
       "file": "src/chartproof/services/dictionaries.py",

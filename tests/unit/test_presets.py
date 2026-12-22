@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -34,6 +35,15 @@ def test_preset_pack_loads_and_is_complete(pack):
     assert len(pack.dictionaries) >= 20
     assert all(p["confirmation_status"] == "待科室确认" for p in pack.problem_types)
     assert all(r.confirmation_status == "待科室确认" for r in pack.rules), "预置规则未获科室书面确认，必须标“待科室确认”"
+
+
+def test_invalid_year_rule_ignores_merged_resp_bp_and_accepts_real_dates(pack):
+    """真实 HIS 文本层会把呼吸与血压合并成“1997/62”，不能被 R-ALL-01 当成错误年份。"""
+    patterns = pack.rule_by_no("R-ALL-01").condition.patterns
+    assert not any(re.search(p, "体温 36.6 脉搏 98 呼吸 19 血压 97/62") for p in patterns)
+    assert not any(re.search(p, "2026年5月1日") for p in patterns)
+    assert any(re.search(p, "入院日期 2000-01-05") for p in patterns)
+    assert any(re.search(p, "2030年5月1日") for p in patterns)
 
 
 def test_preset_rules_reference_known_types(pack):

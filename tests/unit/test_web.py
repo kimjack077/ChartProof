@@ -116,7 +116,7 @@ def test_web_import_proofread_actions_print_export_backup(web, tmp_path):
     doc = build_document("TW", DEFECT_OVERRIDES.get("TW", {}))
     pdf_path = render_pdf(doc.pages, tmp_path / "体温单.pdf", title="体温单")
     body, content_type = _multipart(
-        {"patient_name": "网页患者", "inpatient_no": "W0001", "doc_type": "TW", "auto_proofread": "1"},
+        {"patient_name": "网页患者", "inpatient_no": "W0001", "auto_proofread": "0"},
         [("files", "体温单.pdf", pdf_path.read_bytes())],
     )
     status, raw, _ = _http(base, "/api/import", "POST", body, {"Content-Type": content_type})
@@ -124,8 +124,13 @@ def test_web_import_proofread_actions_print_export_backup(web, tmp_path):
     imported = json.loads(raw.decode("utf-8"))
     assert imported["ok"] is True and imported["case_id"]
     assert imported["results"][0]["ok"] is True
-    assert imported["proofread"] and imported["proofread"]["issues"] >= 1
     case_id = imported["case_id"]
+    doc_id = imported["results"][0]["document_id"]
+    # 该测试用的是自造模拟版式 PDF，明确绑定模拟样本 v1 模板后校对（真实 HIS 版式启用 v2）
+    v1 = ctx.repo.find("doc_template", "preset_key = ?", ("TW@v1",))
+    ctx.documents.set_doc_type(doc_id, "TW", operator=ctx.operator, template_id=v1["id"])
+    status, proof, _ = _json(base, f"/api/cases/{case_id}/proofread", "POST", {})
+    assert status == 200 and proof["summary"]["issues"] >= 1
 
     # 患者组工作区：文书、结论、问题
     status, ws, _ = _json(base, f"/api/cases/{case_id}")
@@ -206,7 +211,8 @@ def test_web_import_proofread_actions_print_export_backup(web, tmp_path):
     status, ledger, _ = _json(base, "/api/rules")
     assert status == 200 and len(ledger["types"]) == 94 and len(ledger["rules"]) >= 70
     status, templates, _ = _json(base, "/api/templates")
-    assert status == 200 and len(templates["templates"]) == 12
+    assert status == 200 and len(templates["templates"]) == 22
+    assert len([t for t in templates["templates"] if t["status"] == "enabled"]) == 12
     assert all(t["field_count"] > 0 for t in templates["templates"])
 
 

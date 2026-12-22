@@ -17,12 +17,12 @@ from chartproof.core.templates.extract import Line
 IDENTITY_PATTERNS: dict[str, str] = {
     # 姓名长度不定：从标签后起做最短匹配，直到遇到空白或下一个标签（性别、年龄、床号……）为止
     "patient_name": r"姓\s*名\s*[:：]?\s*([\u4e00-\u9fa5]{1,6}?[·•・]?[\u4e00-\u9fa5]{0,4}?)(?=\s|性\s*别|年\s*龄|床|科|住\s*院|入\s*院|$)",
-    "inpatient_no": r"(?:住院号|病案号|住院病历号|登记号)\s*[:：]?\s*([A-Za-z0-9\-]{4,16})",
-    "bed_no": r"(?:床\s*位\s*号|床\s*号|床\s*位)\s*[:：]?\s*([A-Za-z0-9\-]{1,8})",
-    "department": r"(?:科\s*室|病\s*区|科\s*别)\s*[:：]?\s*([\u4e00-\u9fa5A-Za-z0-9]{2,16}?)(?=\s|住|床|姓|性|年|入|$)",
-    "admission_datetime": r"入\s*院(?:日\s*期|时\s*间)\s*[:：]?\s*(\d{4}\s*[-/.年]\s*\d{1,2}\s*[-/.月]\s*\d{1,2}\s*日?(?:\s*\d{1,2}\s*[:：时]\s*\d{1,2}(?:\s*[:：]\s*\d{1,2})?)?)",
+    "inpatient_no": r"(?:住院号|病案号|住院病历号|登记号)\s*[:：]?\s*([A-Za-z0-9_\-]{4,20})",
+    "bed_no": r"(?:床\s*位\s*号|床\s*号|床\s*位)\s*[:：]?\s*([A-Za-z0-9\u4e00-\u9fa5]{1,8}?)(?=\s|病案|姓名|年龄|性别|科室|病区|$)",
+    "department": r"(?:科\s*室|病\s*区|病\s*房|科\s*别)\s*[:：]?\s*([\u4e00-\u9fa5A-Za-z0-9]{2,16}?)(?=\s|住|床|姓|性|年|入|$)",
+    "admission_datetime": r"入\s*院(?:日\s*期|时\s*间)\s*[:：]?\s*([0-9](?:\s*[0-9]){3}\s*[-/.年]\s*[0-9](?:\s*[0-9])?\s*[-/.月]\s*[0-9](?:\s*[0-9])?\s*日?(?:\s*[0-9](?:\s*[0-9])?\s*时(?:\s*[0-9](?:\s*[0-9])?\s*分?)?)?)",
     "sex": r"性\s*别\s*[:：]?\s*(男|女)",
-    "age": r"年\s*龄\s*[:：]?\s*(\d{1,3})\s*(岁)?",
+    "age": r"年\s*龄\s*[:：]?\s*([0-9](?:\s*[0-9]){0,2})\s*岁?",
 }
 
 IDENTITY_LABELS = {
@@ -38,20 +38,20 @@ IDENTITY_LABELS = {
 # 归组时比对的标识字段：不一致即提示“疑似非本患者文书”
 MATCH_KEYS = ("patient_name", "inpatient_no")
 
-# 文书类型 → 标题、表头里的特征词
+# 文书类型 → 标题、表头里的特征词（HIS 导出的标题常为图形文字，需同时覆盖表头栏目名与常用文件名）
 DOC_TYPE_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "TW": ("体温单", "体温记录单", "体温脉搏记录"),
+    "TW": ("体温单", "体温记录单", "体温脉搏记录", "体温记录"),
     "YZ": ("医嘱单", "长期医嘱", "临时医嘱", "医嘱记录"),
-    "FM": ("分娩记录", "分娩单", "分娩记录单"),
-    "CC": ("产程记录", "产程单", "产程图"),
-    "CY": ("催产素静滴", "催产素", "催产单", "催产记录"),
-    "XSE": ("新生儿记录", "新生儿出生", "新生儿", "婴儿记录"),
-    "DC": ("待产记录", "待产单"),
-    "HC": ("护理核查单", "核查单", "护理核查"),
-    "HL": ("一般护理记录", "护理记录单", "护理记录"),
-    "TZ": ("生命体征记录", "心电监护", "体征单", "监护记录"),
-    "XT": ("血糖监测", "血糖记录", "血糖单", "血糖"),
-    "BZ": ("病重患者护理记录", "病危患者护理记录", "病重护理", "病危护理", "病重", "病危"),
+    "FM": ("分娩记录", "分娩单", "分娩记录单", "宫缩规律时间", "胎儿娩出时间", "接生者"),
+    "CC": ("产程记录", "产程单", "产程图", "先露位置", "先露", "宫颈扩张", "宫口扩张"),
+    "CY": ("催产引产记录", "催产引产", "引产记录", "催产素静滴", "催产素", "催产单", "催产记录", "用药后", "滴数"),
+    "XSE": ("新生儿出生记录", "出生记录", "新生儿记录", "新生儿出生", "新生儿", "婴儿记录", "出生时间", "阿氏积分"),
+    "DC": ("住院待产护理记录", "待产记录", "待产单", "入院方式", "生育史"),
+    "HC": ("产房分娩安全核查表", "安全核查", "护理核查单", "核查单", "护理核查", "确定临产", "准备接产", "分娩后2小时"),
+    "HL": ("一般护理记录", "护理记录单"),
+    "TZ": ("生命体征记录单", "生命体征观察单", "生命体征记录", "生命体征观察", "生命体征", "心电监护", "体征单", "监护记录", "瞳孔变化"),
+    "XT": ("血糖（POCT）报告单", "血糖(POCT)报告单", "血糖记录单", "血糖监测", "血糖记录", "血糖单", "血糖"),
+    "BZ": ("病重（病危）患者护理记录单", "病重(病危)患者护理记录单", "病情变化及护理记录", "危重患者护理记录", "病重患者护理记录", "病危患者护理记录", "病重护理", "病危护理", "危重单", "病重单", "病重", "病危"),
 }
 
 _COMPILED = {k: re.compile(v) for k, v in IDENTITY_PATTERNS.items()}
@@ -97,7 +97,7 @@ def recognize_identity(pages: Mapping[int, Sequence[Line]]) -> IdentityGuess:
             match = rx.search(text)
             if not match or not match.group(1).strip():
                 continue
-            guess.values[key] = match.group(1).strip()
+            guess.values[key] = re.sub(r"\s+", "", match.group(1).strip()) if key == "age" else match.group(1).strip()
             hit_lines = _lines_of_match(region_lines, match.group(0))
             if hit_lines:
                 guess.boxes[key] = [min(ln.x1 for ln in hit_lines), min(ln.y1 for ln in hit_lines), max(ln.x2 for ln in hit_lines), max(ln.y2 for ln in hit_lines)]
@@ -189,12 +189,15 @@ def suggest_doc_type(filename: str, pages: Mapping[int, Sequence[Line]], doc_typ
             position = min(header_text.index(k) for k in hits)
             score += 3 + max(0.0, 1 - position / 10) + min(len(max(hits, key=len)), 6) / 20 + 0.5 * (len(distinct) - 1)
             reasons.append(f"标题含“{hits[0]}”")
-        elif any(k in body_text for k in keywords):
-            score += 0.5
-            reasons.append("正文含特征词")
+        else:
+            body_hits = [k for k in keywords if k in body_text]
+            if body_hits:
+                distinct = [k for k in body_hits if not any(k != other and k in other for other in body_hits)]
+                score += min(2.0, 0.75 + 0.25 * (len(distinct) - 1))
+                reasons.append("正文含特征词")
         named = next((k for k in keywords if k in stem), None)
         if named:
-            score += 0.8
+            score += 0.8 + (0.7 if len(named) >= 3 and stem == _norm(named) else 0.0)
             reasons.append(f"文件名含“{named}”")
         if score > 0:
             suggestions.append(DocTypeSuggestion(code, doc_types[code], round(score, 2), "；".join(reasons)))

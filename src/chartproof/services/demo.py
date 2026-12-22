@@ -46,7 +46,10 @@ def load_demo_case(ctx: Any, *, operator: Any = None, proofread: bool = True) ->
     imported = 0
     for item, result in zip(docs, results, strict=False):
         if result.get("ok") and result.get("document_id"):
-            ctx.documents.set_doc_type(int(result["document_id"]), item.get("doc_type"), operator=operator)
+            code = item.get("doc_type")
+            # 演示病例是自造模拟版式，明确绑定配套的模拟样本模板 v1（当前启用的真实 HIS 模板 v2 不适用于模拟件）
+            v1 = ctx.repo.find("doc_template", "preset_key = ?", (f"{code}@v1",)) if code else None
+            ctx.documents.set_doc_type(int(result["document_id"]), code, operator=operator, template_id=v1["id"] if v1 else None)
             imported += 1
     summary: dict[str, Any] = {}
     if proofread:

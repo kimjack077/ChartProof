@@ -4,7 +4,7 @@
     "doc_type_code": "BZ",
     "name": "病重单（模拟样本模板）",
     "version": "v1",
-    "status": "enabled",
+    "status": "retired",
     "layout": "single",
     "page_count_hint": 1,
     "note": "开发自造模拟样本配套模板；真实 HIS 导出 PDF 到位后替换或另建模板",

@@ -1,0 +1,541 @@
+{
+  "format": "chartproof-template",
+  "template": {
+    "doc_type_code": "CY",
+    "name": "催产引产记录（HIS 真实版式）",
+    "version": "v2",
+    "status": "enabled",
+    "layout": "single",
+    "page_count_hint": null,
+    "note": "按业务方提供的真实 HIS 导出 PDF 校准的版式模板（2026-12-22）；不含患者信息",
+    "sample_page_size": [
+      841.89,
+      595.28
+    ],
+    "match": {
+      "required_texts": [
+        "用药后",
+        "剂量",
+        "滴数",
+        "胎心",
+        "检查者"
+      ],
+      "title_text": null,
+      "min_match_ratio": 0.7,
+      "page_markers": {}
+    },
+    "fields": [
+      {
+        "field_code": "patient_name",
+        "name": "姓名",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "姓名",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "([\\u4e00-\\u9fa5·]{2,12})",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "patient_name",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "age",
+        "name": "年龄",
+        "data_type": "number",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "年龄",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "(\\d(?:\\s*\\d){0,2})\\s*岁",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "age",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "inpatient_no",
+        "name": "住院号",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "病案号",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "([A-Za-z0-9_\\-]{4,20})",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "inpatient_no",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "gravida_para",
+        "name": "孕产次",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "胎次",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "(\\d+)",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "edc",
+        "name": "预产期",
+        "data_type": "date",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "预产期",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "(\\d{4}-\\d{1,2}-\\d{1,2})",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "edc",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "oxytocin_start",
+        "name": "催产开始时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": [
+          0.03,
+          0.2,
+          0.145,
+          0.9
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.03,
+              0.2,
+              0.145,
+              0.9
+            ],
+            "page_index": "*",
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "^(\\d{4}-\\d{1,2}-\\d{1,2}\\s*\\d{1,2}:\\d{2})",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "stop_time",
+        "name": "停止时间",
+        "data_type": "datetime",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": [
+          0.03,
+          0.2,
+          0.145,
+          0.9
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.03,
+              0.2,
+              0.145,
+              0.9
+            ],
+            "page_index": "*",
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "oxytocin_rows",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "oxytocin_status",
+        "name": "滴注状态",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "停滴",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "(停滴)",
+            "value_group": 1,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "oxytocin_rows",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "bladder_assessment",
+        "name": "膀胱/小便评估",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "小便",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "(.+)",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          },
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "膀胱",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "(.+)",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "oxytocin_dose",
+        "name": "缩宫素剂量",
+        "data_type": "number",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": [
+          0.145,
+          0.2,
+          0.185,
+          0.9
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.145,
+              0.2,
+              0.185,
+              0.9
+            ],
+            "page_index": "*",
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "^(\\d+(?:\\.\\d+)?)",
+            "value_group": 1,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "oxytocin_drops",
+        "name": "滴数",
+        "data_type": "number",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": [
+          0.198,
+          0.2,
+          0.225,
+          0.9
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.198,
+              0.2,
+              0.225,
+              0.9
+            ],
+            "page_index": "*",
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "^(\\d+(?:\\.\\d+)?)",
+            "value_group": 1,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "fh_value",
+        "name": "胎心率",
+        "data_type": "number",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": [
+          0.385,
+          0.2,
+          0.44,
+          0.9
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.385,
+              0.2,
+              0.44,
+              0.9
+            ],
+            "page_index": "*",
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      }
+    ],
+    "preset_key": null,
+    "preset_version": 0
+  }
+}

@@ -125,15 +125,27 @@ def _reading_order(lines: Sequence[Line]) -> list[Line]:
     return sorted(lines, key=lambda ln: (round(ln.cy / max(ln.height, 1e-3) / 0.6), ln.x1))
 
 
-def _cluster_rows(lines: Sequence[Line]) -> list[list[Line]]:
+def _cluster_rows(lines: Sequence[Line], factor: float = 0.6) -> list[list[Line]]:
     """按纵向位置把文字行聚成表格行。"""
     rows: list[list[Line]] = []
     for line in sorted(lines, key=lambda ln: ln.cy):
-        if rows and abs(statistics.mean(ln.cy for ln in rows[-1]) - line.cy) <= 0.6 * line.height:
+        if rows and abs(statistics.mean(ln.cy for ln in rows[-1]) - line.cy) <= factor * line.height:
             rows[-1].append(line)
         else:
             rows.append([line])
     return [sorted(r, key=lambda ln: ln.x1) for r in rows]
+
+
+def _suffix_after_anchor(text: str, anchor: str) -> str:
+    """锚点文字后面的同行文字（容忍 HIS 文本层在标签字符之间插入的空格）。"""
+    chars = [ch for ch in anchor if not ch.isspace()]
+    if not chars or not text:
+        return ""
+    pattern = r"\s*".join(re.escape(ch) for ch in chars)
+    match = re.search(pattern, text)
+    if not match:
+        return ""
+    return text[match.end():].lstrip("：:·. \t\u3000")
 
 
 @dataclass
@@ -271,14 +283,61 @@ class TemplateExtractor:
     def _extract_region(self, tpl_field: TemplateField, ex: Extractor, pages: dict[int, list[Line]], candidates: list[int]) -> tuple[list[FieldValue], str]:
         if ex.bbox is None:
             return [], "未配置区域"
+        merge_boxes = [b for b in (ex.options.get("merge_bboxes") or []) if isinstance(b, (list, tuple)) and len(b) == 4]
+        require_boxes = [b for b in (ex.options.get("require_bboxes") or []) if isinstance(b, (list, tuple)) and len(b) == 4]
+        repeat = tpl_field.repeating or ex.occurrence == -1
+        sep = str(ex.options.get("merge_sep", " "))
+        inherit_year = bool(ex.options.get("inherit_year"))
+        last_year: str | None = None
+        values: list[FieldValue] = []
         for page in candidates:
-            lines = [ln for ln in pages.get(page, []) if _coverage(ln, ex.bbox) >= MIN_COVERAGE]
-            if not lines:
+            main = [ln for ln in pages.get(page, []) if ln.text.strip() and _coverage(ln, ex.bbox) >= MIN_COVERAGE]
+            if merge_boxes:
+                # 同行的多个列合并成一条记录（如“日期”列 + “时间”列 → 完整日期时间，HIS 文本层常把两列拆成两行文字）
+                lines = list(main)
+                for box in merge_boxes:
+                    lines.extend(ln for ln in pages.get(page, []) if ln.text.strip() and _coverage(ln, box) >= MIN_COVERAGE and ln not in lines)
+                if not lines:
+                    continue
+                required_lines = [
+                    ln for ln in pages.get(page, [])
+                    if ln.text.strip() and any(_coverage(ln, box) >= MIN_COVERAGE for box in require_boxes)
+                ] if require_boxes else None
+                for row in _cluster_rows(lines, factor=0.8):
+                    if required_lines is not None:
+                        row_cy = statistics.fmean(ln.cy for ln in row)
+                        row_h = max(ln.height for ln in row)
+                        if not any(abs(ln.cy - row_cy) <= 0.8 * max(row_h, ln.height) for ln in required_lines):
+                            continue
+                    raw = sep.join(ln.text.strip() for ln in row if ln.text.strip())
+                    if inherit_year:
+                        year_match = re.search(r"(20\d{2})", raw)
+                        if year_match:
+                            last_year = year_match.group(1)
+                        elif last_year and re.match(r"^\d{1,2}-\d{1,2}(?:\s|$)", raw):
+                            raw = f"{last_year}-{raw}"
+                    values.append(self._text_value(tpl_field, ex, row, page, raw_override=raw))
+                if not repeat:
+                    if not values:
+                        continue
+                    idx = ex.occurrence if ex.occurrence >= 0 else 0
+                    if idx >= len(values):
+                        return [], f"第 {page} 页只有 {len(values)} 行"
+                    return [values[idx]], f"第 {page} 页，{len(values)} 行"
                 continue
-            ordered = _reading_order(lines)
-            if tpl_field.repeating or ex.occurrence == -1:
-                return [self._text_value(tpl_field, ex, [line], page) for line in ordered], f"第 {page} 页，{len(ordered)} 行"
-            return [self._text_value(tpl_field, ex, ordered, page)], f"第 {page} 页"
+            if not main:
+                continue
+            ordered = _reading_order(main)
+            if repeat:
+                values.extend(self._text_value(tpl_field, ex, [line], page, raw_override=line.text) for line in ordered)
+            else:
+                return [self._text_value(tpl_field, ex, ordered, page)], f"第 {page} 页"
+        if values:
+            pages_hit = sorted({v.page_index for v in values if v.page_index})
+            if len(pages_hit) > 1:
+                shown = "、".join(map(str, pages_hit[:6])) + ("等" if len(pages_hit) > 6 else "")
+                return values, f"第 {shown} 页，共 {len(values)} 行"
+            return values, f"第 {pages_hit[0] if pages_hit else candidates[0]} 页，{len(values)} 行"
         return [], f"第 {'、'.join(map(str, candidates))} 页区域内没有文字"
 
     def _extract_anchor(self, tpl_field: TemplateField, ex: Extractor, pages: dict[int, list[Line]], candidates: list[int]) -> tuple[list[FieldValue], str]:
@@ -295,17 +354,19 @@ class TemplateExtractor:
             return [], f"“{ex.anchor}”只出现 {len(hits)} 次"
         values: list[FieldValue] = []
         for hit in chosen:
+            suffix = _suffix_after_anchor(hit.text, ex.anchor)
+            if suffix:
+                # 标签与取值在同一行（如“姓名:张三 年龄:28岁”）：优先取标签后面的文字，避免误取右侧下一个标签
+                raw_override = suffix
+                if ex.regex and not re.search(ex.regex, suffix) and re.search(ex.regex, hit.text):
+                    raw_override = hit.text
+                values.append(self._text_value(tpl_field, ex, [hit], hit.page_index, raw_override=raw_override))
+                continue
             value = self._neighbor(hit, pages.get(hit.page_index, []), ex)
-            if value is None:
-                tail = compact_keep(hit.text).split(ex.anchor, 1)
-                suffix = tail[1] if len(tail) > 1 else ""
-                suffix = suffix.lstrip("：:·.　 ")
-                if suffix:
-                    values.append(self._text_value(tpl_field, ex, [hit], hit.page_index, raw_override=suffix))
-                    continue
-                values.append(self._empty_value(tpl_field, hit.page_index, bbox=hit.bbox, note=f"“{ex.anchor}”旁没有取值"))
-            else:
+            if value is not None:
                 values.append(self._text_value(tpl_field, ex, [value], hit.page_index))
+            else:
+                values.append(self._empty_value(tpl_field, hit.page_index, bbox=hit.bbox, note=f"“{ex.anchor}”旁没有取值"))
         return values, f"{len(values)} 处" if ex.occurrence == -1 else f"第 {chosen[0].page_index} 页"
 
     def _neighbor(self, hit: Line, lines: Sequence[Line], ex: Extractor) -> Line | None:
@@ -445,7 +506,8 @@ class TemplateExtractor:
                             note="曲线读数",
                         )
                     )
-                notes.append(info.get("notes") or f"读到 {len(points)} 个点")
+                curve_notes = info.get("notes") or []
+                notes.append("；".join(str(n) for n in curve_notes) if curve_notes else f"读到 {len(points)} 个点")
                 continue
             from chartproof.core.imaging.regions import checkbox_state, signature_present
 

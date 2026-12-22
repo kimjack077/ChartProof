@@ -18,6 +18,7 @@ _NUM = re.compile(r"[-+]?\d+(?:\.\d+)?")
 _DATE = re.compile(r"(\d{4})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?")
 _DATE_COMPACT = re.compile(r"(?<!\d)(\d{4})(\d{2})(\d{2})(?!\d)")
 _TIME = re.compile(r"(\d{1,2})\s*[:：时点]\s*(\d{1,2})")
+_TIME_HOUR = re.compile(r"(\d{1,2})\s*时")
 
 
 def nfkc(text: str | None) -> str:
@@ -25,49 +26,80 @@ def nfkc(text: str | None) -> str:
     return unicodedata.normalize("NFKC", text or "")
 
 
+def tidy_digits(text: str) -> str:
+    """合并 HIS 文本层常见的“逐字空格”数字，如“2 0 2 6 - 1 2 - 2 0”“3 6 . 5”“2 9 6 0”。
+
+    只合并两侧都是单个数字、周围用空格的写法；正常日期与时间之间的空格（“2026-12-20 20:28”）
+    以及“2026-1-5 08:30”这类相邻数字不会被合并。
+    """
+    s = text or ""
+    # 数字与连接符/小数点之间的空格去掉（如 “2026 - 12 - 20”“36 . 5”“2 0 : 2 8”）
+    s = re.sub(r"(\d)[ \t\u3000]*([-/:+])[ \t\u3000]*(?=\d)", r"\1\2", s)
+    s = re.sub(r"(\d)[ \t\u3000]*\.[ \t\u3000]*(?=\d)", r"\1.", s)
+    # 连续“单数字 + 空格”的写法整体合并（“2 0 2 6” → “2026”），不影响“2026-1-5 08:30”
+    s = re.sub(r"(?<![0-9])(?:\d[ \t\u3000]+)+\d(?![0-9])", lambda m: re.sub(r"[ \t\u3000]+", "", m.group(0)), s)
+    return s
+
+
 def parse_number(text: str | None) -> float | None:
-    m = _NUM.search(nfkc(text))
+    s = tidy_digits(nfkc(text))
+    m = _NUM.search(s)
     return float(m.group(0)) if m else None
 
 
-def parse_date(text: str | None) -> date | None:
-    s = nfkc(text)
+def _find_date(s: str) -> tuple[date | None, int]:
     m = _DATE.search(s)
     if m:
         try:
-            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))), m.end()
         except ValueError:
-            return None
+            return None, 0
     m = _DATE_COMPACT.search(s)
     if m:
         try:
-            return date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+            return date(int(m.group(1)), int(m.group(2)), int(m.group(3))), m.end()
         except ValueError:
-            return None
-    return None
+            return None, 0
+    return None, 0
+
+
+def parse_date(text: str | None) -> date | None:
+    s = tidy_digits(nfkc(text))
+    return _find_date(s)[0]
 
 
 def parse_time(text: str | None) -> time | None:
-    m = _TIME.search(nfkc(text))
-    if not m:
-        return None
-    hour, minute = int(m.group(1)), int(m.group(2))
+    s = tidy_digits(nfkc(text))
+    m = _TIME.search(s)
+    if m:
+        hour, minute = int(m.group(1)), int(m.group(2))
+    else:
+        m = _TIME_HOUR.search(s)
+        if not m:
+            return None
+        hour, minute = int(m.group(1)), 0
     if hour > 23 or minute > 59:
         return None
     return time(hour, minute)
 
 
 def parse_datetime(text: str | None) -> datetime | None:
-    """“2026-11-28 15:44”“2026/11/28 15:44:10”“2026年11月28日15时44分”。"""
-    s = nfkc(text)
-    d = parse_date(s)
-    t = parse_time(s[s.find(str(d.year)):]) if d else None
+    """“2026-11-28 15:44”“2026/11/28 15:44:10”“2026年11月28日15时44分”。
+
+    兼容 HIS 文本层的逐字空格数字（如“2 0 2 6 - 1 2 - 2 0   2 0 : 2 8”）与“15时”写法。
+    """
+    s = tidy_digits(nfkc(text))
+    d, end = _find_date(s)
     if d is None:
         return None
+    tail = s[end:]
+    t = parse_time(tail)
+    if t is None:
+        tail = s
+        t = parse_time(tail)
     if t is None:
         return datetime(d.year, d.month, d.day)
     sec = 0
-    tail = s[s.find(str(d.year)):]
     m = re.search(r"\d{1,2}:\d{2}:(\d{2})", tail)
     if m:
         sec = int(m.group(1))
@@ -107,7 +139,8 @@ def normalize(raw: str | None, data_type: str) -> tuple[Any, str | None]:
     if data_type == "bool":
         value = parse_bool(text)
         return (value, "bool") if value is not None else (None, None)
-    return text, "text"
+    # 文本值去掉中文/数字之间的排版空格（HIS 文本层常把“自然”拆成“自  然”、“40+2”拆成“4 0 + 2”）；原值仍保留在 raw
+    return re.sub(r"(?<=[\u4e00-\u9fa5\d+])\s+(?=[\u4e00-\u9fa5\d+])", "", text), "text"
 
 
 def format_value(value: Any) -> str:

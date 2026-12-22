@@ -1,6 +1,6 @@
 {
   "format": "chartproof-ledger",
-  "exported_at": "2026-12-19T17:09:15",
+  "exported_at": "2026-12-22T17:26:09",
   "summary": {
     "problem_types": 94,
     "rules": 75,
@@ -2366,15 +2366,15 @@
       "tier": "L1",
       "output_kind": "issue",
       "severity": "提示",
-      "premise": "全文中出现明显不合理的年份（默认口径：早于 2020 年或晚于 2029 年）",
+      "premise": "全文中出现明显不合理的年份（默认口径：早于 2020 年或晚于 2029 年），且位于完整日期中",
       "requires_profile": [],
       "profile_when": null,
       "required_fields": [],
       "condition": {
         "type": "fulltext_search",
         "patterns": [
-          "(?<!\\d)(19\\d{2}|20[01]\\d)(?=\\s*[-/.年])",
-          "(?<!\\d)(20[3-9]\\d|2[1-9]\\d{2})(?=\\s*[-/.年])"
+          "(?<!\\d)(19\\d{2}|20[01]\\d)(?=\\s*(?:[-/.]\\s*\\d{1,2}\\s*[-/.]\\s*\\d{1,2}|年\\s*(?:\\d{1,2}\\s*月)?))",
+          "(?<!\\d)(20[3-9]\\d|2[1-9]\\d{2})(?=\\s*(?:[-/.]\\s*\\d{1,2}\\s*[-/.]\\s*\\d{1,2}|年\\s*(?:\\d{1,2}\\s*月)?))"
         ],
         "must": "absent",
         "case_sensitive": false
@@ -2391,7 +2391,7 @@
       "ai_assist": false,
       "ai_instruction": "",
       "confirmation_status": "待科室确认",
-      "basis": "历年汇总《3-分文书查看重点》通用条目：年份明显错误（如录成 2000 年）",
+      "basis": "历年汇总《3-分文书查看重点》通用条目：年份明显错误（如录成 2000 年）；真实 HIS 文本层存在呼吸与血压合并的“1997/62”写法，故要求年份后为完整月日格式再判定",
       "owner": "待定",
       "enabled": true,
       "draft": false,

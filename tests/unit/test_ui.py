@@ -36,7 +36,8 @@ def _seed_case(context: AppContext, tmp_path: Path, *, which: str = "defects") -
     for item in card["documents"]:
         result = context.documents.import_files([card_dir / item["file"]], case_id=case_id, operator=OP)[0]
         assert result["ok"], result
-        context.documents.set_doc_type(result["document_id"], item["doc_type"], operator=OP)
+        v1 = context.repo.find("doc_template", "preset_key = ?", (f"{item['doc_type']}@v1",))
+        context.documents.set_doc_type(result["document_id"], item["doc_type"], operator=OP, template_id=v1["id"] if v1 else None)
     return case_id, card_dir, card
 
 
@@ -188,7 +189,7 @@ def test_ledger_and_template_windows(ctx, tmp_path, qtbot):
     qtbot.addWidget(template_window)
     template_window.show()
     qtbot.wait(20)
-    assert template_window.templates_table.rowCount() == 12
+    assert template_window.templates_table.rowCount() == 22  # 12 类当前启用版本 + 10 个已停用的模拟 v1 版本
     assert template_window.fields_table.rowCount() > 0
     sample = generate_samples(tmp_path / "sample1", with_defects=False, write_templates=False)
     sample_pdf = Path(sample["standard"]["dir"]) / sample["standard"]["documents"][0]

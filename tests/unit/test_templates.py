@@ -374,3 +374,151 @@ def test_text_pdf_lines_feed_template_extractor(tmp_path):
     assert values["edc"].strftime("%Y-%m-%d") == "2026-02-20" and values["fh_admission"] == 140.0
     guess = recognize_identity(adapt({1: lines[0]}))
     assert guess.values["patient_name"] == "测试患者甲"
+
+
+# ------------------------------------------------------------------ 真实 HIS 导出样本带来的写法与提取需求
+def test_anchor_prefers_inline_suffix_and_regex_fallback():
+    tpl = DocTemplate(
+        doc_type_code="FM",
+        name="分娩记录",
+        fields=[
+            field("patient_name", extractors=[Extractor(kind="anchor", anchor="姓名", regex=r"([\u4e00-\u9fa5·]{2,12})", value_group=1)]),
+            field("age", data_type="number", extractors=[Extractor(kind="anchor", anchor="年龄", regex=r"(\d(?:\s*\d){0,2})\s*岁", value_group=1)]),
+            field("inpatient_no", extractors=[Extractor(kind="anchor", anchor="病案号", regex=r"([A-Za-z0-9_\-]{4,20})", value_group=1)]),
+            field("dept", extractors=[Extractor(kind="anchor", anchor="科室", regex=r"([^\s]+)", value_group=1)]),
+        ],
+    )
+    # 同一行多个标签时取标签后的文字，不能把右侧的“年龄:32岁”当成姓名
+    pages = {1: [line("姓名:测试患者甲 年龄: 3 2 岁", 0.05, 0.03), line("病案号:T000002_1 科室:产科一病区", 0.05, 0.06)]}
+    values = {code: TemplateExtractor(tpl).extract(pages).by_code(code)[0] for code in ("patient_name", "age", "inpatient_no", "dept")}
+    assert values["patient_name"].raw == "测试患者甲"
+    assert values["age"].value == 32.0
+    assert values["inpatient_no"].raw == "T000002_1"
+    assert values["dept"].raw == "产科一病区"
+
+
+def test_region_merge_columns_multipage_and_require_bboxes():
+    tpl = DocTemplate(
+        doc_type_code="DC",
+        name="待产记录",
+        fields=[
+            field(
+                "fh_time",
+                data_type="datetime",
+                repeating=True,
+                extractors=[
+                    Extractor(
+                        kind="region",
+                        bbox=[0.05, 0.2, 0.14, 0.9],
+                        page_index="*",
+                        occurrence=-1,
+                        options={"merge_bboxes": [[0.16, 0.2, 0.21, 0.9]], "merge_sep": " ", "require_bboxes": [[0.35, 0.2, 0.39, 0.9]]},
+                    )
+                ],
+            )
+        ],
+    )
+    pages = {
+        1: [
+            line("2026-01-01", 0.06, 0.30), line("08:00", 0.17, 0.30), line("140", 0.36, 0.30),
+            line("2026-01-01", 0.06, 0.36), line("09:00", 0.17, 0.36),  # 没有胎心值，不应算胎心记录时间
+        ],
+        2: [line("2026-01-02", 0.06, 0.30), line("10:00", 0.17, 0.30), line("145", 0.36, 0.30)],
+    }
+    values = TemplateExtractor(tpl).extract(pages).by_code("fh_time")
+    assert [v.display() for v in values] == ["2026-01-01 08:00", "2026-01-02 10:00"], "跨页重复 + 两列合并 + 仅保留有胎心的行"
+    assert all(v.quality_ok for v in values)
+
+
+def test_region_merge_inherits_year_for_month_day_only():
+    tpl = DocTemplate(
+        doc_type_code="TZ",
+        name="生命体征",
+        fields=[
+            field(
+                "vital_time",
+                data_type="datetime",
+                repeating=True,
+                extractors=[
+                    Extractor(
+                        kind="region",
+                        bbox=[0.05, 0.2, 0.145, 0.9],
+                        page_index="*",
+                        occurrence=-1,
+                        options={"merge_bboxes": [[0.2, 0.2, 0.31, 0.9]], "merge_sep": " ", "inherit_year": True},
+                    )
+                ],
+            )
+        ],
+    )
+    pages = {1: [line("2026-11-28", 0.06, 0.30), line("15:33", 0.22, 0.30), line("11-29", 0.06, 0.36), line("04:30", 0.22, 0.36)]}
+    values = TemplateExtractor(tpl).extract(pages).by_code("vital_time")
+    assert [v.display() for v in values] == ["2026-11-28 15:33", "2026-11-29 04:30"]
+
+
+def test_spaced_digits_and_hour_only_time_parsing():
+    from chartproof.core.rules.values import normalize, parse_date, parse_datetime, parse_number, parse_time
+
+    assert parse_number("T  3 6 . 5 °C") == 36.5
+    assert parse_number("2 9 6 0 克") == 2960.0
+    assert parse_datetime("2 0 2 6 - 1 2 - 2 0   2 0 : 2 8").strftime("%Y-%m-%d %H:%M") == "2026-12-20 20:28"
+    assert parse_datetime("2026-12-1809:43").strftime("%Y-%m-%d %H:%M") == "2026-12-18 09:43"
+    assert parse_datetime("2026年11月28日15时").strftime("%Y-%m-%d %H:%M") == "2026-11-28 15:00"
+    assert parse_date("2026-1-5 08:30").strftime("%Y-%m-%d") == "2026-01-05"
+    assert parse_time("2026年11月28日15时") == parse_time("15:00")
+    assert normalize("4 0 + 2", "text")[0] == "40+2" and normalize("自  然", "text")[0] == "自然"
+
+
+def test_identity_and_type_suggestion_for_real_his_header_variants():
+    types = {"TW": "体温单", "BZ": "病重单", "HC": "核查单", "TZ": "体征单", "XSE": "出生记录"}
+    pages = {
+        1: [
+            line("姓名测试患者甲  性别 女  年龄  3 3 岁", 0.05, 0.03),
+            line("入院日期2026-11-28病房产房", 0.05, 0.06),
+            line("床号待12 病案号T000001", 0.05, 0.09),
+            line("性别：女床号：待15", 0.05, 0.12),
+        ]
+    }
+    guess = recognize_identity({1: [pages[1][0], pages[1][1], pages[1][2]]})
+    assert guess.values["patient_name"] == "测试患者甲" and guess.values["sex"] == "女" and guess.values["age"] == "33"
+    assert guess.values["bed_no"] == "待12" and guess.values["department"] == "产房" and guess.values["inpatient_no"] == "T000001"
+    assert recognize_identity({1: [pages[1][3]]}).values["bed_no"] == "待15"
+    assert recognize_identity({1: [line("姓名:测试患儿 病案号:T000002_1", 0.05, 0.03)]}).values["inpatient_no"] == "T000002_1"
+    # 标题为图形文字、只能靠表头栏目名和文件名判断的类型建议
+    bz = suggest_doc_type("危重单.pdf", {1: [line("姓名：测试患者甲", 0.05, 0.05), line("病情变化及护理记录", 0.3, 0.08)]}, types)
+    assert bz and bz[0].code == "BZ" and bz[0].score >= 1.5
+    hc = suggest_doc_type("安全核查.pdf", {1: [line("确定临产 准备接产 分娩后2小时", 0.2, 0.08), line("核查时间：2026-01-01", 0.1, 0.7)]}, types)
+    assert hc and hc[0].code == "HC"
+    xse = suggest_doc_type("出生记录.pdf", {1: [line("出生时间：2026-01-01", 0.1, 0.1)]}, types)
+    assert xse and xse[0].code == "XSE"
+
+
+def test_his_layout_preset_templates_extract_realistic_text_lines():
+    from chartproof.presets import load_templates
+
+    templates = {t.doc_type_code: t for t in load_templates(Path(__file__).resolve().parents[2] / "src" / "chartproof" / "presets" / "templates") if t.status == "enabled"}
+    fm_lines = [
+        line("姓名:测试患者甲", 0.07, 0.08), line("年龄:28岁", 0.26, 0.08), line("病案号:T000001", 0.42, 0.08), line("科室:产科一病区", 0.65, 0.08),
+        line("宫缩规律时间：2026-01-01 08:00", 0.07, 0.11), line("破膜时间2026-01-01 12:00", 0.11, 0.13),
+        line("胎儿娩出时间：2026-01-01 18:00", 0.28, 0.15), line("胎儿娩出产式：自然产", 0.07, 0.15),
+        line("胎方位：LOA", 0.07, 0.21), line("手术名称：会阴裂伤修补术", 0.56, 0.15),
+        line("cm体重：3200", 0.33, 0.21), line("产后用药：缩宫素注射液(肌肉注射)  益母草注射液(肌肉注射)", 0.07, 0.42),
+        line("备注：产后两小时膀胱不充盈。", 0.07, 0.47), line("产后观察记录：", 0.4, 0.58),
+    ]
+    fm = TemplateExtractor(templates["FM"]).extract({1: fm_lines})
+    fm_values = {code: fm.by_code(code)[0] for code in ("patient_name", "inpatient_no", "labor_onset_time", "rom_time", "delivery_time", "birth_weight", "fetal_position", "drug_name", "drug_route", "bladder_assessment_post2h")}
+    assert fm_values["patient_name"].raw == "测试患者甲" and fm_values["inpatient_no"].raw == "T000001"
+    assert fm_values["labor_onset_time"].display() == "2026-01-01 08:00" and fm_values["delivery_time"].display() == "2026-01-01 18:00"
+    assert fm_values["birth_weight"].value == 3200.0 and fm_values["fetal_position"].raw == "LOA"
+    assert fm_values["drug_name"].raw == "缩宫素注射液" and fm_values["drug_route"].raw == "肌肉注射"
+    assert fm_values["bladder_assessment_post2h"].raw == "不充盈"
+
+    xt_lines = [
+        line("姓名：测试患者甲", 0.08, 0.09), line("病案号：T000002", 0.23, 0.09), line("性别：女", 0.39, 0.09),
+        line("年龄：30岁", 0.51, 0.09), line("床号：待15", 0.71, 0.09), line("科室：产科", 0.12, 0.12),
+        line("2026-01-02", 0.08, 0.18), line("07:30:05", 0.22, 0.18), line("空腹", 0.38, 0.18), line("5.3", 0.52, 0.18),
+    ]
+    xt = TemplateExtractor(templates["XT"]).extract({1: xt_lines})
+    assert xt.by_code("glucose_time")[0].display() == "2026-01-02 07:30"
+    assert xt.by_code("glu_fasting")[0].value == 5.3
+    assert xt.by_code("glu_post_breakfast")[0].empty

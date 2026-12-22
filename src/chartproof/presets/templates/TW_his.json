@@ -1,0 +1,545 @@
+{
+  "format": "chartproof-template",
+  "template": {
+    "doc_type_code": "TW",
+    "name": "体温单（HIS 真实版式）",
+    "version": "v2",
+    "status": "enabled",
+    "layout": "single",
+    "page_count_hint": null,
+    "note": "按业务方提供的真实 HIS 导出 PDF 校准的版式模板（2026-12-22）；不含患者信息",
+    "sample_page_size": [
+      595.28,
+      841.89
+    ],
+    "match": {
+      "required_texts": [
+        "姓名",
+        "入院日期",
+        "体温",
+        "脉搏",
+        "体重",
+        "血压"
+      ],
+      "title_text": null,
+      "min_match_ratio": 0.7,
+      "page_markers": {}
+    },
+    "fields": [
+      {
+        "field_code": "patient_name",
+        "name": "姓名",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "姓名",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "([\\u4e00-\\u9fa5·]{2,12})",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "patient_name",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "sex",
+        "name": "性别",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "性别",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "([男女])",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "sex",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "age",
+        "name": "年龄",
+        "data_type": "number",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "年龄",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "(\\d(?:\\s*\\d){0,2})\\s*岁",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "age",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "department",
+        "name": "科室",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "病房",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "([\\u4e00-\\u9fa5]{2,6})",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "department",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "bed_no",
+        "name": "床号",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "床号",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "([A-Za-z0-9\\u4e00-\\u9fa5]{1,8})",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "bed_no",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "inpatient_no",
+        "name": "住院号",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "病案号",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "([A-Za-z0-9_\\-]{4,20})",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "inpatient_no",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "admission_date",
+        "name": "入院日期",
+        "data_type": "date",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "入院日期",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "(\\d{4}-\\d{1,2}-\\d{1,2})",
+            "value_group": 1,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": "admission_date",
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "weight_admission",
+        "name": "体重",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": "*",
+        "bbox": null,
+        "extractors": [
+          {
+            "kind": "anchor",
+            "bbox": null,
+            "page_index": "*",
+            "anchor": "体重(Kg)",
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": 0,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": false,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "blood_pressure",
+        "name": "血压",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.2,
+          0.79,
+          0.6,
+          0.815
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.2,
+              0.79,
+              0.6,
+              0.815
+            ],
+            "page_index": 1,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": "^(\\d{2,3}/\\d{2,3})",
+            "value_group": 1,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "stool_count",
+        "name": "大便次数",
+        "data_type": "text",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.22,
+          0.594,
+          0.52,
+          0.615
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.22,
+              0.594,
+              0.52,
+              0.615
+            ],
+            "page_index": 1,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "resp_rate",
+        "name": "呼吸",
+        "data_type": "number",
+        "region_type": "text",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.22,
+          0.583,
+          0.58,
+          0.596
+        ],
+        "extractors": [
+          {
+            "kind": "region",
+            "bbox": [
+              0.22,
+              0.583,
+              0.58,
+              0.596
+            ],
+            "page_index": 1,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {}
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": null,
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      },
+      {
+        "field_code": "temp_curve",
+        "name": "体温曲线",
+        "data_type": "number",
+        "region_type": "curve",
+        "unit": null,
+        "required": false,
+        "page_index": 1,
+        "bbox": [
+          0.19,
+          0.13,
+          0.91,
+          0.5
+        ],
+        "extractors": [
+          {
+            "kind": "curve_points",
+            "bbox": [
+              0.19,
+              0.13,
+              0.91,
+              0.5
+            ],
+            "page_index": 1,
+            "anchor": null,
+            "direction": "right",
+            "max_distance": 0.12,
+            "column_anchor": null,
+            "row_anchor": null,
+            "regex": null,
+            "value_group": 0,
+            "occurrence": -1,
+            "offset": null,
+            "options": {
+              "y_values": [
+                42.0,
+                41.0,
+                40.0,
+                39.0,
+                38.0,
+                37.0,
+                36.0,
+                35.0,
+                34.0
+              ],
+              "y_pixels": [
+                -0.0222,
+                0.1265,
+                0.2749,
+                0.4235,
+                0.5719,
+                0.7203,
+                0.8689,
+                1.0173,
+                1.1651
+              ],
+              "color": "red",
+              "join_lines": true
+            }
+          }
+        ],
+        "min_confidence": null,
+        "on_low_confidence": "needs_review",
+        "value_range": [
+          34.0,
+          42.0
+        ],
+        "semantic_role": null,
+        "options": [],
+        "repeating": true,
+        "group": "",
+        "min_rows": 0,
+        "sort_order": 0,
+        "preset_key": null
+      }
+    ],
+    "preset_key": null,
+    "preset_version": 0
+  }
+}

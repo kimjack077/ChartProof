@@ -193,7 +193,7 @@ ROUTES_KAYANSHUAN = ["舌下含服", "口服", "肌注", "直肠给药"]
 DICTIONARIES = [
     # 给药途径词典：词条 = 药名；允许取值 = 给药途径
     {"dict_type": "drug_route", "term": "卡孕栓", "aliases": ["卡前列甲酯栓"], "attrs": {"allowed": ROUTES_KAYANSHUAN}, "note": "不得出现“肠线”等写法"},
-    {"dict_type": "drug_route", "term": "缩宫素", "aliases": ["催产素"], "attrs": {"allowed": ["入液静滴", "静滴", "肌注"]}, "note": "缩宫素入液静滴途径"},
+    {"dict_type": "drug_route", "term": "缩宫素", "aliases": ["催产素"], "attrs": {"allowed": ["入液静滴", "静滴", "肌注", "肌肉注射"]}, "note": "缩宫素入液静滴途径；HIS 实际写法“肌肉注射”视同“肌注”"},
     {"dict_type": "drug_route", "term": "益母草", "aliases": [], "attrs": {"allowed": []}, "note": "途径未在资料中给出，待科室补充"},
     {"dict_type": "drug_route", "term": "米索", "aliases": ["米索前列醇"], "attrs": {"allowed": []}, "note": "待科室补充"},
     # 医嘱项目词典：用于按医嘱频次核对记录
@@ -292,9 +292,9 @@ def R(
 
 # ---- 通用与全文 ----
 R("R-ALL-01", "年份或日期时间明显错误", [60, 7, 82],
-  {"type": "fulltext_search", "patterns": [r"(?<!\d)(19\d{2}|20[01]\d)(?=\s*[-/.年])", r"(?<!\d)(20[3-9]\d|2[1-9]\d{2})(?=\s*[-/.年])"], "must": "absent"},
-  premise="全文中出现明显不合理的年份（默认口径：早于 2020 年或晚于 2029 年）",
-  msg="发现疑似错误年份“{hit}”，请核对", sug="核对日期年份，更正录入错误", basis="历年汇总《3-分文书查看重点》通用条目：年份明显错误（如录成 2000 年）")
+  {"type": "fulltext_search", "patterns": [r"(?<!\d)(19\d{2}|20[01]\d)(?=\s*(?:[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}|年\s*(?:\d{1,2}\s*月)?))", r"(?<!\d)(20[3-9]\d|2[1-9]\d{2})(?=\s*(?:[-/.]\s*\d{1,2}\s*[-/.]\s*\d{1,2}|年\s*(?:\d{1,2}\s*月)?))"], "must": "absent"},
+  premise="全文中出现明显不合理的年份（默认口径：早于 2020 年或晚于 2029 年），且位于完整日期中",
+  msg="发现疑似错误年份“{hit}”，请核对", sug="核对日期年份，更正录入错误", basis="历年汇总《3-分文书查看重点》通用条目：年份明显错误（如录成 2000 年）；真实 HIS 文本层存在呼吸与血压合并的“1997/62”写法，故要求年份后为完整月日格式再判定")
 R("R-ALL-90", "应有文书：所有病例", [70], {"type": "document_presence", "expected": ["TW", "YZ", "XSE"], "when": {}, "item_names": {"TW": "体温单", "YZ": "医嘱单", "XSE": "新生儿单"}},
   premise="历年批次中各类分娩方式的病例都普遍具备这三类文书", msg="应有文书缺失", basis="历年批次检查表统计（V7 6.9），待科室确认")
 R("R-ALL-91", "应有文书：顺产", [70], {"type": "document_presence", "expected": ["FM", "CC", "HC", "TZ"], "when": {"delivery_mode": ["顺产"]}, "item_names": {"FM": "分娩单", "CC": "产程单", "HC": "核查单", "TZ": "体征单"}},

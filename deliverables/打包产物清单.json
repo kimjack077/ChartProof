@@ -1,7 +1,7 @@
 {
   "product": "ChartProof 护理病例校对审核系统",
   "app_version": "0.1.0",
-  "build_time": "2026-12-20T01:33:32",
+  "build_time": "2026-12-22T17:28:33",
   "platform": "Windows x64",
   "build_tools": {
     "pyinstaller": "6.22.3",
@@ -25,22 +25,23 @@
   },
   "exe": {
     "file": "ChartProof.exe",
-    "size": 11467838,
+    "size": 11472830,
     "size_label": "10.9 MB",
-    "sha256": "f70929f8b80e684d239be27052b62fe45e5f9e2e8d46a8c2cd1f9a43a61a6c23"
+    "sha256": "d504bb311425a460cdc75721597c8c36a87328c6752433de096f9e454faa19af"
   },
   "installer": {
     "file": "ChartProof-Setup-0.1.0.exe",
     "location": "packaging/output/ChartProof-Setup-0.1.0.exe",
     "sha256_and_size": "见 packaging/output/SHA256SUMS.txt（安装包内的清单无法包含安装包自身的哈希）"
   },
-  "dist_size": 442688271,
-  "dist_size_label": "422.2 MB",
-  "dist_files": 530,
+  "dist_size": 442834860,
+  "dist_size_label": "422.3 MB",
+  "dist_files": 540,
   "included": {
     "rules": 75,
     "problem_types": 94,
     "doc_templates": 12,
+    "doc_templates_total_versions": 22,
     "ocr_models": 3,
     "docs": "docs/*.md + *.docx",
     "deliverables": "规则台账、模拟样本、版本清单、requirements.lock、打包产物清单"

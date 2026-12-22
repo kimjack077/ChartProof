@@ -505,7 +505,7 @@ def _norm_key(value: Any, mode: str) -> str | None:
     if mode == "datetime" and isinstance(value, datetime):
         return value.strftime("%Y-%m-%d %H:%M")
     if mode == "text":
-        return nfkc(str(value)).strip()
+        return "".join(nfkc(str(value)).split())  # 文本比较忽略空白（如“40 + 2”与“40+2”）
     return format_value(value)
 
 
