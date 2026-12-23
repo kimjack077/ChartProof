@@ -1,0 +1,317 @@
+"""护理评价标准与指南本地 RAG 检索服务（零重依赖，基于 SQLite FTS5）。
+
+设计目标：
+- 把医院最新版《护理信息（护理文书）质量评价标准》及后续导入的《护理文书书写规范/专科指南》
+  切片存入本地 SQLite（kb_chunk + FTS5 索引，FTS5 不可用时自动退化为关键词打分）；
+- 支持按「文书类型 + 临床事件标签 + 关键词」精准检索 Top-K 条款原文与唯一 chunk_id；
+- 每次调用大模型只挂载 Top 5~8 条最相关条款，并把 chunk_id + 原文交给防幻觉校验器硬性核验。
+"""
+
+from __future__ import annotations
+
+import re
+from dataclasses import dataclass, field
+from typing import Any
+
+# 事件触发关键词 → 标准标签映射（便于在无向量模型时也能高精度召回）
+EVENT_TAG_KEYWORDS: dict[str, tuple[str, ...]] = {
+    "体温异常": ("体温≥37.5", "体温≥39", "发热", "降温", "复试", "35℃以下", "不升"),
+    "疼痛评估": ("分娩镇痛", "无痛", "镇痛", "疼痛", "止痛", "复评", "评分"),
+    "缩宫素催产": ("缩宫素", "催产素", "静滴", "滴数", "调速", "停滴", "催产", "引产"),
+    "胎心异常": ("胎心", "NST", "减速", "心动过速", "反应欠佳", "吸氧"),
+    "危重护理": ("病重", "病危", "危重", "一级护理", "腕带", "交班", "小结"),
+    "出入量": ("出入量", "入量", "出量", "饮水", "饮食", "尿量", "大便", "颜色", "性状"),
+    "血压监护": ("血压", "心电监护", "持续监护", "高血压", "脉压", "mmHg"),
+    "产程破膜": ("破膜", "羊水", "宫口", "先露", "宫缩", "阴检"),
+    "风险评估": ("跌倒", "压疮", "压力性损伤", "VTE", "非计划拔管", "自理能力"),
+    "血糖": ("血糖", "空腹", "餐后", "胰岛素", "mmol/L"),
+    "安全核查": ("安全核查", "三方确认", "清点", "签名"),
+    "书写规范": ("错字", "修改", "空项", "复制粘贴", "规范", "医学词汇", "术语", "辅料", "敷料"),
+}
+
+CATEGORY_TO_DOC_TYPES: dict[str, list[str]] = {
+    "电子体温单": ["TW"],
+    "医嘱执行": ["YZ"],
+    "护理记录单": ["HL", "BZ", "DC", "CC", "FM"],
+    "危重护理记录单": ["BZ"],
+    "手术安全核查记录": ["HC"],
+    "手术清点记录": ["HC"],
+    "其他": ["TZ", "XT", "DC", "CC", "FM", "XSE", "CY", "BZ", "TW", "HC"],
+    "总原则": ["TW", "YZ", "HL", "BZ", "HC", "TZ", "XT", "DC", "CC", "FM", "XSE", "CY"],
+}
+
+
+def detect_event_tags(text: str) -> list[str]:
+    """从临床文本中检测命中的事件标签。"""
+    if not text:
+        return []
+    hits: list[str] = []
+    for tag, keywords in EVENT_TAG_KEYWORDS.items():
+        if any(kw in text for kw in keywords):
+            hits.append(tag)
+    return hits
+
+
+def _tokenize_zh(text: str) -> list[str]:
+    """轻量中文/英文切词（无需 jieba）：保留 2~4 字词与英文数字词。"""
+    text = (text or "").lower()
+    tokens: list[str] = []
+    # 英文/数字术语
+    for m in re.findall(r"[a-z0-9_]+(?:\.\d+)?", text):
+        if len(m) >= 2:
+            tokens.append(m)
+    # 中文连续段：提取 2-gram 与 3-gram
+    for seg in re.findall(r"[\u4e00-\u9fff]+", text):
+        if len(seg) == 1:
+            tokens.append(seg)
+        else:
+            for n in (2, 3):
+                for i in range(len(seg) - n + 1):
+                    tokens.append(seg[i : i + n])
+    return tokens
+
+
+@dataclass
+class KbChunk:
+    chunk_id: str
+    source_name: str
+    category: str
+    text: str
+    doc_types: list[str] = field(default_factory=list)
+    tags: list[str] = field(default_factory=list)
+    page_no: int | None = None
+    score_val: float | None = None
+    version: str = "2026.10"
+
+    def to_prompt_line(self) -> str:
+        loc = f"P{self.page_no}" if self.page_no else self.category
+        return f"[{self.chunk_id} | {self.source_name} / {loc}] {self.text}"
+
+
+class KbRagService:
+    """本地护理规范/评价标准知识库与检索器（纯内存 + 可选 SQLite 持久化）。"""
+
+    def __init__(self, conn: Any | None = None):
+        self.conn = conn
+        self._chunks: list[KbChunk] = []
+        self._fts_ready = False
+        if conn is not None:
+            self.ensure_schema(conn)
+            self._load_from_db()
+
+    def ensure_schema(self, conn: Any) -> None:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS kb_chunk (
+                chunk_id TEXT PRIMARY KEY,
+                source_name TEXT NOT NULL,
+                category TEXT NOT NULL,
+                text TEXT NOT NULL,
+                doc_types_csv TEXT DEFAULT '',
+                tags_csv TEXT DEFAULT '',
+                page_no INTEGER,
+                score_val REAL,
+                version TEXT DEFAULT '2026.10',
+                enabled INTEGER DEFAULT 1
+            )
+            """
+        )
+        try:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS kb_chunk_fts
+                USING fts5(chunk_id UNINDEXED, category, text, tags_csv, tokenize='unicode61')
+                """
+            )
+            self._fts_ready = True
+        except Exception:  # noqa: BLE001
+            self._fts_ready = False
+        conn.commit()
+
+    def _load_from_db(self) -> None:
+        if self.conn is None:
+            return
+        rows = self.conn.execute(
+            "SELECT chunk_id, source_name, category, text, doc_types_csv, tags_csv, page_no, score_val, version "
+            "FROM kb_chunk WHERE enabled = 1 ORDER BY chunk_id"
+        ).fetchall()
+        self._chunks = [
+            KbChunk(
+                chunk_id=r[0],
+                source_name=r[1],
+                category=r[2],
+                text=r[3],
+                doc_types=[x for x in (r[4] or "").split(",") if x],
+                tags=[x for x in (r[5] or "").split(",") if x],
+                page_no=r[6],
+                score_val=r[7],
+                version=r[8] or "2026.10",
+            )
+            for r in rows
+        ]
+
+    def upsert_chunks(self, chunks: list[KbChunk]) -> int:
+        by_id = {c.chunk_id: c for c in self._chunks}
+        for c in chunks:
+            if not c.tags:
+                c.tags = detect_event_tags(c.text)
+            by_id[c.chunk_id] = c
+            if self.conn is not None:
+                self.conn.execute(
+                    """
+                    INSERT INTO kb_chunk
+                        (chunk_id, source_name, category, text, doc_types_csv, tags_csv, page_no, score_val, version, enabled)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                    ON CONFLICT(chunk_id) DO UPDATE SET
+                        source_name=excluded.source_name,
+                        category=excluded.category,
+                        text=excluded.text,
+                        doc_types_csv=excluded.doc_types_csv,
+                        tags_csv=excluded.tags_csv,
+                        page_no=excluded.page_no,
+                        score_val=excluded.score_val,
+                        version=excluded.version,
+                        enabled=1
+                    """,
+                    (
+                        c.chunk_id,
+                        c.source_name,
+                        c.category,
+                        c.text,
+                        ",".join(c.doc_types),
+                        ",".join(c.tags),
+                        c.page_no,
+                        c.score_val,
+                        c.version,
+                    ),
+                )
+                if self._fts_ready:
+                    self.conn.execute("DELETE FROM kb_chunk_fts WHERE chunk_id = ?", (c.chunk_id,))
+                    self.conn.execute(
+                        "INSERT INTO kb_chunk_fts (chunk_id, category, text, tags_csv) VALUES (?, ?, ?, ?)",
+                        (c.chunk_id, c.category, c.text, " ".join(c.tags)),
+                    )
+        if self.conn is not None:
+            self.conn.commit()
+        self._chunks = list(by_id.values())
+        return len(chunks)
+
+    def load_from_quality_standard_rows(
+        self,
+        rows: list[dict[str, Any]],
+        *,
+        source_name: str = "山东大学齐鲁第二医院护理信息质量评价标准(10.14)",
+        version: str = "2026.10",
+    ) -> int:
+        """从 ChartProof 现有 `quality_standard` 表行导入为 RAG 条款。"""
+        chunks: list[KbChunk] = []
+        for idx, r in enumerate(rows, start=1):
+            text = str(r.get("text") or "").strip()
+            if not text:
+                continue
+            category = str(r.get("category") or "其他").strip()
+            std_no = str(r.get("standard_no") or f"STD-{idx:03d}").strip()
+            doc_code = str(r.get("doc_type_code") or "").strip()
+            doc_types = [doc_code] if doc_code else list(CATEGORY_TO_DOC_TYPES.get(category, []))
+            chunks.append(
+                KbChunk(
+                    chunk_id=std_no,
+                    source_name=source_name,
+                    category=category,
+                    text=text,
+                    doc_types=doc_types,
+                    tags=detect_event_tags(f"{category} {text}"),
+                    page_no=r.get("source_row"),
+                    score_val=r.get("score"),
+                    version=version,
+                )
+            )
+        return self.upsert_chunks(chunks)
+
+    def load_from_excel(
+        self,
+        xlsx_path: str,
+        *,
+        source_name: str = "山东大学齐鲁第二医院护理信息质量评价标准(10.14)",
+        version: str = "2026.10",
+    ) -> int:
+        """直接从医院下发的 Excel 评价标准导入为 RAG 条款。"""
+        import openpyxl
+
+        wb = openpyxl.load_workbook(xlsx_path, data_only=True)
+        ws = wb[wb.sheetnames[0]]
+        chunks: list[KbChunk] = []
+        cur_category = "总原则"
+        seq = 0
+        for r in range(4, ws.max_row + 1):
+            cat_cell = ws.cell(r, 1).value
+            txt_cell = ws.cell(r, 3).value
+            score_cell = ws.cell(r, 7).value
+            if cat_cell and str(cat_cell).strip():
+                val = str(cat_cell).strip()
+                if val.startswith("参考资料"):
+                    continue
+                cur_category = val
+            if not txt_cell or not str(txt_cell).strip():
+                continue
+            seq += 1
+            text = str(txt_cell).strip()
+            doc_types = list(CATEGORY_TO_DOC_TYPES.get(cur_category, []))
+            chunks.append(
+                KbChunk(
+                    chunk_id=f"STD-R{r}",
+                    source_name=source_name,
+                    category=cur_category,
+                    text=text,
+                    doc_types=doc_types,
+                    tags=detect_event_tags(f"{cur_category} {text}"),
+                    page_no=r,
+                    score_val=float(score_cell) if isinstance(score_cell, (int, float)) else None,
+                    version=version,
+                )
+            )
+        return self.upsert_chunks(chunks)
+
+    @property
+    def chunks(self) -> list[KbChunk]:
+        return list(self._chunks)
+
+    def retrieve(
+        self,
+        *,
+        query_text: str = "",
+        doc_types: list[str] | None = None,
+        event_tags: list[str] | None = None,
+        top_k: int = 8,
+    ) -> list[KbChunk]:
+        """综合文书类型 + 事件标签 + 关键词重合度检索 Top-K 条款。"""
+        if not self._chunks:
+            return []
+        doc_set = {d.upper() for d in (doc_types or []) if d}
+        tag_set = set(event_tags or []) | set(detect_event_tags(query_text))
+        q_tokens = set(_tokenize_zh(query_text))
+
+        scored: list[tuple[float, KbChunk]] = []
+        for chunk in self._chunks:
+            score = 0.0
+            # 文书类型命中（专科专属条款权重高于“其他/总原则”这类通用条款）
+            if doc_set and any(d.upper() in doc_set for d in chunk.doc_types):
+                score += 4.0 if len(chunk.doc_types) <= 3 else 2.0
+            # 事件标签命中（高权重）
+            overlap_tags = tag_set & set(chunk.tags)
+            if overlap_tags:
+                score += 4.0 * len(overlap_tags)
+            # 关键词重合度
+            if q_tokens:
+                c_tokens = set(_tokenize_zh(f"{chunk.category} {chunk.text}"))
+                overlap_tok = len(q_tokens & c_tokens)
+                if overlap_tok:
+                    score += min(6.0, overlap_tok * 0.45)
+            if score > 0:
+                scored.append((score, chunk))
+
+        scored.sort(key=lambda item: (-item[0], item[1].chunk_id))
+        return [c for _, c in scored[:top_k]]
+
+
+__all__ = ["KbChunk", "KbRagService", "detect_event_tags"]

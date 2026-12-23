@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMenu,
+    QPlainTextEdit,
     QProgressBar,
     QPushButton,
     QSpinBox,
@@ -35,7 +36,7 @@ from PySide6.QtWidgets import (
 from chartproof.core.rules.conclusion import DISCLAIMER, NO_ISSUE
 from chartproof.core.rules.context import PROFILE_LABELS
 from chartproof.core.rules.values import format_value
-from chartproof.services.ai import AiError
+from chartproof.services.ai import AI_LIVE, AiError
 from chartproof.services.audit import PROOFREAD, RERUN_RULES
 from chartproof.services.queries import REVIEW_SOURCE_LABELS, SEVERITY_ORDER
 from chartproof.ui.helpers import (
@@ -315,6 +316,7 @@ class Workbench(QWidget):
         self._pending_highlight: tuple[int | None, list[float] | None] | None = None
         self._updating = False
         self._task_id: int | None = None
+        self._ai_baseline_seq = 0
         self._task_poll = QTimer(self)
         self._task_poll.setInterval(250)
         self._task_poll.timeout.connect(self._poll_task)
@@ -375,6 +377,12 @@ class Workbench(QWidget):
         progress_row.addWidget(self.progress, 1)
         progress_row.addWidget(self.progress_label, 2)
         root.addLayout(progress_row)
+        self.ai_live_box = QPlainTextEdit()
+        self.ai_live_box.setReadOnly(True)
+        self.ai_live_box.setMaximumHeight(96)
+        self.ai_live_box.setStyleSheet("background:#faf9ff; border:1px solid #ddd6fe; color:#344054; font-size:11px;")
+        self.ai_live_box.setVisible(False)
+        root.addWidget(self.ai_live_box)
 
         splitter = QSplitter(Qt.Orientation.Horizontal)
         root.addWidget(splitter, 1)
@@ -1303,6 +1311,8 @@ class Workbench(QWidget):
         self.progress.setValue(0)
         self.progress_label.setText("已提交校对任务…")
         self.progress.setVisible(True)
+        self._ai_baseline_seq = int(AI_LIVE.snapshot().get("seq") or 0)
+        self.ai_live_box.setVisible(False)
         self._set_proofread_busy(True)
         self._task_poll.start()
         return self._task_id
@@ -1316,11 +1326,34 @@ class Workbench(QWidget):
         if self._task_id is not None and task.get("id") == self._task_id:
             self._update_progress(task)
 
+    def _refresh_ai_live(self) -> None:
+        """展示本次任务触发的大模型流式输出（如有）。"""
+        snap = AI_LIVE.snapshot()
+        baseline = self._ai_baseline_seq
+        active = [item for item in snap.get("active", []) if int(item.get("seq") or 0) > baseline]
+        recent = [item for item in snap.get("recent", []) if int(item.get("seq") or 0) > baseline]
+        item = active[-1] if active else (recent[0] if recent else None)
+        if item is None:
+            self.ai_live_box.setVisible(False)
+            return
+        status_text = {"running": "分析中", "ok": "已完成", "failed": "调用失败"}.get(item.get("status"), item.get("status") or "")
+        usage = item.get("usage") or {}
+        token_text = f" ｜ token 合计 {usage.get('total_tokens')}（输入 {usage.get('prompt_tokens')} / 输出 {usage.get('completion_tokens')}）" if usage else ""
+        model_text = f"{item.get('provider') or ''} / {item.get('model') or '等待分配模型…'}"
+        header = f"大模型{status_text}：{item.get('label') or item.get('call_type') or ''} ｜ {model_text}{token_text}"
+        if item.get("error"):
+            header += f" ｜ {item['error']}"
+        body = item.get("text") or ("已发送请求，等待模型返回…" if item.get("status") == "running" else "（无输出内容）")
+        self.ai_live_box.setPlainText(header + "\n" + body[-4000:])
+        self.ai_live_box.verticalScrollBar().setValue(self.ai_live_box.verticalScrollBar().maximum())
+        self.ai_live_box.setVisible(True)
+
     def _update_progress(self, task: dict[str, Any]) -> None:
         progress = float(task.get("progress") or 0)
         self.progress.setValue(int(max(0.0, min(1.0, progress)) * 100))
         msg = task.get("message") or task.get("label") or ""
         self.progress_label.setText(f"任务{ {'queued': '排队中', 'running': '进行中', 'done': '已完成', 'failed': '失败', 'cancelled': '已取消'}.get(task.get('status'), task.get('status'))}：{msg}")
+        self._refresh_ai_live()
 
     def _poll_task(self) -> None:
         if self._task_id is None:
@@ -1342,6 +1375,7 @@ class Workbench(QWidget):
             if status == "failed":
                 warn(self, f"校对失败：{task.get('error_message') or '未知错误'}\n可以稍后重试，或查看“规则执行”里的失败原因。")
             self.progress.setVisible(False)
+            self.ai_live_box.setVisible(False)
             self.refresh_all(keep_page=self.page_index)
             if task_id is not None:
                 self.ctx.audit.record(PROOFREAD, operator=self.ctx.operator, object_type="task", object_id=task_id, detail={"status": status, "case_id": self.case_id}, result="ok" if status == "done" else "failed")

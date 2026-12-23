@@ -28,6 +28,7 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from chartproof.services.ai import extract_usage_numbers
 from chartproof.services.audit import ACTION_LABELS
 from chartproof.services.backup import BackupError, migrate_data_dir
 from chartproof.services.dictionaries import ATTR_HINTS, LIST_ATTRS
@@ -730,7 +731,7 @@ class SettingsDialog(QDialog):
         layout.addLayout(form)
         row = QHBoxLayout()
         btn_test = QPushButton("保存并测试连接")
-        btn_calls = QPushButton("查看模型调用记录…")
+        btn_calls = QPushButton("查看大模型调用日志…")
         btn_test.clicked.connect(self._test_llm)
         btn_calls.clicked.connect(lambda: open_ai_calls(self.ctx, self))
         row.addWidget(btn_test)
@@ -977,8 +978,8 @@ def open_logs(ctx: Any, parent: QWidget | None = None) -> None:
 class AiCallDetailDialog(QDialog):
     def __init__(self, ctx: Any, call_id: int, parent: QWidget | None = None):
         super().__init__(parent)
-        self.setWindowTitle(f"模型调用记录 #{call_id}")
-        self.resize(760, 600)
+        self.setWindowTitle(f"大模型调用详情 #{call_id}")
+        self.resize(820, 640)
         layout = QVBoxLayout(self)
         row = ctx.repo.get("ai_call", call_id)
         text = QPlainTextEdit()
@@ -986,10 +987,24 @@ class AiCallDetailDialog(QDialog):
         if row is None:
             text.setPlainText("调用记录不存在")
         else:
+            usage = row.get("usage_json") if isinstance(row.get("usage_json"), dict) else None
+            if not usage and isinstance(row.get("response_json"), dict):
+                usage = row["response_json"].get("usage") or row["response_json"]
+            nums = extract_usage_numbers(usage)
+            duration = ""
+            if row.get("started_at") and row.get("finished_at"):
+                try:
+                    from datetime import datetime
+
+                    seconds = (datetime.fromisoformat(str(row["finished_at"])) - datetime.fromisoformat(str(row["started_at"]))).total_seconds()
+                    duration = f"（耗时 {seconds:.1f} 秒）"
+                except ValueError:
+                    duration = ""
             lines = [
-                f"时间：{row.get('started_at')} → {row.get('finished_at') or '（未结束）'}",
+                f"时间：{row.get('started_at')} → {row.get('finished_at') or '（未结束）'}{duration}",
                 f"操作人：{row.get('operator') or '—'}　文书：{row.get('document_id') or '—'}　关联规则：{row.get('rule_no') or '—'}",
                 f"调用类型：{row.get('call_type')}　模型：{row.get('model') or '—'}　是否遮蔽：{'是' if row.get('masked') else '否'}",
+                f"Token 用量：输入 {nums['prompt_tokens']} ｜ 输出 {nums['completion_tokens']} ｜ 合计 {nums['total_tokens']}",
                 f"结果状态：{row.get('status')}　错误：{row.get('error_message') or '—'}",
             ]
             transcript = ctx.ai.transcript(call_id)
@@ -999,7 +1014,7 @@ class AiCallDetailDialog(QDialog):
                 lines.append("\n---- 响应 ----")
                 lines.append(str(transcript.get("answer") or ""))
                 if transcript.get("usage"):
-                    lines.append("\n---- 用量 ----")
+                    lines.append("\n---- 用量明细 ----")
                     lines.append(json.dumps(transcript.get("usage"), ensure_ascii=False))
             text.setPlainText("\n".join(lines))
         layout.addWidget(text)
@@ -1018,8 +1033,8 @@ class AiCallsDialog(QDialog):
     def __init__(self, ctx: Any, parent: QWidget | None = None):
         super().__init__(parent)
         self.ctx = ctx
-        self.setWindowTitle("模型调用记录")
-        self.resize(1100, 620)
+        self.setWindowTitle("大模型调用日志")
+        self.resize(1380, 660)
         layout = QVBoxLayout(self)
         top = QHBoxLayout()
         self.status_label = QLabel(f"当前状态：{ctx.ai.status()}")
@@ -1028,15 +1043,15 @@ class AiCallsDialog(QDialog):
         top.addWidget(self.status_label, 1)
         top.addWidget(btn_refresh)
         layout.addLayout(top)
-        self.table = make_table(["时间", "调用类型", "操作人", "患者代号", "文书", "关联规则", "模型", "遮蔽", "状态", "错误信息"])
-        for col, width in ((0, 140), (1, 84), (2, 70), (3, 100), (4, 130), (5, 78), (6, 140), (7, 40), (8, 60), (9, 180)):
+        self.table = make_table(["时间", "调用类型", "操作人", "患者代号", "文书", "关联规则", "模型", "遮蔽", "状态", "Prompt", "Completion", "Total", "耗时", "错误信息"])
+        for col, width in ((0, 135), (1, 84), (2, 66), (3, 96), (4, 110), (5, 74), (6, 130), (7, 40), (8, 56), (9, 60), (10, 76), (11, 60), (12, 62), (13, 150)):
             self.table.setColumnWidth(col, width)
         layout.addWidget(self.table, 1)
         self._rows: dict[int, dict[str, Any]] = {}
         btn_detail = QPushButton("查看请求与响应")
         btn_detail.clicked.connect(self._show_detail)
         layout.addWidget(btn_detail)
-        tip = QLabel("每次调用记录时间、操作人、患者代号、文书、调用类型、关联规则、模型、是否遮蔽、用量、耗时、结果状态和错误信息；请求与响应正文保存在本机数据目录 ai/calls/。API Key 不写入日志、不进入调用记录。")
+        tip = QLabel("每次调用记录时间、操作人、患者代号、文书、调用类型、关联规则、模型、是否遮蔽、token 用量、耗时、结果状态和错误信息；请求与响应正文保存在本机数据目录 ai/calls/。API Key 不写入日志、不进入调用记录。")
         tip.setWordWrap(True)
         tip.setStyleSheet("color: #475467; font-size: 11px;")
         layout.addWidget(tip)
@@ -1049,9 +1064,13 @@ class AiCallsDialog(QDialog):
         table_rows = []
         for r in rows:
             status_label = {"ok": "成功", "failed": "失败", "running": "进行中"}.get(r.get("status"), r.get("status"))
-            table_rows.append(([(r.get("started_at") or "").replace("T", " "), r.get("type_label") or r.get("call_type"), r.get("operator") or "", r.get("case_code") or "", r.get("document_title") or "", r.get("rule_no") or "", r.get("model") or "", r.get("masked_label"), status_label, r.get("error_message") or ""], r["id"], {8: "#067647" if r.get("status") == "ok" else ("#b42318" if r.get("status") == "failed" else "#b54708")}, None))
+            duration = f"{r['duration_ms'] / 1000:.1f}s" if r.get("duration_ms") is not None else "—"
+            table_rows.append(([(r.get("started_at") or "").replace("T", " "), r.get("type_label") or r.get("call_type"), r.get("operator") or "", r.get("case_code") or "", r.get("document_title") or "", r.get("rule_no") or "", r.get("model") or "", r.get("masked_label"), status_label, str(r.get("prompt_tokens") or 0), str(r.get("completion_tokens") or 0), str(r.get("total_tokens") or 0), duration, r.get("error_message") or ""], r["id"], {8: "#067647" if r.get("status") == "ok" else ("#b42318" if r.get("status") == "failed" else "#b54708")}, None))
         fill_table(self.table, table_rows)
-        self.status_label.setText(f"当前状态：{self.ctx.ai.status()}　共 {len(rows)} 条调用记录")
+        prompt_total = sum(int(r.get("prompt_tokens") or 0) for r in rows)
+        completion_total = sum(int(r.get("completion_tokens") or 0) for r in rows)
+        total_tokens = sum(int(r.get("total_tokens") or 0) for r in rows)
+        self.status_label.setText(f"当前状态：{self.ctx.ai.status()}　共 {len(rows)} 条调用记录　｜　累计 token：合计 {total_tokens}（输入 {prompt_total} / 输出 {completion_total}）")
 
     def _show_detail(self) -> None:
         call_id = current_data(self.table)

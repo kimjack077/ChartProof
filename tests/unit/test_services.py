@@ -17,7 +17,7 @@ from chartproof.db import Database, Repo, migrate
 from chartproof.ledger import RuleService
 from chartproof.operator import Operator
 from chartproof.presets import load_presets
-from chartproof.services.ai import AiDisabledError, AiService
+from chartproof.services.ai import AiDisabledError, AiError, AiService
 from chartproof.services.cases import CaseService
 from chartproof.services.documents import DocumentService
 from chartproof.services.pipeline import Proofreader, register_tasks
@@ -267,6 +267,30 @@ def test_ai_mask_and_key_override(env, monkeypatch):
     assert "llm_defaults.json" not in spec.read_text(encoding="utf-8")
 
 
+def test_ai_calls_token_fields_and_detail(env):
+    call_id = env["repo"].insert(
+        "ai_call",
+        {
+            "call_type": "semantic_rag",
+            "status": "ok",
+            "model": "sensenova-6.9-flash",
+            "masked": 1,
+            "usage_json": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150},
+            "response_json": {"finish_reason": "stop", "usage": {"prompt_tokens": 120, "completion_tokens": 30, "total_tokens": 150}},
+            "started_at": "2026-12-23T10:00:00",
+            "finished_at": "2026-12-23T10:00:02",
+        },
+    )
+    service = AiService(env["repo"], env["paths"], env["settings"])
+    rows = service.calls()
+    assert rows[0]["id"] == call_id
+    assert rows[0]["type_label"] == "跨文书语义审核"
+    assert rows[0]["prompt_tokens"] == 120 and rows[0]["completion_tokens"] == 30 and rows[0]["total_tokens"] == 150
+    assert rows[0]["duration_ms"] == 2000
+    detail = service.call_detail(call_id)
+    assert detail is not None and detail["call"]["total_tokens"] == 150
+
+
 # ------------------------------------------------------------------ 校对流水线
 @needs_cn_font
 def test_pipeline_text_pdf_finds_identity_and_rules(env):
@@ -295,6 +319,73 @@ def test_pipeline_text_pdf_finds_identity_and_rules(env):
         env["repo"].update("issue", rid[0]["id"], {"status": "done", "handled_by": "甲"})
     env["proofreader"].proofread_case(case_id, operator=OP)
     assert env["repo"].count("review_item", "document_id = ? AND source = 'identity'", (document_id,)) == 1
+
+
+@needs_cn_font
+def test_text_pdf_skips_ocr_by_default(env):
+    from chartproof.core.ocr import NullOcrBackend
+    from chartproof.services.recognize import Recognizer
+
+    class CountingBackend(NullOcrBackend):
+        calls = 0
+
+        def recognize(self, image):
+            type(self).calls += 1
+            return []
+
+    pdf_path = env["paths"].data_dir / "text_only.pdf"
+    _text_pdf(pdf_path, [["体温单", "患者姓名：测试患者甲    住院号：T000001", "2026-11-28 15:33 体温 36.5 脉搏 100 呼吸 20 血压 114/74", "准确记录24小时出入量。" * 3]])
+    backend = CountingBackend()
+    recognizer = Recognizer(env["settings"], backend=backend)
+    outputs = recognizer.pdf_pages(pdf_path, env["paths"].data_dir / "pdf_out", check_cancel=None)
+    assert outputs and all(o.pipeline == "text_pdf" and o.is_text_pdf for o in outputs)
+    assert CountingBackend.calls == 0, "文字层有效的 PDF 默认不应调用 OCR"
+    # 仅在显式开启首页抽样核对时才调用 OCR 做校验
+    env["settings"].update({"ocr.verify_text_layer": True})
+    recognizer2 = Recognizer(env["settings"], backend=backend)
+    recognizer2.pdf_pages(pdf_path, env["paths"].data_dir / "pdf_out2", check_cancel=None)
+    assert CountingBackend.calls >= 1
+
+
+@needs_cn_font
+def test_pipeline_ai_case_rag_audit_creates_review_items(env, monkeypatch):
+    case_id = make_case(env)
+    pdf_path = env["paths"].data_dir / "cc.pdf"
+    _text_pdf(pdf_path, [["产程记录", "姓名：测试患者甲 病案号：T000001", "2026-12-20 13:06 孕妇行分娩镇痛，胎心140。"]])
+    document_id = env["documents"].import_files([pdf_path], case_id=case_id, operator=OP)[0]["document_id"]
+    env["documents"].set_doc_type(document_id, "CC", operator=OP)
+    env["settings"].update({"llm.enabled": True, "llm.mask": True, "llm.timeout": 3}, operator=OP)
+    proofreader = env["proofreader"]
+    monkeypatch.setattr(proofreader.ai, "semantic_check", lambda *a, **k: None)
+    found = {
+        "findings": [
+            {
+                "issue_type": "missing_required",
+                "rule_ref": {"chunk_id": "STD-R83", "quote": "评估频次、时机、内容需符合规范要求"},
+                "evidences": [{"doc_code": "CC", "page": 1, "quote": "孕妇行分娩镇痛"}],
+                "missing_check": {"metric": "pain_score_mentions", "actual": 0},
+                "severity": "高",
+                "reason": "分娩镇痛后无疼痛评分",
+                "suggestion": "补齐疼痛评分",
+            }
+        ],
+        "call_id": 77,
+    }
+    monkeypatch.setattr(proofreader.ai, "semantic_audit_case", lambda *a, **k: found)
+    summary = proofreader.proofread_case(case_id, operator=OP)
+    assert summary["reviews"] >= 1
+    rows = [r for r in env["repo"].list("review_item", "case_id = ?", (case_id,)) if r["reason_type"] == "AI 语义审核提示"]
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["source"] == "ai" and row["document_id"] == document_id and row["page_id"]
+    assert row["rule_no"] == "STD-R83" and row["ai_call_id"] == 77
+
+    def boom(*a, **k):
+        raise AiError("模拟接口失败")
+
+    monkeypatch.setattr(proofreader.ai, "semantic_audit_case", boom)
+    summary2 = proofreader.proofread_case(case_id, operator=OP)
+    assert summary2["documents"][0]["document_id"] == document_id
 
 
 def test_pipeline_photo_unreadable(env, tmp_path):

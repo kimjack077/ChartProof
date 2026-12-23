@@ -441,7 +441,7 @@ R("R-TZ-06", "分娩后2小时生命体征", [83], {"type": "manual"}, docs=["TZ
 
 # ---- 血糖单 ----
 R("R-XT-01", "血糖时点齐全", [85], {"type": "required_empty", "fields": ["glu_fasting", "glu_post_breakfast", "glu_post_lunch", "glu_post_dinner", "glu_bedtime"], "ignore_values": ["未进食"]},
-  docs=["XT"], premise="监测期内逐日核对", msg="第{row}行血糖时点缺少：{fields}", sug="补齐各时点血糖；未进食也要记录说明", basis="勾选表 血糖单第1项")
+  docs=["XT"], premise="监测期内逐日核对", msg="血糖时点缺少：{fields}", sug="补齐各时点血糖；未进食也要记录说明", basis="勾选表 血糖单第1项")
 R("R-XT-02", "血糖监测符合医嘱", [89], {"type": "order_frequency", "order_term": "血糖监测", "record_field": "glucose_time", "tolerance_minutes": 30},
   docs=["XT"], premise="医嘱单中有血糖监测医嘱且频次可解析", msg="血糖记录缺少 {count} 个时点：{missing}", sug="按医嘱频次测量并记录", basis="勾选表 血糖单第4项")
 

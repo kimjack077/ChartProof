@@ -30,6 +30,7 @@ from typing import Any
 from chartproof.config import AppPaths
 from chartproof.core.rules.values import format_value
 from chartproof.operator import Operator
+from chartproof.services.ai import AI_LIVE
 from chartproof.services.audit import PROOFREAD, RERUN_RULES
 from chartproof.services.demo import load_demo_case
 from chartproof.services.exports import ExportService
@@ -209,6 +210,16 @@ class WebApp:
             case_id = _int(query.get("case_id"), "患者组", 0) or None
             rows = ctx.documents.search_text(keyword, case_id=case_id, limit=100) if keyword else []
             return json_response({"results": rows})
+        if path == "/api/ai/live":
+            return json_response({"ok": True, **AI_LIVE.snapshot(), "llm_enabled": ctx.settings.llm_enabled})
+        if path == "/api/ai/calls":
+            return json_response(self._ai_calls_payload(query))
+        m = re.fullmatch(r"/api/ai/calls/(\d+)", path)
+        if m:
+            detail = ctx.ai.call_detail(_int(m.group(1), "模型调用记录"))
+            if detail is None:
+                raise ApiError(404, "模型调用记录不存在")
+            return json_response(detail)
         raise ApiError(404, "接口不存在")
 
     # ------------------------------------------------------------------ POST
@@ -342,6 +353,12 @@ class WebApp:
             with self.lock:
                 result = ctx.backup.restore(target, operator=op)
             return json_response({"ok": True, "result": result})
+        if path == "/api/ai/test":
+            try:
+                result = ctx.ai.test_connection(operator=op)
+            except Exception as exc:  # noqa: BLE001
+                result = {"ok": False, "error": str(exc), "elapsed": 0}
+            return json_response(result)
         raise ApiError(404, "接口不存在")
 
     # ------------------------------------------------------------------ PATCH / DELETE
@@ -430,6 +447,30 @@ class WebApp:
             changes = {key: bool(body[field]) for key, field in allowed.items() if field in body}
             if body.get("print_orientation") in ("portrait", "landscape"):
                 changes["print.orientation"] = body["print_orientation"]
+            if "llm_enabled" in body:
+                target = bool(body.get("llm_enabled"))
+                currently = ctx.settings.llm_enabled
+                changes["llm.enabled"] = target
+                if target and not currently:
+                    who = op.name if op.is_set else "本机操作人"
+                    changes["llm.acknowledged_by"] = who
+                    changes["llm.acknowledged_at"] = now_iso()
+                    changes["llm.enabled_by"] = who
+                    changes["llm.enabled_at"] = now_iso()
+                elif not target and currently:
+                    changes["llm.enabled_by"] = ""
+                    changes["llm.enabled_at"] = ""
+            if "llm_mask" in body:
+                changes["llm.mask"] = bool(body.get("llm_mask"))
+            if "llm_timeout" in body:
+                try:
+                    changes["llm.timeout"] = max(5, min(600, int(body.get("llm_timeout") or 60)))
+                except (TypeError, ValueError) as exc:
+                    raise ApiError(400, "大模型单次超时必须是数字（5~600 秒）") from exc
+            if "llm_base_url" in body:
+                changes["llm.base_url"] = str(body.get("llm_base_url") or "").strip()
+            if "llm_text_model" in body:
+                changes["llm.text_model"] = str(body.get("llm_text_model") or "").strip()
             with self.lock:
                 changed = ctx.settings.update(changes, operator=op)
             return json_response({"ok": True, "changed": changed})
@@ -605,6 +646,7 @@ class WebApp:
                 }
                 for b in ctx.documents.blocks(page["id"])
             ]
+            pipeline = page.get("pipeline") or ("text_pdf" if page.get("is_text_pdf") else "ocr")
             pages.append(
                 {
                     "id": page["id"],
@@ -613,6 +655,10 @@ class WebApp:
                     "height": page.get("height"),
                     "ocr_status": page.get("ocr_status"),
                     "ocr_status_label": page.get("ocr_status_label") or page.get("ocr_status"),
+                    "pipeline": pipeline,
+                    "is_text_pdf": pipeline == "text_pdf",
+                    "text_layer_status": page.get("text_layer_status") or "",
+                    "pipeline_label": "文本层直接提取（无需 OCR）" if pipeline == "text_pdf" else "本地 OCR 识别",
                     "diagnosis": page.get("diagnosis") or "",
                     "has_image": bool(page.get("image_path") or doc.get("source_type") == "pdf"),
                     "blocks": blocks,
@@ -676,6 +722,11 @@ class WebApp:
         return {
             "document": self._doc_brief(doc),
             "pages": pages,
+            "parse_summary": {
+                "pages": len(pages),
+                "text_pdf_pages": sum(1 for p in pages if p["is_text_pdf"]),
+                "ocr_pages": sum(1 for p in pages if not p["is_text_pdf"]),
+            },
             "fields": fields,
             "checks": checks,
             "runs": runs,
@@ -795,7 +846,53 @@ class WebApp:
             "import": ctx.settings.section("import"),
             "backup": {k: v for k, v in ctx.settings.section("backup").items() if k != "location"} | {"location": ctx.settings.get("backup.location", "")},
             "retention": ctx.settings.section("retention"),
+            "llm": {
+                "enabled": ctx.settings.llm_enabled,
+                "timeout": ctx.settings.get("llm.timeout", 60),
+                "mask": bool(ctx.settings.get("llm.mask", True)),
+                "base_url": ctx.settings.get("llm.base_url", "") or "",
+                "text_model": ctx.settings.get("llm.text_model", "") or "",
+                "status": ctx.ai.status(),
+                "providers": [
+                    {"key": p.key, "name": p.name, "model": p.model, "has_key": bool(p.api_key)}
+                    for p in ctx.ai.providers()
+                ],
+            },
             "version": _version_info(ctx),
+        }
+
+    def _ai_calls_payload(self, query: dict[str, str]) -> dict[str, Any]:
+        ctx = self.ctx
+        limit = min(max(_int(query.get("limit"), "条数", 500), 1), 1000)
+        rows = ctx.ai.calls(limit=limit)
+        summary = {
+            "calls": len(rows),
+            "ok": sum(1 for r in rows if r.get("status") == "ok"),
+            "failed": sum(1 for r in rows if r.get("status") == "failed"),
+            "running": sum(1 for r in rows if r.get("status") == "running"),
+            "prompt_tokens": sum(int(r.get("prompt_tokens") or 0) for r in rows),
+            "completion_tokens": sum(int(r.get("completion_tokens") or 0) for r in rows),
+            "total_tokens": sum(int(r.get("total_tokens") or 0) for r in rows),
+        }
+        by_type: dict[str, dict[str, Any]] = {}
+        for row in rows:
+            label = row.get("type_label") or row.get("call_type") or "其他"
+            item = by_type.setdefault(label, {"label": label, "calls": 0, "total_tokens": 0, "prompt_tokens": 0, "completion_tokens": 0})
+            item["calls"] += 1
+            item["prompt_tokens"] += int(row.get("prompt_tokens") or 0)
+            item["completion_tokens"] += int(row.get("completion_tokens") or 0)
+            item["total_tokens"] += int(row.get("total_tokens") or 0)
+        return {
+            "calls": rows,
+            "summary": summary,
+            "by_type": sorted(by_type.values(), key=lambda x: -x["total_tokens"]),
+            "llm_enabled": ctx.settings.llm_enabled,
+            "status": ctx.ai.status(),
+            "providers": [
+                {"key": p.key, "name": p.name, "model": p.model, "has_key": bool(p.api_key)}
+                for p in ctx.ai.providers()
+            ],
+            "live": AI_LIVE.snapshot(),
         }
 
     def _dictionaries(self) -> dict[str, Any]:

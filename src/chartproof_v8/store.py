@@ -1,0 +1,1354 @@
+"""V8 数据存储：Markdown 技能包/知识库（带版本历史）+ SQLite 病例/文书/问题/反馈/调用日志。"""
+
+from __future__ import annotations
+
+import json
+import re
+import sqlite3
+import threading
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from chartproof.util import now_iso
+
+from .config import ROOT, V8Paths
+
+# ------------------------------------------------------------------ 文书类型与默认技能
+
+DOC_TYPES: list[tuple[str, str]] = [
+    ("TW", "电子体温单"),
+    ("DC", "待产记录"),
+    ("TZ", "生命体征记录单"),
+    ("BZ", "危重护理记录单"),
+    ("XT", "血糖记录单"),
+    ("FM", "分娩记录"),
+    ("CY", "催产引产记录"),
+    ("XSE", "出生记录"),
+    ("HC", "手术安全核查记录"),
+    ("CC", "产程记录"),
+    ("YZ", "医嘱单"),
+    ("HL", "护理记录单"),
+]
+DOC_TYPE_NAMES = dict(DOC_TYPES)
+
+DOC_TYPE_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
+    ("TW", ("体温单", "体温")),
+    ("DC", ("待产",)),
+    ("TZ", ("生命体征",)),
+    ("BZ", ("危重", "病重", "病危")),
+    ("XT", ("血糖",)),
+    ("FM", ("分娩记录",)),
+    ("CY", ("催产", "引产", "缩宫素")),
+    ("XSE", ("出生记录", "新生儿", "出生")),
+    ("HC", ("安全核查", "核查")),
+    ("CC", ("产程",)),
+    ("YZ", ("医嘱",)),
+    ("HL", ("护理记录", "一般护理")),
+]
+
+
+def guess_doc_type(title: str) -> str | None:
+    text = str(title or "")
+    for code, keywords in DOC_TYPE_KEYWORDS:
+        if any(kw in text for kw in keywords):
+            return code
+    return None
+
+
+# ------------------------------------------------------------------ Markdown frontmatter
+
+def _parse_scalar(value: str) -> Any:
+    v = value.strip()
+    if v.startswith("[") and v.endswith("]"):
+        try:
+            data = json.loads(v.replace("，", ","))
+            if isinstance(data, list):
+                return [str(x) for x in data]
+        except ValueError:
+            pass
+        inner = v[1:-1].strip()
+        return [x.strip().strip("'\"") for x in inner.split(",") if x.strip()] if inner else []
+    low = v.lower()
+    if low in ("true", "false"):
+        return low == "true"
+    try:
+        return int(v) if re.fullmatch(r"-?\d+", v) else (float(v) if re.fullmatch(r"-?\d+\.\d+", v) else v)
+    except ValueError:
+        return v
+
+
+def parse_markdown(text: str, default_id: str = "") -> tuple[dict[str, Any], str]:
+    """解析简单 frontmatter（key: value），返回 (meta, body)。"""
+    raw = (text or "").lstrip("\ufeff")
+    meta: dict[str, Any] = {}
+    body = raw
+    if raw.startswith("---"):
+        lines = raw.splitlines()
+        end = None
+        for i in range(1, len(lines)):
+            if lines[i].strip() == "---":
+                end = i
+                break
+        if end is not None:
+            for line in lines[1:end]:
+                if ":" not in line:
+                    continue
+                key, value = line.split(":", 1)
+                meta[key.strip()] = _parse_scalar(value)
+            body = "\n".join(lines[end + 1 :]).lstrip("\n")
+    if default_id and not meta.get("id"):
+        meta["id"] = default_id
+    return meta, body
+
+
+def _dump_value(value: Any) -> str:
+    if isinstance(value, bool):
+        return "true" if value else "false"
+    if isinstance(value, (list, tuple)):
+        return ",".join(str(x) for x in value)
+    return str(value if value is not None else "")
+
+
+def dump_markdown(meta: dict[str, Any], body: str) -> str:
+    order = ["id", "name", "title", "category", "doc_types", "tags", "version", "enabled", "score", "updated_at"]
+    keys = [k for k in order if k in meta] + [k for k in meta if k not in order]
+    lines = ["---"]
+    for key in keys:
+        if meta.get(key) is None:
+            continue
+        lines.append(f"{key}: {_dump_value(meta[key])}")
+    lines.append("---")
+    lines.append("")
+    lines.append((body or "").strip())
+    lines.append("")
+    return "\n".join(lines)
+
+
+def _normalize_entry(meta: dict[str, Any], body: str, entry_id: str, source_path: Path) -> dict[str, Any]:
+    doc_types = meta.get("doc_types", [])
+    if isinstance(doc_types, str):
+        doc_types = [x.strip() for x in doc_types.split(",") if x.strip()]
+    tags = meta.get("tags", [])
+    if isinstance(tags, str):
+        tags = [x.strip() for x in tags.split(",") if x.strip()]
+    try:
+        version = int(meta.get("version") or 1)
+    except (TypeError, ValueError):
+        version = 1
+    enabled = meta.get("enabled", True)
+    if isinstance(enabled, str):
+        enabled = enabled.strip().lower() in ("true", "1", "yes", "on")
+    return {
+        "id": entry_id,
+        "name": str(meta.get("name") or meta.get("title") or entry_id),
+        "title": str(meta.get("title") or meta.get("name") or entry_id),
+        "category": str(meta.get("category") or ""),
+        "doc_types": doc_types,
+        "doc_types_text": ",".join(doc_types),
+        "tags": tags,
+        "tags_text": ",".join(tags),
+        "version": version,
+        "enabled": bool(enabled),
+        "score": meta.get("score"),
+        "updated_at": str(meta.get("updated_at") or ""),
+        "body": body,
+        "path": str(source_path),
+    }
+
+
+class MarkdownCollection:
+    """技能包 / 知识库文件集合：文件即数据源，每次保存生成新版本并归档旧版本。"""
+
+    def __init__(self, directory: Path, versions_dir: Path, kind: str):
+        self.directory = directory
+        self.versions_dir = versions_dir
+        self.kind = kind
+        self.directory.mkdir(parents=True, exist_ok=True)
+        self.versions_dir.mkdir(parents=True, exist_ok=True)
+
+    def _files(self) -> list[Path]:
+        return sorted(self.directory.glob("*.md"), key=lambda p: p.name.lower())
+
+    def list(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
+        out: list[dict[str, Any]] = []
+        for path in self._files():
+            try:
+                text = path.read_text(encoding="utf-8")
+            except OSError:
+                continue
+            meta, body = parse_markdown(text, default_id=path.stem)
+            entry = _normalize_entry(meta, body, str(meta.get("id") or path.stem), path)
+            if enabled_only and not entry["enabled"]:
+                continue
+            out.append(entry)
+        return out
+
+    def get(self, entry_id: str) -> dict[str, Any] | None:
+        target = str(entry_id or "").strip().lower()
+        if not target:
+            return None
+        for entry in self.list():
+            if entry["id"].lower() == target:
+                return entry
+        return None
+
+    def _id_taken(self, candidate: str) -> bool:
+        target = candidate.lower()
+        if self.get(candidate) is not None:
+            return True
+        return any(p.stem.lower() == target for p in self._files())
+
+    def _next_id(self, prefix: str) -> str:
+        nums = []
+        pat = re.compile(rf"^{re.escape(prefix)}(\d+)$", re.IGNORECASE)
+        for p in self._files():
+            m = pat.match(p.stem)
+            if m:
+                nums.append(int(m.group(1)))
+        n = (max(nums) if nums else 0) + 1
+        candidate = f"{prefix}{n:03d}"
+        while self._id_taken(candidate):
+            n += 1
+            candidate = f"{prefix}{n:03d}"
+        return candidate
+
+    def next_id(self, *, prefix: str = "KB-") -> str:
+        return self._next_id(prefix)
+
+    def save(
+        self,
+        entry_id: str | None = None,
+        *,
+        meta: dict[str, Any] | None = None,
+        body: str | None = None,
+        actor: str = "本机操作人",
+        note: str = "",
+    ) -> dict[str, Any]:
+        meta_in = dict(meta or {})
+        existing: dict[str, Any] | None = None
+        if entry_id:
+            existing = self.get(entry_id)
+        if existing is not None:
+            entry_id = existing["id"]  # 以磁盘上的规范大小写为准，避免 Windows 大小写不敏感导致覆盖
+        elif not entry_id:
+            if self.kind == "skill":
+                doc_types = meta_in.get("doc_types") or []
+                if isinstance(doc_types, str):
+                    doc_types = [x.strip() for x in doc_types.split(",") if x.strip()]
+                suffix = str(doc_types[0]) if doc_types and doc_types[0] != "*" else "custom"
+                suffix = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]", "-", suffix).strip("-") or "custom"
+                base = f"skill-{suffix}"
+                candidate = base
+                n = 2
+                while self._id_taken(candidate):
+                    candidate = f"{base}-{n}"
+                    n += 1
+                entry_id = candidate
+            else:
+                entry_id = self.next_id(prefix=meta_in.get("id_prefix") or "KB-")
+        else:
+            candidate = re.sub(r"[^A-Za-z0-9_\-\u4e00-\u9fff]", "-", entry_id).strip("-") or entry_id
+            if self._id_taken(candidate):
+                # 指定了已存在的 ID（含大小写变体）但未查到：避免覆盖，改用原规范 ID
+                hit = self.get(entry_id)
+                if hit is not None:
+                    existing = hit
+                    entry_id = hit["id"]
+                else:
+                    n = 2
+                    base = candidate
+                    while self._id_taken(candidate):
+                        candidate = f"{base}-{n}"
+                        n += 1
+                    entry_id = candidate
+            else:
+                entry_id = candidate
+
+        path = Path(existing["path"]) if existing is not None and existing.get("path") else self.directory / f"{entry_id}.md"
+        now = now_iso()
+        old_meta: dict[str, Any] = {}
+        old_body = ""
+        if existing is not None:
+            old_meta = {
+                "id": existing["id"],
+                "name": existing["name"],
+                "title": existing["title"],
+                "category": existing["category"],
+                "doc_types": existing["doc_types"],
+                "tags": existing["tags"],
+                "version": existing["version"],
+                "enabled": existing["enabled"],
+                "score": existing.get("score"),
+                "updated_at": existing["updated_at"],
+            }
+            old_body = existing["body"]
+            # 归档旧版本全文
+            arch_dir = self.versions_dir / entry_id
+            arch_dir.mkdir(parents=True, exist_ok=True)
+            arch = arch_dir / f"v{existing['version']}.md"
+            if not arch.exists():
+                arch.write_text(dump_markdown(old_meta, old_body), encoding="utf-8")
+
+        merged_meta: dict[str, Any] = {}
+        if existing is not None:
+            merged_meta.update(
+                {
+                    "id": existing["id"],
+                    "name": existing["name"],
+                    "title": existing["title"],
+                    "category": existing["category"],
+                    "doc_types": existing["doc_types"],
+                    "tags": existing["tags"],
+                    "enabled": existing["enabled"],
+                    "score": existing.get("score"),
+                }
+            )
+        for key, value in meta_in.items():
+            if key in ("doc_types", "tags") and isinstance(value, str):
+                value = [x.strip() for x in value.split(",") if x.strip()]
+            merged_meta[key] = value
+        if self.kind == "skill":
+            if "name" in meta_in and "title" not in meta_in:
+                merged_meta["title"] = meta_in["name"]
+            if "title" in meta_in and "name" not in meta_in:
+                merged_meta["name"] = meta_in["title"]
+        else:
+            if "title" in meta_in and "name" not in meta_in:
+                merged_meta["name"] = meta_in["title"]
+        merged_meta["id"] = entry_id
+        merged_meta["version"] = int(existing["version"]) + 1 if existing else 1
+        merged_meta.setdefault("enabled", True)
+        merged_meta["updated_at"] = now
+        new_body = existing["body"] if (existing is not None and body is None) else (body or "")
+        path.write_text(dump_markdown(merged_meta, new_body), encoding="utf-8")
+        saved = self.get(entry_id)
+        if saved is None:
+            raise RuntimeError("保存技能/知识条目失败")
+        return saved
+
+    def versions(self, entry_id: str) -> list[dict[str, Any]]:
+        current = self.get(entry_id)
+        if current is None:
+            return []
+        out = [{"version": current["version"], "content": dump_markdown(current, current["body"]), "is_current": True, "updated_at": current["updated_at"]}]
+        arch_dir = self.versions_dir / entry_id
+        if arch_dir.is_dir():
+            for path in arch_dir.glob("v*.md"):
+                m = re.fullmatch(r"v(\d+)\.md", path.name)
+                if not m:
+                    continue
+                try:
+                    content = path.read_text(encoding="utf-8")
+                except OSError:
+                    continue
+                meta, _body = parse_markdown(content, default_id=entry_id)
+                out.append({"version": int(m.group(1)), "content": content, "is_current": False, "updated_at": str(meta.get("updated_at") or "")})
+        out.sort(key=lambda x: -int(x["version"]))
+        return out
+
+    def version_content(self, entry_id: str, version: int) -> dict[str, Any] | None:
+        for item in self.versions(entry_id):
+            if int(item["version"]) == int(version):
+                return item
+        return None
+
+
+# ------------------------------------------------------------------ 默认技能内容
+
+DEFAULT_SKILLS: list[dict[str, Any]] = [
+    {
+        "id": "skill-general",
+        "name": "全局审核总则",
+        "doc_types": ["*"],
+        "body": """## 怎么查
+先看整份病例的表头信息（姓名/住院号/床号/孕周/诊断/GPAL）是否前后一致；再按时间顺序通读跨文书时间线，核对关键事件（入院、临产、破膜、分娩、手术、转科、返回病房、出院）的先后与间隔；最后结合各文书专属技能逐类检查记录完整性、临床逻辑与书写规范。
+
+## 检查重点
+1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（如 GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式）。
+2. 记录缺失：应记录而未记录（如危重单每班交班小结、疼痛评分及镇痛后复评、生命体征频次、异常事件处理闭环）。
+3. 临床逻辑：时间倒置、数值明显违背常理（如脉压差过小）、处置与记录不匹配、转科/手术期间记录断档。
+4. 术语与书写规范：错别字（辅料→敷料）、不规范缩写（d/分→滴/分、大夫→医师、二联未写药名）、语句残缺/病句、日期格式不统一。
+
+## 可以忽略
+- 表头中患者姓名、住院号、身份证号等已被脱敏的占位符；
+- 正常排版换行、表格列顺序、页眉页脚、印刷体标题；
+- 不影响含义的标点、空格与常见简写（除非本科室技能明确要求）；
+- 摘要包未覆盖的页面不要臆测为“缺失”，没有依据不要编造问题。
+
+## 需要重点检查
+- 同一事件在两份文书上的时间不一致；
+- 关键评估/复评记录缺失（疼痛、跌倒、压疮、VTE、自理能力等）；
+- 危重/病重患者记录频次与交班小结；
+- 用药名称、剂量、滴速与观察记录的逻辑关系。
+
+## 输出要求
+只输出有原文依据的问题；每个问题必须给出可核对原文证据（逐字引用）、所在文书与页码、原因和修改建议；evidence 必须逐字来自摘要包或原文，不得改写编造。""",
+    },
+    {
+        "id": "skill-general",
+        "name": "全局审核总则",
+        "doc_types": ["*"],
+        "body": "",
+    },
+]
+# 上面占位会被下面真正的 12 类技能替代；保持数据清晰，重置默认技能表
+DEFAULT_SKILLS = [
+    {
+        "id": "skill-general",
+        "name": "全局审核总则",
+        "doc_types": ["*"],
+        "body": """## 怎么查
+先核对整份病例表头（姓名/住院号/床号/孕周/诊断/GPAL）是否一致；再按时间顺序通读跨文书时间线，检查入院、临产、破膜、分娩、手术、转科、返回病房等关键事件是否连贯；最后结合各文书专属技能检查记录完整性、临床逻辑与书写规范。
+
+## 检查重点
+1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式等）。
+2. 记录缺失：应记录而未记录（危重单每班交班小结、疼痛评分与镇痛后复评、生命体征频次、异常事件处理闭环等）。
+3. 临床逻辑：时间倒置、数值异常（如脉压差 < 20mmHg）、处置与记录不匹配、转科/手术期间记录断档。
+4. 术语规范：错别字（辅料→敷料）、不规范缩写（d/分→滴/分、大夫→医师、“二联”未写药名）、语句残缺、日期写法不统一。
+
+## 可以忽略
+- 表头中已脱敏的占位符（【患者1姓名】等）；
+- 正常排版换行、表格列顺序、页眉页脚、印刷体标题；
+- 不影响含义的空格、标点与常见简写（本科室技能另有要求的除外）；
+- 摘要包未展示的页面不要臆测为缺失，没有原文依据不要编造问题。
+
+## 需要重点检查
+- 同一事件在两份文书上的时间不一致；
+- 关键评估/复评缺失（疼痛、跌倒、压疮、VTE、自理能力等）；
+- 危重/病重患者记录频次与交班小结；
+- 用药名称、剂量、滴速与观察记录的逻辑关系。
+
+## 输出要求
+只输出有原文依据的问题；每条须给出逐字原文证据、所在文书与页码、原因与修改建议；evidence 必须逐字来自摘要包/原文，不得改写或编造。""",
+    },
+    {
+        "id": "skill-TW",
+        "name": "电子体温单审核技能",
+        "doc_types": ["TW"],
+        "body": """## 怎么查
+核对体温单表头（入院日期、床号、病案号）与各事件时间点；逐日检查体温、脉搏、呼吸、血压、疼痛、体重、身高的记录频次与完整性；检查体温≥37.5℃后的加密测量与恢复正常后的连续测量要求。
+
+## 检查重点
+- 入院/转入/分娩/手术/出院/死亡等事件时间与实际、医嘱执行时间是否一致；
+- 每日常规测量频次、15:00 常规时点、发热后每 4 小时测量及正常后连测 3 次；
+- 疼痛评分、血压测量频次（≤2 次记录体温单，≥3 次记录生命体征单）、体重/身高；
+- 体温单与危重单/待产记录/生命体征记录单的数值、时间是否一致。
+
+## 可以忽略
+- 体温曲线为图形，不做图形还原；
+- 页眉页脚、印刷体医院名称、图例；
+- 已脱敏的姓名/住院号占位符。
+
+## 需要重点检查
+- 缺测、漏测（尤其夜间/转科/分娩前后）；
+- 体温单与危重单的血压、脉搏、体温矛盾；
+- 事件时间与记录时间明显不符。""",
+    },
+    {
+        "id": "skill-DC",
+        "name": "待产记录审核技能",
+        "doc_types": ["DC"],
+        "body": """## 怎么查
+先核对表头 GPAL、孕周、诊断、床号、入院日期是否准确且与其他文书一致；再通读待产记录时间线，检查胎心、宫缩、宫口、先露、胎膜、血压、用药（安宝/缩宫素/阿托西班等）与医嘱执行记录。
+
+## 检查重点
+- GPAL、孕周、诊断与危重单/分娩记录/产程记录是否一致；
+- 胎心监护记录频次与异常处理（NST 反应欠佳→复查/吸氧/报告医师）；
+- 宫缩、阴道流血、腹痛变化；临产时间、破膜时间；
+- 用药名称、剂量、滴速（滴/分），保胎药/缩宫素使用与观察记录；
+- 转科（产房/病房）时间与后续记录衔接。
+
+## 可以忽略
+- 正常排版换行、重复表头；
+- 已脱敏的姓名/住院号；
+- 无临床意义的印刷体说明文字。
+
+## 需要重点检查
+- GPAL/孕周/床号与危重单矛盾；
+- 停监护、停滴、转科后记录是否连续；
+- “辅料”“d/分”“大夫”等不规范用词。""",
+    },
+    {
+        "id": "skill-TZ",
+        "name": "生命体征记录单审核技能",
+        "doc_types": ["TZ"],
+        "body": """## 怎么查
+按时间顺序核对每一条生命体征记录（体温、脉搏、呼吸、血压、血氧等），检查记录频次、时间连续性、异常值以及是否与危重单/体温单重复或矛盾。
+
+## 检查重点
+- 危重/病重患者生命体征至少每 4 小时记录 1 次，体温至少每日 4 次（无特殊变化时）；
+- 血压明显异常或脉压差过窄（如 110/98，脉压 12mmHg）需核实是否为录入错误；
+- 分娩后 2 小时生命体征连续监测；
+- 同时间点与危重单、体温单的数值是否一致；有无漏项/只有日期没有时间。
+
+## 可以忽略
+- 正常范围内的常规生命体征重复记录；
+- 页眉表头、印刷体列名；
+- 已脱敏的标识。
+
+## 需要重点检查
+- 记录时间间隔超过 4 小时的空档；
+- 脉压差异常、血压与危重单重复；
+- 停心电监护后仍按监护频次记录或反之。""",
+    },
+    {
+        "id": "skill-BZ",
+        "name": "危重护理记录单审核技能",
+        "doc_types": ["BZ"],
+        "body": """## 怎么查
+危重单通常页数多、按班次连续记录。先核对首页表头（姓名、病案号、床号、诊断、孕周、GPAL），再按日期时间逐页检查：首次记录、每班记录、交班小结、生命体征、出入量、用药与病情观察、转科/手术返回记录。
+
+## 检查重点
+- 新下病重/病危首次记录是否写明病情简要进展、下达危重原因、腕带位置；
+- 每班交班前是否书写本班工作小结、接班者是否确认（本地统计交班小结数为 0 时应重点提示）；
+- 生命体征至少每 4 小时 1 次、体温每日至少 4 次；
+- 出入量：食物含水量、饮水量、出量颜色/性状；
+- 病情观察、护理措施及效果是否客观完整；手术/介入患者是否记录麻醉方式、手术名称、返回病室时间、切口/引流情况；
+- 转科/转产房期间记录是否连续；床号变化是否同步更新；用药（安宝、缩宫素、阿托西班、抗生素等）剂量、滴速、泵入速度与观察。
+
+## 可以忽略
+- 表格线、页眉页脚、重复表头；已脱敏标识；
+- 正常停测胎心、入睡巡视等常规记录（除非频次/时间异常）。
+
+## 需要重点检查
+- 交班小结缺失、记录频次不足、转科/手术记录断档；
+- “辅料”“d/分”“大夫”等错别字/不规范用词；
+- 血压脉压差过窄、重复时间戳、生命体征异常未处理；
+- 与待产记录/分娩记录/生命体征记录单的时间与数值矛盾。""",
+    },
+    {
+        "id": "skill-XT",
+        "name": "血糖记录单审核技能",
+        "doc_types": ["XT"],
+        "body": """## 怎么查
+核对血糖单表头（姓名、病案号、床号）与各时点血糖记录（空腹、三餐前后、睡前、夜间、随机），检查时点完整性、异常血糖处理与胰岛素使用记录。
+
+## 检查重点
+- 各时点是否漏记（空腹、餐后、睡前、夜间等）；
+- 高血糖/低血糖阈值及复测、处理记录；
+- 胰岛素名称、剂量、给药时间与血糖对应关系；
+- 血糖单与病程/危重单记录的血糖值是否一致。
+
+## 可以忽略
+- 表格空白行、页眉页脚；已脱敏标识。
+
+## 需要重点检查
+- 应测时点缺失；异常值无处理/复测；数值与危重单矛盾。""",
+    },
+    {
+        "id": "skill-FM",
+        "name": "分娩记录审核技能",
+        "doc_types": ["FM"],
+        "body": """## 怎么查
+核对分娩记录表头（GPAL、孕周、诊断、住院号）与产程时间锚点：宫缩规律时间、宫口开全时间、破膜时间与方式、胎儿娩出时间、胎盘娩出时间、总产程/各产程时限；再核对新生儿信息、会阴/切口、出血量、镇痛方式等。
+
+## 检查重点
+- 时间链：宫缩规律→宫口开全→胎儿娩出→胎盘娩出，各产程时限计算是否自洽；
+- 破膜时间、方式、羊水性状与催产引产记录/产程记录是否一致；
+- GPAL、孕周、诊断与其他文书一致；
+- 新生儿性别/体重/身长/Apgar 与出生记录一致；
+- 会阴裂伤/侧切/缝合、产后出血量、分娩镇痛记录与“辅料→敷料”等术语。
+
+## 可以忽略
+- 页眉页脚、已脱敏标识；
+- 与临床无关的排版空格。
+
+## 需要重点检查
+- 宫缩规律时间与催产记录矛盾、产程时限计算错误；
+- 破膜时间不一致、产后出血记录缺失、会阴/胎盘描述矛盾。""",
+    },
+    {
+        "id": "skill-CY",
+        "name": "催产引产记录审核技能",
+        "doc_types": ["CY"],
+        "body": """## 怎么查
+核对催产/引产记录表头（姓名、孕周、胎次、住院号）与用药记录（缩宫素/安宝/阿托西班等）：剂量、滴数（滴/分）、静滴/泵入方式、调速/停滴时间；同步核对胎心、宫缩、血压、破膜与产程进展。
+
+## 检查重点
+- 缩宫素/保胎药的名称、剂量、滴速、给药途径、起止时间；
+- 宫缩描述（强度、频率、持续时间）与产程记录/分娩记录“宫缩规律时间”是否一致；
+- 胎心监护、NST 异常处理；
+- 破膜时间、羊水性状与分娩记录/产程记录是否一致；
+- 血压、脉搏观察；错别字“辅料”“d/分”。
+
+## 可以忽略
+- 重复页眉表头、空行；已脱敏标识。
+
+## 需要重点检查
+- 宫缩规律时间矛盾、破膜记录不一致；
+- 用药滴速/剂量与医嘱不符、停滴/调速无记录；
+- 胎心异常（NST 反应欠佳）无复查/处理闭环。""",
+    },
+    {
+        "id": "skill-XSE",
+        "name": "出生记录审核技能",
+        "doc_types": ["XSE"],
+        "body": """## 怎么查
+核对出生记录表头（新生儿姓名/母亲姓名、病案号含新生儿副号、出生时间、性别、体重、身长、Apgar 评分、复苏抢救情况）并与分娩记录、待产记录/出生时间一致。
+
+## 检查重点
+- 出生时间、性别、体重、身长与分娩记录一致；
+- Apgar 1/5/10 分钟评分、复苏措施、羊水/胎盘情况记录；
+- 新生儿病案号与母亲住院号关系（如 _1 副号）；
+- 母婴信息、腕带/标识记录。
+
+## 可以忽略
+- 页眉页脚、已脱敏标识；正常印刷体说明。
+
+## 需要重点检查
+- 与分娩记录出生时间/体重/性别矛盾；Apgar 缺失或与抢救记录矛盾。""",
+    },
+    {
+        "id": "skill-HC",
+        "name": "手术安全核查记录审核技能",
+        "doc_types": ["HC"],
+        "body": """## 怎么查
+核对手术安全核查记录（麻醉实施前、手术开始前、患者离开手术室前）三方核查项目：患者身份、手术方式、部位、知情同意、过敏史、皮肤完整性、物品清点、标本、签名与时间。
+
+## 检查重点
+- 三个时点核查是否齐全、有无空项/漏勾/漏签名；
+- 患者身份、术式、部位、麻醉方式与分娩/手术记录一致；
+- 时间与手术记录/分娩记录是否一致；
+- 物品清点、皮肤情况、出血量/输血等记录。
+
+## 可以忽略
+- 印刷体选项与表格线；已脱敏标识。
+
+## 需要重点检查
+- 应勾选未勾选、签名缺失、时间矛盾、术式与记录不一致。""",
+    },
+    {
+        "id": "skill-CC",
+        "name": "产程记录审核技能",
+        "doc_types": ["CC"],
+        "body": """## 怎么查
+按时间顺序核对产程记录中的胎心、宫缩、宫口扩张、先露位置、宫颈成熟度、胎膜、羊水性状、血压、阴检、镇痛、吸氧及异常事件处理（胸闷、NST 异常等）。
+
+## 检查重点
+- 产程时间轴与分娩记录（宫缩规律、宫口开全、破膜、胎儿娩出）是否一致；
+- 宫口扩张、先露下降、宫缩描述是否连续连贯；
+- 分娩镇痛：镇痛前、后疼痛评分及复评符号（缺失应重点提示）；
+- 破膜时间、方式、羊水性状；异常事件（胸闷/吸氧/NST 反应欠佳）是否有处理与复查闭环；
+- 不规范简称（“二联”“容指”未量化等）、记录格式是否统一。
+
+## 可以忽略
+- 表头、页眉页脚、已脱敏标识；正常规律记录。
+
+## 需要重点检查
+- 产程时间与分娩记录矛盾、破膜时间不一致；
+- 疼痛评分/复评缺失、胎心异常处理无复查、宫口记录格式混乱。""",
+    },
+    {
+        "id": "skill-YZ",
+        "name": "医嘱单审核技能",
+        "doc_types": ["YZ"],
+        "body": """## 怎么查
+核对长期/临时医嘱的开立时间、医嘱内容、剂量、频次、途径、停止时间、医师签名与执行记录。
+
+## 检查重点
+- 医嘱时间逻辑（开始≤停止、临时医嘱执行时间）；
+- 高危药品/皮试/抗生素等记录完整性；
+- 医嘱与护理记录执行时间、途径、剂量是否一致；
+- 签字/执行者/核对者是否齐全。
+
+## 可以忽略
+- 表格线、印刷体页眉页脚、已脱敏标识。
+
+## 需要重点检查
+- 有医嘱无执行记录、时间矛盾、剂量途径不一致、缺签名。""",
+    },
+    {
+        "id": "skill-HL",
+        "name": "护理记录单审核技能",
+        "doc_types": ["HL"],
+        "body": """## 怎么查
+按时间顺序核对护理记录单的首次记录、病情观察、护理措施及效果、评估记录（跌倒、压疮、VTE、自理能力、疼痛）、出入量、健康宣教、转科/出院记录。
+
+## 检查重点
+- 入院/转入首次护理记录是否完整；
+- 病情观察、措施、效果是否闭环；
+- 评估频次与记录是否规范；
+- 与危重单/生命体征单/分娩记录的时间、数值是否一致；
+- 错别字与不规范表述。
+
+## 可以忽略
+- 表头、页眉页脚、已脱敏标识；常规排版换行。
+
+## 需要重点检查
+- 关键评估缺失、记录与医嘱/其他文书矛盾、护理措施无效果评价。""",
+    },
+]
+
+
+def _write_skill_files(paths: V8Paths, collection: MarkdownCollection) -> int:
+    count = 0
+    for item in DEFAULT_SKILLS:
+        if collection.get(item["id"]) is not None:
+            continue
+        collection.save(item["id"], meta={"name": item["name"], "doc_types": item["doc_types"], "enabled": True}, body=item["body"])
+        count += 1
+    return count
+
+
+CATEGORY_DOC_TYPES = {
+    "电子体温单": "TW",
+    "医嘱执行": "YZ",
+    "护理记录单": "HL,BZ,DC,CC,FM",
+    "危重护理记录单": "BZ",
+    "手术安全核查记录": "HC",
+    "手术清点记录": "HC",
+    "其他": "*",
+    "总原则": "*",
+    "PDA管理": "*",
+    "信息系统功能": "*",
+}
+
+
+def _seed_knowledge_files(collection: MarkdownCollection) -> int:
+    if collection.list():
+        return 0
+    preset = ROOT / "src" / "chartproof" / "presets" / "quality_standards.json"
+    try:
+        data = json.loads(preset.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return 0
+    standards = data.get("standards") if isinstance(data, dict) else []
+    count = 0
+    for item in standards or []:
+        sid = str(item.get("id") or "").strip()
+        text = str(item.get("text") or "").strip()
+        if not sid or not text:
+            continue
+        category = str(item.get("category") or "其他").strip()
+        doc_types = str(item.get("doc_type_code") or CATEGORY_DOC_TYPES.get(category, "*") or "*")
+        note = str(item.get("note") or "").strip()
+        body = f"## 评价标准\n{text}"
+        if item.get("score") is not None:
+            body += f"\n\n## 分值\n{category}｜{item.get('score')} 分"
+        if note:
+            body += f"\n\n## 检查提示\n{note}"
+        collection.save(
+            sid,
+            meta={
+                "title": f"{category}：{text[:22]}{'…' if len(text) > 22 else ''}",
+                "category": category,
+                "doc_types": [x.strip() for x in doc_types.split(",") if x.strip()],
+                "score": item.get("score"),
+                "enabled": True,
+            },
+            body=body,
+        )
+        count += 1
+    return count
+
+
+# ------------------------------------------------------------------ SQLite 存储
+
+def _norm_finding_text(value: Any) -> str:
+    return re.sub(r"[\s，。；：、（）()【】\[\],.;:!?！？\"'“”‘’\-—_/]", "", str(value or "")).lower()
+
+
+class V8Store:
+    def __init__(self, paths: V8Paths):
+        self.paths = paths
+        paths.ensure_dirs()
+        self._lock = threading.RLock()
+        self.conn = sqlite3.connect(str(paths.db_path), check_same_thread=False)
+        self.conn.row_factory = sqlite3.Row
+        self._init_schema()
+        self.skills = MarkdownCollection(paths.skills_dir, paths.versions_dir / "skills", "skill")
+        self.knowledge = MarkdownCollection(paths.knowledge_dir, paths.versions_dir / "knowledge", "knowledge")
+        _write_skill_files(paths, self.skills)
+        _seed_knowledge_files(self.knowledge)
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            self.conn.executescript(
+                """
+                CREATE TABLE IF NOT EXISTS case_group (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_code TEXT NOT NULL UNIQUE,
+                    patient_name TEXT, inpatient_no TEXT, department TEXT, bed_no TEXT, admission_date TEXT,
+                    created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS document (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_id INTEGER NOT NULL,
+                    title TEXT NOT NULL,
+                    doc_type TEXT,
+                    original_name TEXT,
+                    stored_path TEXT NOT NULL,
+                    page_count INTEGER DEFAULT 0,
+                    parse_note TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS document_page (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    document_id INTEGER NOT NULL,
+                    page_index INTEGER NOT NULL,
+                    text TEXT DEFAULT '',
+                    blocks_json TEXT DEFAULT '[]',
+                    pipeline TEXT DEFAULT '',
+                    text_layer_status TEXT DEFAULT '',
+                    reason TEXT DEFAULT '',
+                    UNIQUE(document_id, page_index)
+                );
+                CREATE TABLE IF NOT EXISTS audit_run (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_id INTEGER NOT NULL,
+                    status TEXT NOT NULL,
+                    model TEXT,
+                    prompt_tokens INTEGER DEFAULT 0,
+                    completion_tokens INTEGER DEFAULT 0,
+                    total_tokens INTEGER DEFAULT 0,
+                    skills_json TEXT DEFAULT '[]',
+                    kb_ids_json TEXT DEFAULT '[]',
+                    findings_count INTEGER DEFAULT 0,
+                    error_message TEXT,
+                    created_at TEXT NOT NULL,
+                    finished_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS finding (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_id INTEGER NOT NULL,
+                    run_id INTEGER,
+                    severity TEXT,
+                    category TEXT,
+                    title TEXT,
+                    document_id INTEGER,
+                    document_title TEXT,
+                    page_index INTEGER,
+                    evidence TEXT,
+                    reason TEXT,
+                    suggestion TEXT,
+                    rule_ref TEXT,
+                    evidence_verified INTEGER DEFAULT 0,
+                    status TEXT DEFAULT 'pending',
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE IF NOT EXISTS feedback (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_id INTEGER,
+                    finding_id INTEGER,
+                    finding_title TEXT,
+                    finding_reason TEXT,
+                    finding_evidence TEXT,
+                    doc_type TEXT,
+                    feedback_type TEXT,
+                    content TEXT NOT NULL,
+                    expected TEXT,
+                    status TEXT DEFAULT 'pending',
+                    resolution_target TEXT,
+                    resolution_id TEXT,
+                    resolution_version INTEGER,
+                    resolution_note TEXT,
+                    resolution_summary TEXT,
+                    created_at TEXT NOT NULL,
+                    processed_at TEXT
+                );
+                CREATE TABLE IF NOT EXISTS llm_call (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    case_id INTEGER,
+                    call_type TEXT,
+                    model TEXT,
+                    status TEXT,
+                    prompt_tokens INTEGER DEFAULT 0,
+                    completion_tokens INTEGER DEFAULT 0,
+                    total_tokens INTEGER DEFAULT 0,
+                    duration_ms INTEGER,
+                    error_message TEXT,
+                    request_path TEXT,
+                    started_at TEXT,
+                    finished_at TEXT
+                );
+                CREATE INDEX IF NOT EXISTS idx_doc_case ON document(case_id);
+                CREATE INDEX IF NOT EXISTS idx_page_doc ON document_page(document_id, page_index);
+                CREATE INDEX IF NOT EXISTS idx_finding_case ON finding(case_id);
+                """
+            )
+            # 兼容旧库：补充反馈关联问题的快照字段，避免原问题/文书被删除后反馈找不到上下文
+            existing_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(feedback)").fetchall()}
+            for col in ("finding_title", "finding_reason", "finding_evidence"):
+                if col not in existing_cols:
+                    self.conn.execute(f"ALTER TABLE feedback ADD COLUMN {col} TEXT")
+            self.conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self.conn.close()
+
+    # ---- 基础查询
+    def _rows(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
+        with self._lock:
+            cur = self.conn.execute(sql, params)
+            return [dict(r) for r in cur.fetchall()]
+
+    def _one(self, sql: str, params: tuple[Any, ...] = ()) -> dict[str, Any] | None:
+        rows = self._rows(sql, params)
+        return rows[0] if rows else None
+
+    def _exec(self, sql: str, params: tuple[Any, ...] = ()) -> int:
+        with self._lock:
+            cur = self.conn.execute(sql, params)
+            self.conn.commit()
+            return int(cur.lastrowid or 0)
+
+    # ---- 病例
+    def list_cases(self) -> list[dict[str, Any]]:
+        rows = self._rows("SELECT * FROM case_group ORDER BY id DESC")
+        for row in rows:
+            row.update(self.case_stats(row["id"]))
+        return rows
+
+    def case_stats(self, case_id: int) -> dict[str, Any]:
+        docs = self._one("SELECT COUNT(*) AS n FROM document WHERE case_id = ?", (case_id,)) or {"n": 0}
+        findings = self._rows("SELECT status, COUNT(*) AS n FROM finding WHERE case_id = ? GROUP BY status", (case_id,))
+        counts = {r["status"]: r["n"] for r in findings}
+        total = sum(counts.values())
+        last = self._one("SELECT finished_at, created_at FROM audit_run WHERE case_id = ? AND status = 'ok' ORDER BY id DESC LIMIT 1", (case_id,))
+        return {
+            "documents": docs["n"],
+            "findings_total": total,
+            "findings_pending": counts.get("pending", 0),
+            "findings_accepted": counts.get("accepted", 0),
+            "findings_dismissed": counts.get("dismissed", 0),
+            "last_audit_at": (last or {}).get("finished_at") or (last or {}).get("created_at") or "",
+        }
+
+    def create_case(self, data: dict[str, Any]) -> dict[str, Any]:
+        now = now_iso()
+        day = now[:10].replace("-", "")
+        with self._lock:
+            n = (self._one("SELECT COUNT(*) AS n FROM case_group") or {"n": 0})["n"] + 1
+            code = str(data.get("case_code") or f"P{day}-{n:04d}")
+            while self._one("SELECT id FROM case_group WHERE case_code = ?", (code,)):
+                n += 1
+                code = f"P{day}-{n:04d}"
+            cur = self.conn.execute(
+                "INSERT INTO case_group (case_code, patient_name, inpatient_no, department, bed_no, admission_date, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?)",
+                (
+                    code,
+                    str(data.get("patient_name") or "").strip() or None,
+                    str(data.get("inpatient_no") or "").strip() or None,
+                    str(data.get("department") or "").strip() or None,
+                    str(data.get("bed_no") or "").strip() or None,
+                    str(data.get("admission_date") or "").strip() or None,
+                    now,
+                    now,
+                ),
+            )
+            self.conn.commit()
+            case_id = int(cur.lastrowid)
+        return self.get_case(case_id) or {}
+
+    def get_case(self, case_id: int) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM case_group WHERE id = ?", (case_id,))
+        if row:
+            row.update(self.case_stats(case_id))
+        return row
+
+    def update_case(self, case_id: int, data: dict[str, Any]) -> None:
+        fields = [k for k in ("patient_name", "inpatient_no", "department", "bed_no", "admission_date") if k in data]
+        if not fields:
+            return
+        sets = ", ".join(f"{k} = ?" for k in fields) + ", updated_at = ?"
+        self._exec(f"UPDATE case_group SET {sets} WHERE id = ?", tuple(str(data.get(k) or "").strip() or None for k in fields) + (now_iso(), case_id))
+
+    def delete_case(self, case_id: int) -> None:
+        with self._lock:
+            feedback_ids = [r["id"] for r in self.conn.execute("SELECT id FROM feedback WHERE case_id = ?", (case_id,)).fetchall()]
+            doc_rows = self.conn.execute("SELECT id, stored_path FROM document WHERE case_id = ?", (case_id,)).fetchall()
+            doc_ids = [r["id"] for r in doc_rows]
+            self.conn.execute("DELETE FROM finding WHERE case_id = ?", (case_id,))
+            self.conn.execute("DELETE FROM feedback WHERE case_id = ?", (case_id,))
+            self.conn.execute("DELETE FROM audit_run WHERE case_id = ?", (case_id,))
+            self.conn.execute("DELETE FROM llm_call WHERE case_id = ?", (case_id,))
+            for did in doc_ids:
+                self.conn.execute("DELETE FROM document_page WHERE document_id = ?", (did,))
+            self.conn.execute("DELETE FROM document WHERE case_id = ?", (case_id,))
+            self.conn.execute("DELETE FROM case_group WHERE id = ?", (case_id,))
+            self.conn.commit()
+        # 同步清理本机文件：原始 PDF、页面预览缓存、反馈归档 Markdown
+        for row in doc_rows:
+            self._remove_document_files(int(row["id"]), str(row["stored_path"] or ""))
+        case_originals = self.paths.originals_dir / str(case_id)
+        try:
+            if case_originals.exists():
+                import shutil
+
+                shutil.rmtree(case_originals, ignore_errors=True)
+        except OSError:
+            pass
+        for fid in feedback_ids:
+            try:
+                (self.paths.feedback_dir / f"{self.fb_code(int(fid))}.md").unlink(missing_ok=True)
+            except OSError:
+                pass
+
+    def _remove_document_files(self, document_id: int, stored_path: str) -> None:
+        if stored_path:
+            try:
+                p = Path(stored_path)
+                if not p.is_absolute():
+                    p = self.paths.data_dir / p
+                if p.is_file() and p.resolve().is_relative_to(self.paths.data_dir.resolve()):
+                    p.unlink(missing_ok=True)
+            except OSError:
+                pass
+        try:
+            for path in self.paths.pages_dir.glob(f"doc_{document_id}_p*.jpg"):
+                path.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+    # ---- 文书
+    def add_document(self, case_id: int, *, title: str, doc_type: str | None, original_name: str, stored_path: str, page_count: int, parse_note: str, pages: list[dict[str, Any]]) -> int:
+        now = now_iso()
+        with self._lock:
+            cur = self.conn.execute(
+                "INSERT INTO document (case_id, title, doc_type, original_name, stored_path, page_count, parse_note, created_at) VALUES (?,?,?,?,?,?,?,?)",
+                (case_id, title, doc_type, original_name, stored_path, page_count, parse_note, now),
+            )
+            doc_id = int(cur.lastrowid)
+            for page in pages:
+                self.conn.execute(
+                    "INSERT INTO document_page (document_id, page_index, text, blocks_json, pipeline, text_layer_status, reason) VALUES (?,?,?,?,?,?,?)",
+                    (
+                        doc_id,
+                        int(page["page_index"]),
+                        page.get("text") or "",
+                        json.dumps(page.get("blocks") or [], ensure_ascii=False),
+                        page.get("pipeline") or "",
+                        page.get("text_layer_status") or "",
+                        page.get("reason") or "",
+                    ),
+                )
+            self.conn.execute("UPDATE case_group SET updated_at = ? WHERE id = ?", (now, case_id))
+            self.conn.commit()
+        return doc_id
+
+    def list_documents(self, case_id: int) -> list[dict[str, Any]]:
+        return self._rows("SELECT id, case_id, title, doc_type, original_name, page_count, parse_note, created_at FROM document WHERE case_id = ? ORDER BY id", (case_id,))
+
+    def get_document(self, document_id: int) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM document WHERE id = ?", (document_id,))
+
+    def update_document(self, document_id: int, data: dict[str, Any]) -> None:
+        allowed = {}
+        if "doc_type" in data:
+            allowed["doc_type"] = str(data.get("doc_type") or "").strip() or None
+        if "title" in data:
+            allowed["title"] = str(data.get("title") or "").strip() or "未命名文书"
+        if not allowed:
+            return
+        sets = ", ".join(f"{k} = ?" for k in allowed)
+        self._exec(f"UPDATE document SET {sets} WHERE id = ?", tuple(allowed.values()) + (document_id,))
+
+    def delete_document(self, document_id: int) -> None:
+        with self._lock:
+            doc = self.conn.execute("SELECT id, case_id, stored_path FROM document WHERE id = ?", (document_id,)).fetchone()
+            if doc is not None:
+                # 删除文书后，与该文书相关的审核问题（含跨文书问题）一并清除，避免残留“点不到”的旧问题
+                self.conn.execute("DELETE FROM finding WHERE case_id = ? AND (document_id = ? OR document_id IS NULL)", (int(doc["case_id"]), document_id))
+            self.conn.execute("DELETE FROM document_page WHERE document_id = ?", (document_id,))
+            self.conn.execute("DELETE FROM document WHERE id = ?", (document_id,))
+            self.conn.commit()
+            stored_path = str(doc["stored_path"] or "") if doc is not None else ""
+        self._remove_document_files(document_id, stored_path)
+
+    def list_pages(self, document_id: int, *, include_blocks: bool = False) -> list[dict[str, Any]]:
+        rows = self._rows("SELECT * FROM document_page WHERE document_id = ? ORDER BY page_index", (document_id,))
+        out = []
+        for row in rows:
+            item = {k: row[k] for k in ("id", "document_id", "page_index", "pipeline", "text_layer_status", "reason")}
+            item["has_text"] = bool((row.get("text") or "").strip())
+            if include_blocks:
+                try:
+                    item["blocks"] = json.loads(row.get("blocks_json") or "[]")
+                except ValueError:
+                    item["blocks"] = []
+                item["text"] = row.get("text") or ""
+            out.append(item)
+        return out
+
+    def document_page_texts(self, document_id: int) -> list[tuple[int, str]]:
+        rows = self._rows("SELECT page_index, text FROM document_page WHERE document_id = ? ORDER BY page_index", (document_id,))
+        return [(int(r["page_index"]), r.get("text") or "") for r in rows]
+
+    def get_page(self, document_id: int, page_index: int) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM document_page WHERE document_id = ? AND page_index = ?", (document_id, page_index))
+        if row:
+            try:
+                row["blocks"] = json.loads(row.get("blocks_json") or "[]")
+            except ValueError:
+                row["blocks"] = []
+        return row
+
+    # ---- 审核与问题
+    def create_audit_run(self, case_id: int) -> int:
+        return self._exec("INSERT INTO audit_run (case_id, status, created_at) VALUES (?, 'running', ?)", (case_id, now_iso()))
+
+    def finish_audit_run(self, run_id: int, *, status: str, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0, total_tokens: int = 0, skills: list[str] | None = None, kb_ids: list[str] | None = None, findings_count: int = 0, error: str = "") -> None:
+        self._exec(
+            "UPDATE audit_run SET status = ?, model = ?, prompt_tokens = ?, completion_tokens = ?, total_tokens = ?, skills_json = ?, kb_ids_json = ?, findings_count = ?, error_message = ?, finished_at = ? WHERE id = ?",
+            (status, model, prompt_tokens, completion_tokens, total_tokens, json.dumps(skills or [], ensure_ascii=False), json.dumps(kb_ids or [], ensure_ascii=False), findings_count, error or None, now_iso(), run_id),
+        )
+
+    def last_audit_run(self, case_id: int) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM audit_run WHERE case_id = ? ORDER BY id DESC LIMIT 1", (case_id,))
+        if row:
+            for key in ("skills_json", "kb_ids_json"):
+                try:
+                    row[key] = json.loads(row.get(key) or "[]")
+                except ValueError:
+                    row[key] = []
+        return row
+
+    def replace_findings(self, case_id: int, run_id: int, findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """整表替换问题（仅用于显式重置/测试）；智能审核重跑请用 merge_findings。"""
+        now = now_iso()
+        with self._lock:
+            self.conn.execute("DELETE FROM finding WHERE case_id = ?", (case_id,))
+            for f in findings:
+                self.conn.execute(
+                    "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (
+                        case_id,
+                        run_id,
+                        f.get("severity") or "提示",
+                        f.get("category") or "其他",
+                        f.get("title") or "",
+                        f.get("document_id"),
+                        f.get("document_title") or "",
+                        f.get("page") or f.get("page_index"),
+                        f.get("evidence") or "",
+                        f.get("reason") or "",
+                        f.get("suggestion") or "",
+                        f.get("rule_ref") or "",
+                        1 if f.get("evidence_verified") else 0,
+                        "pending",
+                        now,
+                    ),
+                )
+            self.conn.commit()
+        return self.list_findings(case_id)
+
+    @staticmethod
+    def _finding_doc_key(finding: dict[str, Any]) -> tuple[str, str]:
+        doc_id = finding.get("document_id")
+        if doc_id not in (None, ""):
+            return ("id", str(doc_id))
+        return ("cross", "")
+
+    @staticmethod
+    def _finding_match_score(existing: dict[str, Any], incoming: dict[str, Any]) -> float:
+        """返回已有问题与本次模型问题的匹配分数；0 表示不是同一问题。"""
+        from difflib import SequenceMatcher
+
+        old_title = _norm_finding_text(existing.get("title"))
+        new_title = _norm_finding_text(incoming.get("title"))
+        old_evidence = _norm_finding_text(existing.get("evidence"))
+        new_evidence = _norm_finding_text(incoming.get("evidence"))
+        same_doc = V8Store._finding_doc_key(existing) == V8Store._finding_doc_key(incoming)
+        same_category = str(existing.get("category") or "") == str(incoming.get("category") or "")
+        title_equal = bool(new_title) and old_title == new_title
+        evidence_equal = bool(new_evidence) and old_evidence == new_evidence
+        if title_equal and (same_doc or evidence_equal):
+            return 1.0
+        if same_doc and evidence_equal:
+            return 0.98
+        if same_doc and old_evidence and new_evidence:
+            # 模型有时引用原始页文本、有时引用摘要包行（带日期/页码前缀），用包含关系兜底匹配同一证据
+            shorter, longer = sorted((old_evidence, new_evidence), key=len)
+            if len(shorter) >= 8 and shorter in longer:
+                return 0.92
+        if not (old_title and new_title):
+            return 0.0
+        title_ratio = SequenceMatcher(None, old_title, new_title).ratio()
+        evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio() if old_evidence and new_evidence else 0.0
+        if same_doc and same_category and title_ratio >= 0.8:
+            return title_ratio
+        if same_doc and same_category and evidence_ratio >= 0.8:
+            return evidence_ratio
+        if same_doc and title_ratio >= 0.72 and evidence_ratio >= 0.7:
+            return min(title_ratio, evidence_ratio)
+        return 0.0
+
+    def merge_findings(self, case_id: int, run_id: int, findings: list[dict[str, Any]]) -> dict[str, Any]:
+        """把本次审核结果合并进已有问题：命中则更新并保留人工状态，未命中旧问题保留，新问题追加。"""
+        now = now_iso()
+        added = 0
+        matched = 0
+        with self._lock:
+            existing = self._rows("SELECT * FROM finding WHERE case_id = ? ORDER BY id", (case_id,))
+            used: set[int] = set()
+            for f in findings:
+                severity = f.get("severity") or "提示"
+                category = f.get("category") or "其他"
+                title = f.get("title") or ""
+                doc_id = f.get("document_id")
+                doc_title = f.get("document_title") or ("跨文书" if not doc_id else "")
+                page = f.get("page") if f.get("page") is not None else f.get("page_index")
+                evidence = f.get("evidence") or ""
+                reason = f.get("reason") or ""
+                suggestion = f.get("suggestion") or ""
+                rule_ref = f.get("rule_ref") or ""
+                verified = 1 if f.get("evidence_verified") else 0
+                best_row: dict[str, Any] | None = None
+                best_score = 0.0
+                for row in existing:
+                    if int(row["id"]) in used:
+                        continue
+                    score = self._finding_match_score(row, f)
+                    if score > best_score:
+                        best_score = score
+                        best_row = row
+                if best_row is not None:
+                    used.add(int(best_row["id"]))
+                    matched += 1
+                    self.conn.execute(
+                        "UPDATE finding SET run_id = ?, severity = ?, category = ?, title = ?, document_id = ?, document_title = ?, page_index = ?, evidence = ?, reason = ?, suggestion = ?, rule_ref = ?, evidence_verified = ? WHERE id = ?",
+                        (run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, int(best_row["id"])),
+                    )
+                else:
+                    added += 1
+                    self.conn.execute(
+                        "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (case_id, run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, "pending", now),
+                    )
+            self.conn.commit()
+            total = len(existing) + added
+        return {
+            "findings": self.list_findings(case_id),
+            "added": added,
+            "matched": matched,
+            "retained": len(existing) - matched,
+            "total": total,
+        }
+
+    def list_findings(self, case_id: int) -> list[dict[str, Any]]:
+        order = "CASE severity WHEN '高' THEN 0 WHEN '中' THEN 1 WHEN '低' THEN 2 ELSE 3 END, id"
+        return self._rows(f"SELECT * FROM finding WHERE case_id = ? ORDER BY {order}", (case_id,))
+
+    def get_finding(self, finding_id: int) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM finding WHERE id = ?", (finding_id,))
+
+    def update_finding_status(self, finding_id: int, status: str) -> None:
+        if status not in ("pending", "accepted", "dismissed"):
+            raise ValueError("无效的问题处理状态")
+        self._exec("UPDATE finding SET status = ? WHERE id = ?", (status, finding_id))
+
+    # ---- 反馈
+    def fb_code(self, feedback_id: int) -> str:
+        return f"FB-{int(feedback_id):04d}"
+
+    def create_feedback(self, data: dict[str, Any]) -> dict[str, Any]:
+        content = str(data.get("content") or "").strip()
+        if not content:
+            raise ValueError("反馈内容不能为空")
+        fid = self._exec(
+            "INSERT INTO feedback (case_id, finding_id, doc_type, feedback_type, content, expected, status, created_at) VALUES (?,?,?,?,?,?,'pending',?)",
+            (
+                data.get("case_id") or None,
+                data.get("finding_id") or None,
+                str(data.get("doc_type") or "").strip() or None,
+                str(data.get("feedback_type") or "其他").strip(),
+                content,
+                str(data.get("expected") or "").strip() or None,
+                now_iso(),
+            ),
+        )
+        fb = self.get_feedback(fid)
+        if fb:
+            self._write_feedback_md(fb)
+        return fb or {}
+
+    def list_feedback(self, status: str | None = None) -> list[dict[str, Any]]:
+        sql = "SELECT f.*, c.case_code FROM feedback f LEFT JOIN case_group c ON c.id = f.case_id"
+        params: tuple[Any, ...] = ()
+        if status:
+            sql += " WHERE f.status = ?"
+            params = (status,)
+        sql += " ORDER BY f.id DESC"
+        rows = self._rows(sql, params)
+        for row in rows:
+            row["code"] = self.fb_code(row["id"])
+        return rows
+
+    def get_feedback(self, feedback_id: int) -> dict[str, Any] | None:
+        row = self._one("SELECT f.*, c.case_code FROM feedback f LEFT JOIN case_group c ON c.id = f.case_id WHERE f.id = ?", (feedback_id,))
+        if row:
+            row["code"] = self.fb_code(row["id"])
+        return row
+
+    def update_feedback(self, feedback_id: int, data: dict[str, Any]) -> dict[str, Any] | None:
+        allowed_keys = ("status", "resolution_target", "resolution_id", "resolution_version", "resolution_note", "resolution_summary", "processed_at")
+        fields = {k: data[k] for k in allowed_keys if k in data}
+        if fields:
+            sets = ", ".join(f"{k} = ?" for k in fields)
+            self._exec(f"UPDATE feedback SET {sets} WHERE id = ?", tuple(fields.values()) + (feedback_id,))
+        fb = self.get_feedback(feedback_id)
+        if fb:
+            self._write_feedback_md(fb)
+        return fb
+
+    def _write_feedback_md(self, fb: dict[str, Any]) -> None:
+        code = self.fb_code(fb["id"]) if isinstance(fb.get("id"), int) else str(fb.get("code") or "")
+        meta = {
+            "id": code,
+            "case_code": fb.get("case_code") or "",
+            "case_id": fb.get("case_id") or "",
+            "finding_id": fb.get("finding_id") or "",
+            "doc_type": fb.get("doc_type") or "",
+            "feedback_type": fb.get("feedback_type") or "",
+            "status": fb.get("status") or "pending",
+            "resolution_target": fb.get("resolution_target") or "",
+            "resolution_id": fb.get("resolution_id") or "",
+            "resolution_version": fb.get("resolution_version") or "",
+            "created_at": fb.get("created_at") or "",
+            "processed_at": fb.get("processed_at") or "",
+        }
+        body = f"## 护士长反馈\n{fb.get('content') or ''}\n\n## 期望结果\n{fb.get('expected') or '（未填写）'}\n"
+        if fb.get("resolution_summary") or fb.get("resolution_note"):
+            body += f"\n## 处理结果\n目标：{fb.get('resolution_target') or ''} {fb.get('resolution_id') or ''} v{fb.get('resolution_version') or ''}\n\n{fb.get('resolution_summary') or ''}\n\n{fb.get('resolution_note') or ''}\n"
+        path = self.paths.feedback_dir / f"{code}.md"
+        path.write_text(dump_markdown(meta, body), encoding="utf-8")
+
+    # ---- 调用日志
+    def create_llm_call(self, *, case_id: int | None, call_type: str, model: str, status: str, started_at: str) -> int:
+        return self._exec(
+            "INSERT INTO llm_call (case_id, call_type, model, status, started_at) VALUES (?,?,?,?,?)",
+            (case_id, call_type, model, status, started_at),
+        )
+
+    def finish_llm_call(self, call_id: int, *, status: str, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0, total_tokens: int = 0, duration_ms: int | None = None, error: str = "", request_path: str = "", finished_at: str = "") -> None:
+        self._exec(
+            "UPDATE llm_call SET status = ?, model = COALESCE(NULLIF(?, ''), model), prompt_tokens = ?, completion_tokens = ?, total_tokens = ?, duration_ms = ?, error_message = ?, request_path = ?, finished_at = ? WHERE id = ?",
+            (status, model, prompt_tokens, completion_tokens, total_tokens, duration_ms, error or None, request_path or None, finished_at or now_iso(), call_id),
+        )
+
+    def list_llm_calls(self, limit: int = 200) -> list[dict[str, Any]]:
+        return self._rows("SELECT * FROM llm_call ORDER BY id DESC LIMIT ?", (max(1, min(1000, int(limit))),))
+
+    def get_llm_call(self, call_id: int) -> dict[str, Any] | None:
+        return self._one("SELECT * FROM llm_call WHERE id = ?", (call_id,))
+
+    def llm_call_detail(self, call_id: int) -> dict[str, Any] | None:
+        row = self.get_llm_call(call_id)
+        if row is None:
+            return None
+        payload: dict[str, Any] = {"prompt": "", "answer": "", "usage": {}}
+        path = row.get("request_path")
+        if path:
+            p = Path(path)
+            if not p.is_absolute():
+                p = self.paths.data_dir / p
+            if p.is_file():
+                try:
+                    data = json.loads(p.read_text(encoding="utf-8"))
+                    if isinstance(data, dict):
+                        payload.update({"prompt": data.get("prompt") or "", "answer": data.get("answer") or "", "usage": data.get("usage") or {}})
+                except (OSError, ValueError):
+                    pass
+        return {"call": row, "transcript": payload}

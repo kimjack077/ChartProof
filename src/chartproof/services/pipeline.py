@@ -204,7 +204,8 @@ class Proofreader:
             self.repo.update("document_page", page["id"], row)
             lines_by_page[page["page_index"]] = lines
             if progress:
-                progress.report((k + 1) / max(1, len(outputs)), f"识别第 {k + 1}/{len(outputs)} 页（{document['title']}）")
+                stage = "文本层直接提取" if out.is_text_pdf else "OCR 识别"
+                progress.report((k + 1) / max(1, len(outputs)), f"{stage} 第 {k + 1}/{len(outputs)} 页（{document['title']}）")
         return lines_by_page
 
     def _recognize_photos(self, document: dict[str, Any], progress: ProgressFn | None) -> dict[int, Line]:
@@ -726,6 +727,9 @@ class Proofreader:
         engine = self.ledger.make_engine(page_image_fn=self.page_image)
         results = engine.run_case(self.ledger.rules(), case_context)
         runs, issues, reviews = self._persist_rule_results(results, markers, batch_id, operator)
+        if only_document is None and self.ai.enabled:
+            self._cancel_and_report(progress, check_cancel, 0.85, "大模型跨文书语义审核中（输出会实时显示）…")
+        ai_rag_reviews = self._ai_case_rag_audit(case_id, operator) if only_document is None else 0
         self._cancel_and_report(progress, check_cancel, 0.9, "计算结论…")
         summaries = self._conclude(case_id)
         if only_document is None:
@@ -733,7 +737,92 @@ class Proofreader:
         elapsed = round(time.perf_counter() - started, 1)
         if progress:
             progress.report(1.0, f"校对完成（{elapsed:.0f} 秒）")
-        return {"batch_id": batch_id, "rules_run": runs, "issues": issues, "reviews": reviews, "elapsed": elapsed, "documents": summaries}
+        return {"batch_id": batch_id, "rules_run": runs, "issues": issues, "reviews": reviews + ai_rag_reviews, "elapsed": elapsed, "documents": summaries}
+
+    def _ai_case_rag_audit(self, case_id: int, operator: Operator | None) -> int:
+        """整组跨文书 + 本地评价标准 RAG 语义审核（默认关闭，仅 llm.enabled=True 时执行）。"""
+        if not self.ai.enabled:
+            return 0
+        from chartproof.services.ai import AiError
+        from chartproof.services.kb_rag import KbRagService
+        from chartproof.services.timeline import DocPacket, build_case_digest
+
+        docs = self.repo.list("document", "case_id = ? AND is_void = 0", (case_id,))
+        if not docs:
+            return 0
+        packets: list[DocPacket] = []
+        doc_id_by_code: dict[str, int] = {}
+        doc_codes: list[str] = []
+        for doc in docs:
+            code = self._doc_type_code(doc["id"]) or "UNKNOWN"
+            doc_id_by_code.setdefault(code, doc["id"])
+            doc_codes.append(code)
+            page_rows = self._page_rows(doc["id"])
+            pages: list[tuple[int, str]] = []
+            for p in page_rows:
+                blocks = self.repo.list("ocr_block", "page_id = ?", (p["id"],), order="block_index")
+                page_txt = "\n".join(str(b.get("text") or "") for b in blocks if b.get("text"))
+                pages.append((int(p["page_index"]), page_txt))
+            packets.append(DocPacket(doc_code=code, title=str(doc.get("title") or code), pages=pages))
+
+        digest = build_case_digest(packets)
+        kb = KbRagService()
+        std_rows = self.repo.list("quality_standard", "enabled = 1", ())
+        if std_rows:
+            kb.load_from_quality_standard_rows(std_rows)
+        chunks = kb.retrieve(
+            query_text=digest.to_prompt_text(max_timeline_lines=40),
+            doc_types=doc_codes,
+            event_tags=digest.detected_events,
+            top_k=12,
+        )
+        case = self.repo.get("case_group", case_id) or {}
+        identities = [
+            {"patient_name": r.get("patient_name"), "inpatient_no": r.get("inpatient_no"), "bed_no": r.get("bed_no")}
+            for r in self.repo.list("case_identity", "case_id = ?", (case_id,))
+        ]
+        identities.append({"patient_name": case.get("patient_name"), "inpatient_no": case.get("inpatient_no"), "bed_no": case.get("bed_no")})
+        try:
+            res = self.ai.semantic_audit_case(
+                digest,
+                chunks,
+                identities=identities,
+                staff_names=[str(r.get("name") or "") for r in self.repo.list("staff", "enabled = 1")],
+                admission_date=case.get("admission_date"),
+                case_id=case_id,
+                operator=operator,
+            )
+        except AiError as exc:
+            import logging
+
+            logging.getLogger(__name__).warning("AI 跨文书语义审核调用失败：%s", exc)
+            return 0
+        made = 0
+        for idx, f in enumerate(res.get("findings") or [], start=1):
+            evs = f.get("evidences") or []
+            primary_doc_id = doc_id_by_code.get(evs[0]["doc_code"]) if evs else doc_id_by_code.get(doc_codes[0])
+            primary_page_id = self._page_id(primary_doc_id, evs[0]["page"]) if (evs and primary_doc_id) else None
+            ev_text = " | ".join(f"[{e['doc_code']} P{e['page']}] {e['quote']}" for e in evs)[:400]
+            rule_ref = f.get("rule_ref") or {}
+            self.repo.insert(
+                "review_item",
+                {
+                    "case_id": case_id,
+                    "document_id": primary_doc_id,
+                    "page_id": primary_page_id,
+                    "rule_no": rule_ref.get("chunk_id") or None,
+                    "source": "ai",
+                    "reason_type": "AI 语义审核提示",
+                    "evidence_text": ev_text or None,
+                    "description": f"AI 跨文书审核（{f.get('severity', '提示')}，{rule_ref.get('chunk_id', '')}）：{f.get('reason', '')}"[:400],
+                    "suggested_action": (f.get("suggestion") or "AI 仅供参考，请人工核实")[:300],
+                    "status": PENDING,
+                    "ai_call_id": res.get("call_id"),
+                    "loc_key": f"ai_rag:{case_id}:{rule_ref.get('chunk_id', 'x')}:{idx}",
+                },
+            )
+            made += 1
+        return made
 
     def _suggest_expected(self, case_id: int) -> None:
         """整组校对后按病例概况补应有文书建议（已有确认记录的不动）。"""

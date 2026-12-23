@@ -1,0 +1,740 @@
+"""V8 本地 Web 服务（标准库 ThreadingHTTPServer，原生前端）。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import mimetypes
+import os
+import re
+import threading
+import traceback
+import urllib.parse
+import webbrowser
+from email.parser import BytesParser
+from email.policy import default as email_policy
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+from typing import Any
+
+from .audit import (
+    apply_feedback_draft,
+    auto_import_pdf,
+    ensure_page_image,
+    generate_feedback_draft,
+    import_pdf_bytes,
+    run_audit,
+)
+from .config import ROOT, V8Paths, load_llm_defaults, load_settings
+from .llm import CALL_TYPE_LABELS, LlmClient, LlmError
+from .log import log_error, log_warning, recent_log_lines
+from .store import DOC_TYPE_NAMES, DOC_TYPES, V8Store
+
+STATIC_DIR = Path(__file__).resolve().parent / "static"
+ASSETS_DIR = ROOT / "src" / "chartproof" / "assets"
+HOST = "127.0.0.1"
+DEFAULT_PORT = 8770
+MAX_JSON_BYTES = 4 * 1024 * 1024
+MAX_UPLOAD_BYTES = 500 * 1024 * 1024
+
+
+class ApiError(Exception):
+    def __init__(self, status: int, message: str):
+        super().__init__(message)
+        self.status = status
+        self.message = message
+
+
+def json_response(data: Any, status: int = 200) -> tuple[int, bytes, str, dict[str, str]]:
+    body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
+    return status, body, "application/json; charset=utf-8", {"Cache-Control": "no-store"}
+
+
+def _jsonable(value: Any) -> Any:
+    if isinstance(value, dict):
+        return {str(k): _jsonable(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_jsonable(v) for v in value]
+    if isinstance(value, Path):
+        return str(value)
+    return value
+
+
+def _int(value: Any, default: int | None = None) -> int | None:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return default
+
+
+class V8App:
+    def __init__(self, paths: V8Paths):
+        self.paths = paths
+        self.store = V8Store(paths)
+        self.client = LlmClient(paths, self.store)
+        self.lock = threading.RLock()
+
+    def close(self) -> None:
+        try:
+            self.store.close()
+        except Exception:  # noqa: BLE001
+            pass
+
+    # ------------------------------------------------------------------ 分发
+    def handle(self, method: str, path: str, query: dict[str, str], req: "RequestHandler") -> tuple[int, bytes, str, dict[str, str]]:
+        try:
+            if method == "GET":
+                return self._get(path, query)
+            if method == "POST":
+                return self._post(path, query, req)
+            if method == "PUT":
+                return self._put(path, query, req)
+            if method == "PATCH":
+                return self._patch(path, query, req)
+            if method == "DELETE":
+                return self._delete(path, query)
+            raise ApiError(405, "不支持的请求方法")
+        except ApiError as exc:
+            log_warning(self.paths, f"API {method} {path} -> {exc.status}: {exc.message}")
+            return json_response({"ok": False, "error": exc.message}, exc.status)
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            log_error(self.paths, f"API {method} {path} 未处理异常", exc)
+            return json_response({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+
+    # ------------------------------------------------------------------ 静态
+    @staticmethod
+    def _static(name: str) -> tuple[int, bytes, str, dict[str, str]]:
+        target = (STATIC_DIR / name).resolve()
+        if not target.is_relative_to(STATIC_DIR.resolve()) or not target.is_file():
+            raise ApiError(404, "文件不存在")
+        ctype = mimetypes.guess_type(str(target))[0] or "application/octet-stream"
+        if ctype.startswith("text/") or ctype in ("application/javascript", "application/json"):
+            ctype += "; charset=utf-8"
+        return 200, target.read_bytes(), ctype, {"Cache-Control": "no-cache"}
+
+    # ------------------------------------------------------------------ GET
+    def _get(self, path: str, query: dict[str, str]) -> tuple[int, bytes, str, dict[str, str]]:
+        app = self
+        if path in ("/", "/index.html"):
+            return self._static("index.html")
+        if path.startswith("/static/"):
+            name = path.removeprefix("/static/")
+            if not re.fullmatch(r"[A-Za-z0-9_.-]+", name):
+                raise ApiError(404, "文件不存在")
+            return self._static(name)
+        if path == "/assets/logo.png":
+            logo = ASSETS_DIR / "chartproof.png"
+            if logo.is_file():
+                return 200, logo.read_bytes(), "image/png", {"Cache-Control": "public, max-age=3600"}
+            raise ApiError(404, "图标不存在")
+        if path == "/api/health":
+            return json_response({"ok": True, "service": "chartproof-v8", "version": "0.1.0-v8"})
+        if path == "/api/overview":
+            cases = self.store.list_cases()
+            feedback = self.store.list_feedback()
+            calls = self.store.list_llm_calls(limit=1000)
+            summary = self.client.usage_summary(calls)
+            return json_response(
+                {
+                    "ok": True,
+                    "data_dir": str(self.paths.data_dir),
+                    "cases": len(cases),
+                    "documents": sum(int(c.get("documents") or 0) for c in cases),
+                    "findings_pending": sum(int(c.get("findings_pending") or 0) for c in cases),
+                    "findings_total": sum(int(c.get("findings_total") or 0) for c in cases),
+                    "feedback_pending": sum(1 for f in feedback if f.get("status") == "pending"),
+                    "feedback_total": len(feedback),
+                    "skills": len(self.store.skills.list()),
+                    "knowledge": len(self.store.knowledge.list()),
+                    "llm_enabled": self.client.enabled,
+                    "llm_status": self.client.status(),
+                    "total_tokens": summary["total_tokens"],
+                    "doc_types": [{"code": code, "name": name} for code, name in DOC_TYPES],
+                }
+            )
+        if path == "/api/cases":
+            return json_response({"cases": self.store.list_cases()})
+        m = re.fullmatch(r"/api/cases/(\d+)", path)
+        if m:
+            case_id = _int(m.group(1), 0) or 0
+            case = self.store.get_case(case_id)
+            if case is None:
+                raise ApiError(404, "病例不存在")
+            return json_response(
+                {
+                    "case": case,
+                    "documents": self.store.list_documents(case_id),
+                    "findings": self.store.list_findings(case_id),
+                    "last_audit": self.store.last_audit_run(case_id),
+                }
+            )
+        m = re.fullmatch(r"/api/documents/(\d+)", path)
+        if m:
+            doc_id = _int(m.group(1), 0) or 0
+            doc = self.store.get_document(doc_id)
+            if doc is None:
+                raise ApiError(404, "文书不存在")
+            pages = self.store.list_pages(doc_id, include_blocks=False)
+            return json_response({"document": doc, "pages": pages})
+        m = re.fullmatch(r"/api/documents/(\d+)/pages/(\d+)", path)
+        if m:
+            doc_id, page_index = _int(m.group(1), 0) or 0, _int(m.group(2), 1) or 1
+            page = self.store.get_page(doc_id, page_index)
+            if page is None:
+                raise ApiError(404, "页面不存在")
+            doc = self.store.get_document(doc_id) or {}
+            return json_response({"document": doc, "page": page})
+        m = re.fullmatch(r"/api/documents/(\d+)/pages/(\d+)/image", path)
+        if m:
+            doc_id, page_index = _int(m.group(1), 0) or 0, _int(m.group(2), 1) or 1
+            try:
+                image_path = ensure_page_image(self.paths, self.store, doc_id, page_index)
+            except (KeyError, ValueError) as exc:
+                raise ApiError(404, str(exc)) from exc
+            return 200, image_path.read_bytes(), "image/jpeg", {"Cache-Control": "no-cache"}
+        if path == "/api/skills":
+            items = self.store.skills.list()
+            doc_type = (query.get("doc_type") or "").strip().upper()
+            if doc_type:
+                items = [s for s in items if "*" in s.get("doc_types", []) or doc_type in [str(x).upper() for x in s.get("doc_types", [])]]
+            return json_response({"skills": items})
+        m = re.fullmatch(r"/api/skills/([^/]+)", path)
+        if m:
+            entry = self.store.skills.get(urllib.parse.unquote(m.group(1)))
+            if entry is None:
+                raise ApiError(404, "技能不存在")
+            return json_response({"skill": entry, "versions": self.store.skills.versions(entry["id"])})
+        m = re.fullmatch(r"/api/skills/([^/]+)/versions", path)
+        if m:
+            entry_id = urllib.parse.unquote(m.group(1))
+            return json_response({"versions": self.store.skills.versions(entry_id)})
+        if path == "/api/kb":
+            items = self.store.knowledge.list()
+            keyword = (query.get("keyword") or "").strip().lower()
+            doc_type = (query.get("doc_type") or "").strip().upper()
+            out = []
+            for item in items:
+                if doc_type and not ("*" in item.get("doc_types", []) or doc_type in [str(x).upper() for x in item.get("doc_types", [])]):
+                    continue
+                if keyword and keyword not in (item["id"] + " " + item["title"] + " " + item["category"] + " " + item["body"]).lower():
+                    continue
+                out.append(item)
+            return json_response({"knowledge": out, "total": len(items)})
+        m = re.fullmatch(r"/api/kb/([^/]+)", path)
+        if m:
+            entry = self.store.knowledge.get(urllib.parse.unquote(m.group(1)))
+            if entry is None:
+                raise ApiError(404, "知识条目不存在")
+            return json_response({"entry": entry, "versions": self.store.knowledge.versions(entry["id"])})
+        m = re.fullmatch(r"/api/kb/([^/]+)/versions", path)
+        if m:
+            entry_id = urllib.parse.unquote(m.group(1))
+            return json_response({"versions": self.store.knowledge.versions(entry_id)})
+        if path == "/api/feedback":
+            status = (query.get("status") or "").strip() or None
+            items = self.store.list_feedback(status=status)
+            for item in items:
+                if item.get("finding_id"):
+                    f = self.store.get_finding(int(item["finding_id"]))
+                    if f:
+                        item["finding_title"] = f.get("title")
+                        item["finding_reason"] = f.get("reason")
+                        item["finding_evidence"] = f.get("evidence")
+                item["doc_type_name"] = DOC_TYPE_NAMES.get(str(item.get("doc_type") or ""), str(item.get("doc_type") or ""))
+            return json_response({"feedback": items})
+        if path == "/api/live":
+            snap = self.client.live_snapshot()
+            return json_response({"ok": True, **snap})
+        if path == "/api/settings":
+            settings = load_settings(self.paths)
+            providers = self.client.providers()
+            return json_response(
+                {
+                    "settings": settings,
+                    "status": self.client.status(),
+                    "providers": [
+                        {"key": p["key"], "name": p["name"], "model": p["model"], "has_key": bool(p.get("api_key"))}
+                        for p in providers
+                    ],
+                    "all_provider_configs": [
+                        {"key": str(p.get("key") or ""), "name": str(p.get("name") or ""), "model": str(p.get("model") or "")}
+                        for p in load_llm_defaults(self.paths)
+                    ],
+                    "data_dir": str(self.paths.data_dir),
+                    "doc_types": [{"code": code, "name": name} for code, name in DOC_TYPES],
+                    "call_type_labels": CALL_TYPE_LABELS,
+                }
+            )
+        if path == "/api/llm/calls":
+            limit = max(1, min(1000, _int(query.get("limit"), 500) or 500))
+            rows = self.store.list_llm_calls(limit=limit)
+            for row in rows:
+                row["type_label"] = CALL_TYPE_LABELS.get(str(row.get("call_type") or ""), str(row.get("call_type") or ""))
+                if row.get("case_id"):
+                    case = self.store.get_case(int(row["case_id"]))
+                    row["case_code"] = (case or {}).get("case_code") or ""
+            return json_response({"calls": rows, "summary": self.client.usage_summary(rows), "status": self.client.status(), "llm_enabled": self.client.enabled})
+        if path == "/api/logs":
+            lines = max(1, min(1000, _int(query.get("lines"), 200) or 200))
+            return json_response({"lines": recent_log_lines(self.paths, lines), "path": str(self.paths.logs_dir / "v8.log")})
+        m = re.fullmatch(r"/api/llm/calls/(\d+)", path)
+        if m:
+            detail = self.store.llm_call_detail(_int(m.group(1), 0) or 0)
+            if detail is None:
+                raise ApiError(404, "调用记录不存在")
+            call = detail["call"]
+            call["type_label"] = CALL_TYPE_LABELS.get(str(call.get("call_type") or ""), str(call.get("call_type") or ""))
+            return json_response(detail)
+        raise ApiError(404, "接口不存在")
+
+    # ------------------------------------------------------------------ 写操作公共
+    def _read_upload(self, req: "RequestHandler") -> tuple[dict[str, str], list[tuple[str, bytes]]]:
+        content_type = req.headers.get("Content-Type") or ""
+        if "multipart/form-data" not in content_type:
+            raise ApiError(400, "上传请求必须是 multipart/form-data")
+        body = req.read_body(MAX_UPLOAD_BYTES)
+        header = f"Content-Type: {content_type}\r\nMIME-Version: 1.0\r\n\r\n".encode("utf-8", errors="replace")
+        try:
+            message = BytesParser(policy=email_policy).parsebytes(header + body)
+        except Exception as exc:  # noqa: BLE001
+            raise ApiError(400, "上传内容无法解析") from exc
+        if not message.is_multipart():
+            raise ApiError(400, "上传内容无法解析")
+        fields: dict[str, str] = {}
+        files: list[tuple[str, bytes]] = []
+        for part in message.iter_parts():
+            name = part.get_param("name", header="content-disposition")
+            filename = part.get_filename()
+            payload = part.get_payload(decode=True) or b""
+            if filename is not None:
+                files.append((str(filename), payload))
+            elif name:
+                fields[str(name)] = payload.decode(part.get_content_charset() or "utf-8", errors="replace")
+        return fields, files
+
+    # ------------------------------------------------------------------ POST
+    def _post(self, path: str, query: dict[str, str], req: "RequestHandler") -> tuple[int, bytes, str, dict[str, str]]:
+        if path == "/api/import":
+            _fields, files = self._read_upload(req)
+            if not files:
+                raise ApiError(400, "请选择至少一个 PDF 文件")
+            cases_map: dict[int, dict[str, Any]] = {}
+            errors: list[dict[str, str]] = []
+            with self.lock:
+                for filename, payload in files:
+                    try:
+                        result = auto_import_pdf(self.paths, self.store, filename, payload)
+                    except Exception as exc:  # noqa: BLE001
+                        log_warning(self.paths, f"导入 PDF 失败 {filename}: {type(exc).__name__}: {exc}")
+                        errors.append({"name": filename, "error": str(exc)})
+                        continue
+                    case = result["case"]
+                    entry = cases_map.setdefault(case["id"], {"case": case, "documents": [], "created_case": bool(result.get("created_case"))})
+                    entry["documents"].append(result["document"])
+                    if result.get("created_case"):
+                        entry["created_case"] = True
+            for entry in cases_map.values():
+                entry["case"] = self.store.get_case(entry["case"]["id"]) or entry["case"]
+            return json_response(
+                {
+                    "ok": bool(cases_map),
+                    "cases": list(cases_map.values()),
+                    "case_ids": list(cases_map.keys()),
+                    "documents": [doc for entry in cases_map.values() for doc in entry["documents"]],
+                    "errors": errors,
+                }
+            )
+        if path == "/api/cases":
+            data = req.read_json()
+            with self.lock:
+                case = self.store.create_case(data)
+            return json_response({"ok": True, "case": case})
+        m = re.fullmatch(r"/api/cases/(\d+)/documents", path)
+        if m:
+            case_id = _int(m.group(1), 0) or 0
+            if self.store.get_case(case_id) is None:
+                raise ApiError(404, "病例不存在")
+            _fields, files = self._read_upload(req)
+            if not files:
+                raise ApiError(400, "请选择至少一个 PDF 文件")
+            docs = []
+            errors = []
+            with self.lock:
+                for filename, payload in files:
+                    try:
+                        docs.append(import_pdf_bytes(self.paths, self.store, case_id, filename, payload))
+                    except Exception as exc:  # noqa: BLE001
+                        errors.append({"name": filename, "error": str(exc)})
+            return json_response({"ok": bool(docs), "documents": docs, "errors": errors})
+        m = re.fullmatch(r"/api/cases/(\d+)/audit", path)
+        if m:
+            case_id = _int(m.group(1), 0) or 0
+            if self.store.get_case(case_id) is None:
+                raise ApiError(404, "病例不存在")
+            with self.lock:
+                try:
+                    result = run_audit(self.paths, self.store, self.client, case_id)
+                except LlmError as exc:
+                    log_error(self.paths, f"智能审核失败 case_id={case_id}", exc)
+                    raise ApiError(502, str(exc)) from exc
+                except ValueError as exc:
+                    log_warning(self.paths, f"智能审核失败 case_id={case_id}: {exc}")
+                    raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, "result": result})
+        if path == "/api/feedback":
+            data = req.read_json()
+            try:
+                with self.lock:
+                    fb = self.store.create_feedback(data)
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, "feedback": fb})
+        m = re.fullmatch(r"/api/feedback/(\d+)/draft", path)
+        if m:
+            fid = _int(m.group(1), 0) or 0
+            if self.store.get_feedback(fid) is None:
+                raise ApiError(404, "反馈不存在")
+            with self.lock:
+                try:
+                    draft = generate_feedback_draft(self.paths, self.store, self.client, fid)
+                except LlmError as exc:
+                    raise ApiError(502, str(exc)) from exc
+                except (ValueError, KeyError) as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, "draft": draft})
+        m = re.fullmatch(r"/api/feedback/(\d+)/apply", path)
+        if m:
+            fid = _int(m.group(1), 0) or 0
+            body = req.read_json()
+            draft = body.get("draft") if isinstance(body.get("draft"), dict) else body
+            with self.lock:
+                try:
+                    result = apply_feedback_draft(self.store, fid, draft)
+                except KeyError as exc:
+                    raise ApiError(404, str(exc)) from exc
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, "result": result})
+        if path == "/api/skills":
+            body = req.read_json()
+            with self.lock:
+                entry = self.store.skills.save(
+                    None,
+                    meta={
+                        "name": str(body.get("name") or "审核技能").strip() or "审核技能",
+                        "doc_types": body.get("doc_types") or ["*"],
+                        "enabled": bool(body.get("enabled", True)),
+                    },
+                    body=str(body.get("body") or ""),
+                )
+            return json_response({"ok": True, "skill": entry})
+        if path == "/api/kb":
+            body = req.read_json()
+            with self.lock:
+                entry = self.store.knowledge.save(
+                    None,
+                    meta={
+                        "title": str(body.get("title") or "知识条目").strip() or "知识条目",
+                        "category": str(body.get("category") or "专科经验").strip() or "专科经验",
+                        "doc_types": body.get("doc_types") or ["*"],
+                        "tags": body.get("tags") or [],
+                        "enabled": bool(body.get("enabled", True)),
+                    },
+                    body=str(body.get("body") or ""),
+                )
+            return json_response({"ok": True, "entry": entry})
+        m = re.fullmatch(r"/api/skills/([^/]+)/restore", path)
+        if m:
+            entry_id = urllib.parse.unquote(m.group(1))
+            body = req.read_json()
+            version = _int(body.get("version"), 0) or 0
+            content = self.store.skills.version_content(entry_id, version)
+            if not content:
+                raise ApiError(404, "版本不存在")
+            from .store import parse_markdown
+
+            meta, md_body = parse_markdown(content["content"], default_id=entry_id)
+            entry = self.store.skills.save(entry_id, meta={"doc_types": meta.get("doc_types") or ["*"], "enabled": True}, body=md_body, note=f"回滚到 v{version}")
+            return json_response({"ok": True, "skill": entry})
+        m = re.fullmatch(r"/api/kb/([^/]+)/restore", path)
+        if m:
+            entry_id = urllib.parse.unquote(m.group(1))
+            body = req.read_json()
+            version = _int(body.get("version"), 0) or 0
+            content = self.store.knowledge.version_content(entry_id, version)
+            if not content:
+                raise ApiError(404, "版本不存在")
+            from .store import parse_markdown
+
+            meta, md_body = parse_markdown(content["content"], default_id=entry_id)
+            entry = self.store.knowledge.save(
+                entry_id,
+                meta={
+                    "title": meta.get("title") or meta.get("name") or entry_id,
+                    "category": meta.get("category") or "专科经验",
+                    "doc_types": meta.get("doc_types") or ["*"],
+                    "tags": meta.get("tags") or [],
+                    "enabled": True,
+                },
+                body=md_body,
+                note=f"回滚到 v{version}",
+            )
+            return json_response({"ok": True, "entry": entry})
+        if path == "/api/settings/test":
+            result = self.client.test_connection()
+            return json_response(result)
+        raise ApiError(404, "接口不存在")
+
+    # ------------------------------------------------------------------ PUT
+    def _put(self, path: str, query: dict[str, str], req: "RequestHandler") -> tuple[int, bytes, str, dict[str, Any]]:
+        return self._update_skill_or_kb(path, req.read_json())
+
+    def _update_skill_or_kb(self, path: str, body: dict[str, Any]) -> tuple[int, bytes, str, dict[str, Any]]:
+        m = re.fullmatch(r"/api/skills/([^/]+)", path)
+        if m:
+            entry_id = urllib.parse.unquote(m.group(1))
+            if self.store.skills.get(entry_id) is None:
+                raise ApiError(404, "技能不存在")
+            with self.lock:
+                entry = self.store.skills.save(
+                    entry_id,
+                    meta={
+                        **({"name": str(body.get("name") or "").strip()} if body.get("name") else {}),
+                        **({"doc_types": body.get("doc_types") or ["*"]} if "doc_types" in body else {}),
+                        **({"enabled": bool(body.get("enabled"))} if "enabled" in body else {}),
+                    },
+                    body=str(body.get("body")) if "body" in body else None,
+                )
+            return json_response({"ok": True, "skill": entry})
+        m = re.fullmatch(r"/api/kb/([^/]+)", path)
+        if m:
+            entry_id = urllib.parse.unquote(m.group(1))
+            if self.store.knowledge.get(entry_id) is None:
+                raise ApiError(404, "知识条目不存在")
+            meta: dict[str, Any] = {}
+            if body.get("title"):
+                meta["title"] = str(body.get("title")).strip()
+            if body.get("category"):
+                meta["category"] = str(body.get("category")).strip()
+            if "doc_types" in body:
+                meta["doc_types"] = body.get("doc_types") or ["*"]
+            if "tags" in body:
+                meta["tags"] = body.get("tags") or []
+            if "enabled" in body:
+                meta["enabled"] = bool(body.get("enabled"))
+            with self.lock:
+                entry = self.store.knowledge.save(entry_id, meta=meta, body=str(body.get("body")) if "body" in body else None)
+            return json_response({"ok": True, "entry": entry})
+        raise ApiError(404, "接口不存在")
+
+    # ------------------------------------------------------------------ PATCH / DELETE
+    def _patch(self, path: str, query: dict[str, str], req: "RequestHandler") -> tuple[int, bytes, str, dict[str, Any]]:
+        if path == "/api/settings":
+            body = req.read_json()
+            try:
+                settings = self.client.update_settings(body)
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, "settings": settings, "status": self.client.status()})
+        m = re.fullmatch(r"/api/cases/(\d+)", path)
+        if m:
+            case_id = _int(m.group(1), 0) or 0
+            with self.lock:
+                self.store.update_case(case_id, req.read_json())
+            return json_response({"ok": True, "case": self.store.get_case(case_id)})
+        m = re.fullmatch(r"/api/documents/(\d+)", path)
+        if m:
+            doc_id = _int(m.group(1), 0) or 0
+            if self.store.get_document(doc_id) is None:
+                raise ApiError(404, "文书不存在")
+            self.store.update_document(doc_id, req.read_json())
+            return json_response({"ok": True, "document": self.store.get_document(doc_id)})
+        m = re.fullmatch(r"/api/findings/(\d+)", path)
+        if m:
+            fid = _int(m.group(1), 0) or 0
+            if self.store.get_finding(fid) is None:
+                raise ApiError(404, "问题不存在")
+            body = req.read_json()
+            try:
+                self.store.update_finding_status(fid, str(body.get("status") or "pending"))
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, "finding": self.store.get_finding(fid)})
+        m = re.fullmatch(r"/api/feedback/(\d+)", path)
+        if m:
+            fid = _int(m.group(1), 0) or 0
+            if self.store.get_feedback(fid) is None:
+                raise ApiError(404, "反馈不存在")
+            body = req.read_json()
+            changes: dict[str, Any] = {}
+            if body.get("status"):
+                changes["status"] = str(body.get("status"))
+            if body.get("resolution_note") is not None:
+                changes["resolution_note"] = str(body.get("resolution_note") or "")
+            if body.get("status") in ("processed", "dismissed"):
+                from chartproof.util import now_iso
+
+                changes["processed_at"] = now_iso()
+            fb = self.store.update_feedback(fid, changes)
+            return json_response({"ok": True, "feedback": fb})
+        raise ApiError(404, "接口不存在")
+
+    def _delete(self, path: str, query: dict[str, str]) -> tuple[int, bytes, str, dict[str, Any]]:
+        m = re.fullmatch(r"/api/cases/(\d+)", path)
+        if m:
+            case_id = _int(m.group(1), 0) or 0
+            with self.lock:
+                self.store.delete_case(case_id)
+            return json_response({"ok": True})
+        m = re.fullmatch(r"/api/documents/(\d+)", path)
+        if m:
+            doc_id = _int(m.group(1), 0) or 0
+            with self.lock:
+                self.store.delete_document(doc_id)
+            return json_response({"ok": True})
+        raise ApiError(404, "接口不存在")
+
+
+class RequestHandler(BaseHTTPRequestHandler):
+    server_version = "ChartProofV8/0.1"
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, fmt: str, *args: Any) -> None:
+        if os.environ.get("CHART_PROOF_V8_DEBUG"):
+            super().log_message(fmt, *args)
+
+    def read_body(self, limit: int) -> bytes:
+        # 每个请求体只读一次并缓存，确保即使接口没有显式读取 body 也会被排空，
+        # 避免 HTTP/1.1 Keep-Alive 连接上残留请求体导致下一个请求出现 501 "Unsupported method"。
+        cached = getattr(self, "_body_cache", None)
+        if cached is None:
+            try:
+                length = int(self.headers.get("Content-Length") or 0)
+            except ValueError:
+                length = 0
+            if length < 0:
+                length = 0
+            if length > MAX_UPLOAD_BYTES:
+                self.close_connection = True
+                raise ApiError(413, "请求体过大")
+            cached = self.rfile.read(length) if length > 0 else b""
+            self._body_cache = cached
+        if len(cached) > limit:
+            raise ApiError(413, "请求体过大")
+        return cached
+
+    def read_json(self) -> dict[str, Any]:
+        body = self.read_body(MAX_JSON_BYTES)
+        if not body:
+            return {}
+        try:
+            data = json.loads(body.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError) as exc:
+            raise ApiError(400, "请求 JSON 格式不正确") from exc
+        if not isinstance(data, dict):
+            raise ApiError(400, "请求内容必须是 JSON 对象")
+        return data
+
+    def _send(self, method: str, status: int, body: bytes, content_type: str, headers: dict[str, str]) -> None:
+        try:
+            self.send_response(status)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("X-Content-Type-Options", "nosniff")
+            for key, value in headers.items():
+                self.send_header(key, value)
+            if self.close_connection:
+                self.send_header("Connection", "close")
+            self.end_headers()
+            if method != "HEAD":
+                self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
+            self.close_connection = True
+
+    def _dispatch(self, method: str) -> None:
+        parsed = urllib.parse.urlsplit(self.path)
+        query = {k: v[0] for k, v in urllib.parse.parse_qs(parsed.query).items()}
+        self._body_cache = None
+        # 先完整读取请求体（缓存），避免任何接口未消费 body 时污染 Keep-Alive 连接
+        try:
+            self.read_body(MAX_UPLOAD_BYTES)
+        except ApiError as exc:
+            status, body, content_type, headers = json_response({"ok": False, "error": exc.message}, exc.status)
+            self._send(method, status, body, content_type, headers)
+            return
+        try:
+            status, body, content_type, headers = self.server.app.handle(method, parsed.path, query, self)  # type: ignore[attr-defined]
+        except Exception as exc:  # noqa: BLE001
+            traceback.print_exc()
+            status, body, content_type, headers = json_response({"ok": False, "error": f"{type(exc).__name__}: {exc}"}, 500)
+        self._send(method, status, body, content_type, headers)
+
+    def do_GET(self) -> None:  # noqa: N802
+        self._dispatch("GET")
+
+    def do_POST(self) -> None:  # noqa: N802
+        self._dispatch("POST")
+
+    def do_PUT(self) -> None:  # noqa: N802
+        self._dispatch("PUT")
+
+    def do_PATCH(self) -> None:  # noqa: N802
+        self._dispatch("PATCH")
+
+    def do_DELETE(self) -> None:  # noqa: N802
+        self._dispatch("DELETE")
+
+
+class V8Server(ThreadingHTTPServer):
+    daemon_threads = True
+    allow_reuse_address = True
+
+    def __init__(self, address: tuple[str, int], app: V8App):
+        self.app = app
+        super().__init__(address, RequestHandler)
+
+
+def create_server(app: V8App, host: str = HOST, port: int = DEFAULT_PORT) -> V8Server:
+    return V8Server((host, port), app)
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(prog="chartproof_v8", description="ChartProof V8 本地 Web 服务（本地知识库 + 大语言模型）")
+    parser.add_argument("--host", default=HOST)
+    parser.add_argument("--port", type=int, default=DEFAULT_PORT)
+    parser.add_argument("--no-browser", action="store_true")
+    parser.add_argument("--data-dir", default=os.environ.get("CHART_PROOF_V8_DATA_DIR", ""))
+    args = parser.parse_args(argv)
+    paths = V8Paths.detect(args.data_dir or None)
+    paths.ensure_dirs()
+    app = V8App(paths)
+    try:
+        server = create_server(app, args.host, args.port)
+    except OSError as exc:
+        print(f"[错误] 无法监听 {args.host}:{args.port}：{exc}", flush=True)
+        app.close()
+        return 3
+    port = int(server.server_address[1])
+    url = f"http://{args.host}:{port}/"
+    print("=" * 60, flush=True)
+    print(" ChartProof V8 · 护理文书智能审核（本地知识库 + 大语言模型）", flush=True)
+    print(f" 访问地址：{url}", flush=True)
+    print(f" 数据目录：{paths.data_dir}", flush=True)
+    print(f" 模型状态：{app.client.status()}", flush=True)
+    print(" 使用期间请保持本窗口开启；按 Ctrl+C 或关闭窗口停止服务。", flush=True)
+    print("=" * 60, flush=True)
+    if not args.no_browser:
+        threading.Timer(0.8, lambda: webbrowser.open(url)).start()
+    try:
+        server.serve_forever(poll_interval=0.2)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+        app.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>护理病例校对审核系统 · 本地网页版</title>
   <link rel="icon" href="/favicon.ico">
-  <link rel="stylesheet" href="/static/app.css">
+  <link rel="stylesheet" href="/static/app.css?v=20261223d">
 </head>
 <body>
   <header class="topbar">
@@ -27,6 +27,7 @@
     <aside class="sidebar">
       <nav class="nav">
         <button class="nav-item active" data-nav="workbench"><span class="nav-ico">▤</span>工作台</button>
+        <button class="nav-item" data-nav="ai"><span class="nav-ico">◈</span>大模型日志</button>
         <button class="nav-item" data-nav="rules"><span class="nav-ico">☰</span>规则台账</button>
         <button class="nav-item" data-nav="templates"><span class="nav-ico">▧</span>模板与字段</button>
         <button class="nav-item" data-nav="settings"><span class="nav-ico">⚙</span>设置与备份</button>
@@ -42,7 +43,15 @@
 
   <div id="toast" class="toast hidden"></div>
   <div id="modalRoot"></div>
-  <div id="busy" class="busy hidden"><div class="busy-card"><div class="spinner"></div><div id="busyText">处理中…</div></div></div>
-  <script src="/static/app.js"></script>
+  <div id="busy" class="busy hidden">
+    <div class="busy-card">
+      <div class="busy-main"><div class="spinner"></div><div id="busyText">处理中…</div></div>
+      <div id="aiLiveBox" class="ai-live hidden">
+        <div id="aiLiveMeta" class="ai-live-meta"></div>
+        <pre id="aiLiveText" class="ai-live-text"></pre>
+      </div>
+    </div>
+  </div>
+  <script src="/static/app.js?v=20261223d"></script>
 </body>
 </html>

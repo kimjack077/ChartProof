@@ -1,8 +1,8 @@
-@echo off
+﻿@echo off
 chcp 65001 >nul
 setlocal
 cd /d "%~dp0"
-title ChartProof 本地网页版
+title ChartProof V8 智能审核（本地知识库 + 大模型）
 
 if defined PYTHONPATH (set "PYTHONPATH=%CD%\src;%PYTHONPATH%") else (set "PYTHONPATH=%CD%\src")
 
@@ -22,10 +22,10 @@ if not defined PY (
   exit /b 1
 )
 
-echo 正在启动 ChartProof 本地网页版，服务就绪后会自动打开默认浏览器...
+echo 正在启动 ChartProof V8 智能审核（本地知识库 + 大语言模型），服务就绪后会自动打开默认浏览器...
 echo 使用期间请不要关闭本窗口；按 Ctrl+C 或直接关闭窗口即停止服务。
 echo.
-%PY% -m chartproof.web %*
+%PY% -m chartproof_v8 %*
 set "CODE=%ERRORLEVEL%"
 if not "%CODE%"=="0" (
   echo.

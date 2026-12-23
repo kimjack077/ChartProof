@@ -30,6 +30,7 @@ DEFAULTS: dict[str, Any] = {
         "dpi_ocr": 200,
         "max_side": 2600,
         "model_paths": {},
+        "verify_text_layer": False,
     },
     "quality": {
         "default_min_confidence": 0.85,
@@ -80,6 +81,7 @@ SETTING_LABELS = {
     "ocr.dpi_ocr": "识别用分辨率（DPI）",
     "ocr.max_side": "照片处理最长边（像素）",
     "ocr.model_paths": "识别模型路径（留空用随包模型）",
+    "ocr.verify_text_layer": "文字层 PDF 首页抽样核对（会额外调用一次 OCR）",
     "quality.default_min_confidence": "字段置信度门槛",
     "quality.page_min_blocks": "每页最少文字块数",
     "quality.page_min_mean_confidence": "每页平均置信度下限",

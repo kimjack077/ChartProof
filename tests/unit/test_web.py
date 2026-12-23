@@ -109,6 +109,56 @@ def test_web_static_pages_and_meta(web, tmp_path):
     assert status == 404
 
 
+def test_web_ai_logs_live_and_llm_settings(web):
+    from chartproof.services.ai import AI_LIVE
+
+    base = web["base"]
+    ctx = web["ctx"]
+    status, payload, _ = _json(base, "/api/ai/live")
+    assert status == 200 and payload["ok"] is True and payload["llm_enabled"] is False
+    assert payload["active"] == [] and "recent" in payload
+
+    # 实时流式状态接口：大模型分析过程中可看到模型名与增量输出
+    AI_LIVE.begin(987654, call_type="semantic_rag", label="测试跨文书语义审核")
+    AI_LIVE.provider(987654, "SenseNova", "sensenova-6.9-flash")
+    AI_LIVE.delta(987654, "正在分析跨文书矛盾")
+    status, payload, _ = _json(base, "/api/ai/live")
+    assert status == 200 and len(payload["active"]) == 1
+    assert payload["active"][0]["text"] == "正在分析跨文书矛盾"
+    assert payload["active"][0]["model"] == "sensenova-6.9-flash"
+    AI_LIVE.finish(987654, status="ok", usage={"prompt_tokens": 5, "completion_tokens": 3, "total_tokens": 8}, text="分析完成")
+    status, payload, _ = _json(base, "/api/ai/live")
+    assert payload["active"] == [] and payload["recent"][0]["usage"]["total_tokens"] == 8
+
+    status, payload, _ = _json(base, "/api/ai/calls")
+    assert status == 200 and payload["summary"]["calls"] == 0 and payload["summary"]["total_tokens"] == 0
+    assert payload["calls"] == [] and "providers" in payload
+
+    status, payload, _ = _json(base, "/api/settings")
+    assert status == 200 and payload["llm"]["enabled"] is False and "providers" in payload["llm"]
+
+    # 离线时测试连接给出明确错误，不发起网络请求
+    status, payload, _ = _json(base, "/api/ai/test", "POST", {})
+    assert status == 200 and payload["ok"] is False and "离线" in payload["error"]
+
+    status, payload, _ = _json(base, "/api/settings", "PATCH", {"llm_enabled": True, "llm_mask": True, "llm_timeout": 120})
+    assert status == 200 and "llm.enabled" in payload["changed"]
+    status, payload, _ = _json(base, "/api/settings")
+    assert payload["llm_enabled"] is True and payload["llm"]["timeout"] == 120
+    assert ctx.settings.get("llm.acknowledged_by")
+    status, body, _ = _http(base, "/")
+    assert "aiLiveBox" in body.decode("utf-8") and "大模型日志" in body.decode("utf-8")
+
+    status, payload, _ = _json(base, "/api/settings", "PATCH", {"llm_enabled": False})
+    assert status == 200
+    status, payload, _ = _json(base, "/api/settings")
+    assert payload["llm_enabled"] is False and ctx.settings.get("llm.enabled_by") == ""
+
+    # 不存在 / 尚未产生的调用详情
+    status, payload, _ = _json(base, "/api/ai/calls/99999")
+    assert status == 404
+
+
 @needs_cn_font
 def test_web_import_proofread_actions_print_export_backup(web, tmp_path):
     base = web["base"]

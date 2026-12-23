@@ -1,6 +1,6 @@
 {
   "format": "chartproof-ledger",
-  "exported_at": "2026-12-22T20:14:20",
+  "exported_at": "2026-12-23T11:36:57",
   "summary": {
     "problem_types": 94,
     "rules": 75,
@@ -21,7 +21,7 @@
     "types_auto": 56,
     "types_pending_confirm": 94,
     "rules_pending_confirm": 75,
-    "tests_total": 361,
+    "tests_total": 360,
     "tests_failed": 0,
     "tests_not_run": 0,
     "rules_without_tests": [],
@@ -6076,7 +6076,7 @@
       },
       "params": {},
       "locator": {},
-      "message": "第{row}行血糖时点缺少：{fields}",
+      "message": "血糖时点缺少：{fields}",
       "suggestion": "补齐各时点血糖；未进食也要记录说明",
       "quality": {
         "min_confidence": null,
@@ -6095,8 +6095,7 @@
         "TC-R-XT-01-hit",
         "TC-R-XT-01-miss",
         "TC-R-XT-01-normal",
-        "TC-R-XT-01-boundary",
-        "TC-R-XT-01-precondition"
+        "TC-R-XT-01-boundary"
       ],
       "preset_version": 1
     },

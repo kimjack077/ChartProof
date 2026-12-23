@@ -1,0 +1,1576 @@
+(function () {
+  "use strict";
+
+  const mainEl = document.getElementById("main");
+  const toastEl = document.getElementById("toast");
+  const modalRoot = document.getElementById("modalRoot");
+  const busyEl = document.getElementById("busy");
+  const busyText = document.getElementById("busyText");
+
+  const DOC_TYPES = [
+    ["TW", "电子体温单"], ["DC", "待产记录"], ["TZ", "生命体征记录单"], ["BZ", "危重护理记录单"],
+    ["XT", "血糖记录单"], ["FM", "分娩记录"], ["CY", "催产引产记录"], ["XSE", "出生记录"],
+    ["HC", "手术安全核查记录"], ["CC", "产程记录"], ["YZ", "医嘱单"], ["HL", "护理记录单"],
+  ];
+  const DOC_NAMES = Object.fromEntries(DOC_TYPES);
+  const SEV_CLASS = { "高": "sev-high", "中": "sev-mid", "低": "sev-low" };
+  const SEV_BADGE = { "高": "badge-danger", "中": "badge-warn", "低": "badge-info" };
+  const FINDING_STATUS = { pending: "待确认", accepted: "已确认问题", dismissed: "已忽略（误报）" };
+  const FB_STATUS = { pending: "待处理", processed: "已处理", dismissed: "已忽略" };
+  const FB_TYPES = ["误报", "漏检", "判定不准", "规则缺失", "其他"];
+
+  const state = {
+    view: "cases",
+    caseId: null,
+    overview: null,
+    cases: [],
+    caseData: null,
+    selectedDocId: null,
+    pageIndex: 1,
+    pageDetail: null,
+    imageStamp: 0,
+    zoom: 100,
+    focusDoc: false,
+    fullscreen: false,
+    highlightFindingId: null,
+    findingFilter: "all",
+    docFindingFilter: "all",
+    feedback: [],
+    feedbackFilter: "",
+    skills: [],
+    kb: [],
+    kbKeyword: "",
+    kbDocType: "",
+    llmCalls: null,
+    settings: null,
+    aiBaselineSeq: 0,
+  };
+  let aiLiveTimer = null;
+
+  // ------------------------------------------------------------------ 工具
+  function esc(v) {
+    return String(v === null || v === undefined ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+  }
+  function fmtTime(v) {
+    if (!v) return "—";
+    return String(v).replace("T", " ").slice(0, 19);
+  }
+  function normalize(s) {
+    return String(s || "").replace(/[\s，。；：、（）()\[\],.;:!?！？"'“”‘’]/g, "");
+  }
+  function toast(msg, type) {
+    toastEl.textContent = msg;
+    toastEl.className = "toast" + (type === "err" ? " err" : "");
+    clearTimeout(toast._timer);
+    toast._timer = setTimeout(() => toastEl.classList.add("hidden"), type === "err" ? 10000 : 4500);
+  }
+  function showErrorModal(title, message) {
+    openModal({
+      title: title || "操作失败",
+      body: `<div class="modal-warn">${esc(String(message || "未知错误"))}</div><div class="muted xs">错误明细已写入数据目录 logs/v8.log，可在“模型日志”页底部查看最近运行日志。</div>`,
+      footer: `<button class="btn btn-primary" data-action="close-modal">知道了</button>`,
+    });
+  }
+  function showBusy(text) {
+    busyText.textContent = text || "处理中…";
+    busyEl.classList.remove("hidden");
+  }
+  function hideBusy() {
+    busyEl.classList.add("hidden");
+  }
+  function badge(text, cls) {
+    return `<span class="badge ${cls || "badge-muted"}">${esc(text)}</span>`;
+  }
+  function docTypeName(code) {
+    return DOC_NAMES[code] || code || "未分类";
+  }
+  function docTypeOptions(selected, includeEmpty) {
+    const opts = includeEmpty ? ['<option value="">（未分类）</option>'] : [];
+    DOC_TYPES.forEach(([code, name]) => {
+      opts.push(`<option value="${code}" ${String(selected || "").toUpperCase() === code ? "selected" : ""}>${esc(name)}（${code}）</option>`);
+    });
+    return opts.join("");
+  }
+
+  async function api(path, options) {
+    const res = await fetch(path, options || {});
+    const ct = res.headers.get("content-type") || "";
+    let data = null;
+    if (ct.includes("application/json")) data = await res.json().catch(() => null);
+    if (!res.ok) throw new Error((data && data.error) || `请求失败（${res.status}）`);
+    return data;
+  }
+  function apiJson(path, method, body) {
+    return api(path, { method: method || "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  }
+
+  // ------------------------------------------------------------------ 弹窗
+  function openModal(opts) {
+    const wide = opts.wide ? " modal-wide" : "";
+    modalRoot.innerHTML = `
+      <div class="modal-mask" data-modal-mask>
+        <div class="modal${wide}" role="dialog" aria-modal="true">
+          <div class="modal-head"><h3>${esc(opts.title)}</h3><button class="modal-close" data-action="close-modal" aria-label="关闭">×</button></div>
+          <div class="modal-body">${opts.body || ""}</div>
+          ${opts.footer ? `<div class="modal-foot">${opts.footer}</div>` : ""}
+        </div>
+      </div>`;
+    const mask = modalRoot.querySelector("[data-modal-mask]");
+    mask.addEventListener("mousedown", (e) => {
+      if (e.target === mask) closeModal();
+    });
+    if (opts.onMount) opts.onMount(mask);
+  }
+  function closeModal() {
+    modalRoot.innerHTML = "";
+  }
+  function confirmDialog(title, messageHtml, okLabel, danger) {
+    return new Promise((resolve) => {
+      openModal({
+        title,
+        body: `<div class="${danger ? "modal-warn" : "modal-note"}">${messageHtml}</div>`,
+        footer: `<button class="btn" id="cfmNo">取消</button><button class="btn ${danger ? "btn-danger" : "btn-primary"}" id="cfmYes">${esc(okLabel || "确定")}</button>`,
+        onMount: (mask) => {
+          mask.querySelector("#cfmNo").addEventListener("click", () => { closeModal(); resolve(false); });
+          mask.querySelector("#cfmYes").addEventListener("click", () => { closeModal(); resolve(true); });
+        },
+      });
+    });
+  }
+
+  // ------------------------------------------------------------------ 大模型实时流
+  function renderAiLive(snapshot) {
+    const box = document.getElementById("aiLiveBox");
+    const meta = document.getElementById("aiLiveMeta");
+    const pre = document.getElementById("aiLiveText");
+    if (!box || !meta || !pre) return;
+    const baseline = state.aiBaselineSeq || 0;
+    const active = (snapshot.active || []).filter((x) => x.seq > baseline);
+    const recent = (snapshot.recent || []).filter((x) => x.seq > baseline);
+    const item = active.length ? active[active.length - 1] : recent[0];
+    if (!item) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    const statusText = item.status === "running" ? "分析中" : item.status === "ok" ? "已完成" : "调用失败";
+    const usage = item.usage || null;
+    const tokenText = usage ? ` ｜ tokens 输入 ${usage.prompt_tokens} / 输出 ${usage.completion_tokens} / 合计 ${usage.total_tokens}` : "";
+    const modelText = `${item.provider ? item.provider + " / " : ""}${item.model || "等待分配模型…"}`;
+    meta.textContent = `大模型${statusText}：${item.label || item.call_type || ""} ｜ 模型 ${modelText}${tokenText}${item.error ? " ｜ " + item.error : ""}`;
+    pre.textContent = item.text || (item.status === "running" ? "已发送请求，等待模型返回…" : "（无输出内容）");
+    pre.scrollTop = pre.scrollHeight;
+  }
+  async function pollAiLive() {
+    try {
+      const snap = await api("/api/live");
+      if (!busyEl.classList.contains("hidden")) renderAiLive(snap);
+    } catch (e) { /* ignore */ }
+  }
+  function startAiLivePolling() {
+    if (aiLiveTimer) return;
+    aiLiveTimer = setInterval(pollAiLive, 500);
+  }
+  function stopAiLivePolling() {
+    if (aiLiveTimer) { clearInterval(aiLiveTimer); aiLiveTimer = null; }
+  }
+  async function withBusy(text, fn) {
+    showBusy(text);
+    await new Promise((r) => setTimeout(r, 40));
+    try {
+      const live = await api("/api/live");
+      state.aiBaselineSeq = live.seq || 0;
+      renderAiLive(live);
+    } catch (e) { state.aiBaselineSeq = 0; }
+    startAiLivePolling();
+    try {
+      return await fn();
+    } finally {
+      stopAiLivePolling();
+      const box = document.getElementById("aiLiveBox");
+      if (box) box.classList.add("hidden");
+      hideBusy();
+    }
+  }
+
+  // ------------------------------------------------------------------ 路由
+  function parseHash() {
+    const raw = location.hash.replace(/^#\/?/, "");
+    const parts = raw.split("/").filter(Boolean);
+    if (parts[0] === "case" && parts[1]) return { view: "case", caseId: parseInt(parts[1], 10) || null };
+    const views = ["cases", "feedback", "skills", "kb", "llm"];
+    return { view: views.includes(parts[0]) ? parts[0] : "cases", caseId: null };
+  }
+  function navigate(hash) {
+    if (location.hash === hash) handleRoute();
+    else location.hash = hash;
+  }
+  async function loadOverview() {
+    state.overview = await api("/api/overview");
+    const mode = document.getElementById("modePill");
+    if (mode) {
+      mode.textContent = state.overview.llm_enabled ? "大模型已开启" : "大模型未开启";
+      mode.className = "pill " + (state.overview.llm_enabled ? "pill-purple" : "pill-ok");
+      mode.title = state.overview.llm_status || "";
+    }
+    const dir = document.getElementById("dataDirTop");
+    if (dir) dir.textContent = state.overview.data_dir || "";
+  }
+  async function handleRoute() {
+    const route = parseHash();
+    const prevView = state.view;
+    const prevCaseId = state.caseId;
+    state.view = route.view;
+    state.caseId = route.caseId;
+    if (route.view !== "case" || route.caseId !== prevCaseId || prevView !== "case") {
+      state.fullscreen = false;
+      state.focusDoc = false;
+      state.zoom = 100;
+      document.body.style.overflow = "";
+      state.findingFilter = "all";
+      state.docFindingFilter = "all";
+    }
+    document.querySelectorAll(".nav-item").forEach((btn) => btn.classList.toggle("active", btn.dataset.nav === (state.view === "case" ? "cases" : state.view)));
+    mainEl.innerHTML = '<div class="loading-block">正在加载…</div>';
+    try {
+      await loadOverview();
+      if (state.view === "cases") {
+        state.cases = (await api("/api/cases")).cases || [];
+        renderCases();
+      } else if (state.view === "case") {
+        await loadCaseData(state.caseId);
+        renderCasePage();
+      } else if (state.view === "feedback") {
+        await loadFeedback();
+        renderFeedback();
+      } else if (state.view === "skills") {
+        state.skills = (await api("/api/skills")).skills || [];
+        renderSkills();
+      } else if (state.view === "kb") {
+        await loadKb();
+        renderKb();
+      } else if (state.view === "llm") {
+        await loadLlmPage();
+        renderLlmPage();
+      }
+    } catch (err) {
+      mainEl.innerHTML = `<div class="error-block"><div style="font-weight:700;margin-bottom:6px;">加载失败</div><div>${esc(err.message)}</div><div style="margin-top:12px;"><button class="btn" data-action="retry-route">重试</button></div></div>`;
+    }
+  }
+
+  // ------------------------------------------------------------------ 数据加载
+  async function loadCaseData(caseId) {
+    const data = await api(`/api/cases/${caseId}`);
+    state.caseData = data;
+    const docs = data.documents || [];
+    const findings = data.findings || [];
+    const docFilterOk = state.docFindingFilter === "all"
+      || (state.docFindingFilter === "cross" && findings.some((f) => !f.document_id))
+      || docs.some((d) => Number(d.id) === Number(state.docFindingFilter));
+    if (!docFilterOk) state.docFindingFilter = "all";
+    if (!state.selectedDocId || !docs.some((d) => d.id === state.selectedDocId)) {
+      state.selectedDocId = docs.length ? docs[0].id : null;
+      state.pageIndex = 1;
+      state.highlightFindingId = null;
+    }
+    if (state.selectedDocId) {
+      const doc = docs.find((d) => d.id === state.selectedDocId);
+      const maxPage = doc ? (doc.page_count || 1) : 1;
+      if (state.pageIndex < 1 || state.pageIndex > maxPage) state.pageIndex = 1;
+      state.pageDetail = await api(`/api/documents/${state.selectedDocId}/pages/${state.pageIndex}`);
+      state.imageStamp = Date.now();
+    } else {
+      state.pageDetail = null;
+    }
+  }
+  async function loadPageDetail(docId, pageIndex) {
+    state.pageDetail = await api(`/api/documents/${docId}/pages/${pageIndex}`);
+    state.selectedDocId = docId;
+    state.pageIndex = pageIndex;
+    state.imageStamp = Date.now();
+  }
+  async function loadFeedback() {
+    const q = state.feedbackFilter ? `?status=${encodeURIComponent(state.feedbackFilter)}` : "";
+    state.feedback = (await api("/api/feedback" + q)).feedback || [];
+  }
+  async function loadKb() {
+    const p = new URLSearchParams();
+    if (state.kbKeyword) p.set("keyword", state.kbKeyword);
+    if (state.kbDocType) p.set("doc_type", state.kbDocType);
+    const data = await api("/api/kb?" + p.toString());
+    state.kb = data.knowledge || [];
+    state.kbTotal = data.total || state.kb.length;
+  }
+  async function loadLlmPage() {
+    const [settings, calls, logs] = await Promise.all([api("/api/settings"), api("/api/llm/calls?limit=500"), api("/api/logs?lines=150")]);
+    state.settings = settings;
+    state.llmCalls = calls;
+    state.logsData = logs;
+  }
+
+  // ------------------------------------------------------------------ 工作台
+  function renderCases() {
+    const o = state.overview || {};
+    const cases = state.cases || [];
+    const rows = cases.map((c) => `
+      <div class="case-card">
+        <div>
+          <div class="case-title">${esc(c.case_code)}　${esc(c.patient_name || "（未填姓名）")}</div>
+          <div class="case-meta">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · ${c.documents || 0} 份文书 · 最后审核 ${esc(fmtTime(c.last_audit_at))}</div>
+          <div class="case-stats" style="margin-top:6px;">
+            ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
+            ${badge(`待确认 ${c.findings_pending || 0}`, (c.findings_pending || 0) ? "badge-warn" : "badge-ok")}
+            ${badge(`已确认 ${c.findings_accepted || 0}`, "badge-info")}
+            ${badge(`已忽略 ${c.findings_dismissed || 0}`, "badge-muted")}
+          </div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary btn-sm" data-action="open-case" data-id="${c.id}">进入审核</button>
+          <button class="btn btn-danger btn-sm" data-action="delete-case" data-id="${c.id}">删除</button>
+        </div>
+      </div>`).join("");
+    mainEl.innerHTML = `
+      <div class="page-head">
+        <div><h1 class="page-title">工作台</h1><div class="page-sub">本地知识库 + 大语言模型：直接导入护理文书 PDF，自动识别患者信息并创建病例，立即开始智能质检。</div></div>
+        <div class="row">
+          <button class="btn" data-action="go-feedback">反馈中心 ${o.feedback_pending ? `<span class="badge badge-warn">${o.feedback_pending} 待处理</span>` : ""}</button>
+          <button class="btn btn-ghost" data-action="new-case">手动新建空白病例</button>
+        </div>
+      </div>
+      <label class="upload-zone" id="uploadZone" for="homePdfUpload">
+        <input id="homePdfUpload" type="file" multiple accept=".pdf,application/pdf" style="display:none">
+        <div class="uz-title">直接拖入护理文书 PDF，或点击这里选择文件开始检查</div>
+        <div class="uz-sub">系统会自动识别 PDF 里的患者姓名、住院号、床号、入院日期，自动建立或归并病例，并立即调用本地知识库 + 大模型质检；识别有误可在病例页点击“编辑患者信息”修改。</div>
+      </label>
+      <div class="stat-grid">
+        <div class="stat-card primary"><div class="stat-num">${o.cases || 0}</div><div class="stat-label">病例数</div></div>
+        <div class="stat-card"><div class="stat-num">${o.documents || 0}</div><div class="stat-label">已上传文书</div></div>
+        <div class="stat-card ${o.findings_pending ? "warn" : ""}"><div class="stat-num">${o.findings_pending || 0}</div><div class="stat-label">待确认问题</div></div>
+        <div class="stat-card ${o.feedback_pending ? "danger" : ""}"><div class="stat-num">${o.feedback_pending || 0}</div><div class="stat-label">待处理反馈</div></div>
+        <div class="stat-card purple"><div class="stat-num">${o.total_tokens || 0}</div><div class="stat-label">累计大模型 tokens</div></div>
+      </div>
+      <div class="card" style="margin-bottom:12px;background:linear-gradient(135deg,#ecfdf5,#f0f9ff);">
+        <div class="row-between">
+          <div>
+            <div style="font-weight:700;margin-bottom:3px;">${esc(o.llm_status || "大模型状态未知")}</div>
+            <div class="muted xs">技能包 ${o.skills || 0} 个 · 知识库 ${o.knowledge || 0} 条 · 越用越懂本科室口径：每次反馈都可生成知识/技能草稿并存入版本历史。</div>
+          </div>
+          <div class="row">
+            <button class="btn btn-sm" data-action="go-skills">查看技能包</button>
+            <button class="btn btn-sm" data-action="go-kb">查看知识库</button>
+            <button class="btn btn-sm" data-action="go-llm">模型与日志</button>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <div class="card-title">病例列表 <span class="muted xs">（${cases.length}）</span></div>
+        ${rows || '<div class="empty-hint">还没有病例。<br>直接在上方拖入或选择 PDF 文件，系统会自动识别患者信息、建立病例并开始智能质检。</div>'}
+      </div>`;
+    bindHomeUpload();
+  }
+
+  function bindHomeUpload() {
+    const zone = document.getElementById("uploadZone");
+    if (!zone) return;
+    ["dragenter", "dragover"].forEach((evt) => zone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.add("drag-over");
+    }));
+    ["dragleave", "drop"].forEach((evt) => zone.addEventListener(evt, (e) => {
+      e.preventDefault();
+      e.stopPropagation();
+      zone.classList.remove("drag-over");
+    }));
+    zone.addEventListener("drop", (e) => {
+      const files = Array.from((e.dataTransfer && e.dataTransfer.files) || []).filter((f) => /\.pdf$/i.test(f.name));
+      if (files.length) importPdfsAndAudit(files);
+      else toast("请拖入 PDF 文件", "err");
+    });
+  }
+
+  function openNewCaseModal() {
+    openModal({
+      title: "新建病例",
+      body: `
+        <div class="modal-note">只需填写患者姓名或住院号（都可留空）；创建后进入病例页上传 PDF 文书。</div>
+        <div class="form-grid">
+          <div class="field"><label>患者姓名</label><input class="input" id="ncName" placeholder="如：测试患者"></div>
+          <div class="field"><label>住院号</label><input class="input" id="ncNo" placeholder="如：1005012"></div>
+          <div class="field"><label>科室</label><input class="input" id="ncDept" placeholder="如：产科"></div>
+          <div class="field"><label>床号</label><input class="input" id="ncBed" placeholder="如：待09"></div>
+          <div class="field"><label>入院日期</label><input class="input" id="ncAdm" type="date"></div>
+        </div>`,
+      footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="ncSubmit">创建病例</button>`,
+      onMount: (mask) => {
+        mask.querySelector("#ncSubmit").addEventListener("click", async () => {
+          try {
+            const data = await apiJson("/api/cases", "POST", {
+              patient_name: mask.querySelector("#ncName").value.trim(),
+              inpatient_no: mask.querySelector("#ncNo").value.trim(),
+              department: mask.querySelector("#ncDept").value.trim(),
+              bed_no: mask.querySelector("#ncBed").value.trim(),
+              admission_date: mask.querySelector("#ncAdm").value.trim(),
+            });
+            closeModal();
+            state.selectedDocId = null;
+            state.highlightFindingId = null;
+            navigate(`#/case/${data.case.id}`);
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
+  // ------------------------------------------------------------------ 病例详情
+  function previewHTML() {
+    const pd = state.pageDetail;
+    if (!pd || !pd.page || !state.caseData) {
+      return `<div class="panel" id="centerPanel"><div class="panel-head"><span>PDF 原文预览</span></div><div class="preview-stage"><div class="preview-empty">还没有文书可预览。<br>点击左侧“＋ 上传 PDF”添加 HIS 导出的护理文书。</div></div></div>`;
+    }
+    const doc = pd.document || {};
+    const page = pd.page || { blocks: [] };
+    const docs = state.caseData.documents || [];
+    const curDoc = docs.find((d) => d.id === doc.id) || doc;
+    const pageCount = curDoc.page_count || 1;
+    const options = [];
+    for (let i = 1; i <= pageCount; i++) options.push(`<option value="${i}" ${i === page.page_index ? "selected" : ""}>第 ${i} 页 / 共 ${pageCount} 页</option>`);
+    const finding = state.highlightFindingId ? (state.caseData.findings || []).find((f) => f.id === state.highlightFindingId) : null;
+    const quote = finding ? normalize(finding.evidence) : "";
+    const blocksHtml = (page.blocks || []).map((b) => {
+      const box = Array.isArray(b.bbox) && b.bbox.length === 4 ? b.bbox.map(Number) : null;
+      if (!box) return "";
+      const lineNorm = normalize(b.text);
+      const hit = quote && lineNorm && lineNorm.length >= 4 && (lineNorm.includes(quote) || quote.includes(lineNorm));
+      const style = `left:${box[0] * 100}%;top:${box[1] * 100}%;width:${Math.max((box[2] - box[0]) * 100, 0.5)}%;height:${Math.max((box[3] - box[1]) * 100, 0.5)}%;`;
+      return `<div class="block-box${hit ? " hit" : ""}" style="${style}" title="${esc(b.text)}"></div>`;
+    }).join("");
+    const pipelineLabel = page.pipeline === "text_pdf" ? "文本层直接提取（无需 OCR）" : "无有效文字层（MVP 暂不 OCR）";
+    const evidenceBar = finding
+      ? `<div class="preview-evidence">${badge(finding.severity || "低", SEV_BADGE[finding.severity] || "badge-muted")} <b>${esc(finding.title || "")}</b>　原文证据：${esc(finding.evidence || "（无原文引用）")}</div>`
+      : `<div class="preview-evidence" style="background:#f8fafc;color:#475467;border-color:var(--border);">点击右侧问题条目可定位并高亮原文证据；也可点“专注看原文”或“全屏查看”放大阅读　·　解析方式：${esc(pipelineLabel)}</div>`;
+    const zoom = Math.max(100, Math.min(250, Number(state.zoom) || 100));
+    const zoomSteps = [100, 125, 150, 175, 200, 250];
+    const zoomIn = zoomSteps.find((z) => z > zoom) || 250;
+    const zoomOut = [...zoomSteps].reverse().find((z) => z < zoom) || 100;
+    return `
+      <div class="panel${state.fullscreen ? " preview-fullscreen" : ""}" id="centerPanel">
+        <div class="panel-head">
+          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(curDoc.doc_type ? `[${curDoc.doc_type}] ` : "")}${esc(curDoc.title || "")}</span>
+          <span class="row" style="gap:6px;">
+            <span class="muted xs" style="font-weight:400;">${esc(curDoc.parse_note || "")}</span>
+            ${badge(pipelineLabel, page.pipeline === "text_pdf" ? "badge-ok" : "badge-warn")}
+          </span>
+        </div>
+        <div class="preview-toolbar">
+          <button class="btn btn-sm" data-action="page-prev" ${page.page_index <= 1 ? "disabled" : ""}>上一页</button>
+          <select class="select inline-input" data-change="page-select" style="min-width:130px;">${options.join("")}</select>
+          <button class="btn btn-sm" data-action="page-next" ${page.page_index >= pageCount ? "disabled" : ""}>下一页</button>
+          <span class="tool-sep"></span>
+          <button class="btn btn-sm" data-action="zoom-out" title="缩小" ${zoom <= 100 ? "disabled" : ""}>−</button>
+          <span class="zoom-label" title="当前缩放">${zoom <= 100 ? "适应宽度" : zoom + "%"}</span>
+          <button class="btn btn-sm" data-action="zoom-in" title="放大看清文字" ${zoom >= 250 ? "disabled" : ""}>＋</button>
+          ${zoom > 100 ? `<button class="btn btn-sm" data-action="zoom-reset" title="恢复适应宽度">还原</button>` : ""}
+          <span class="spacer"></span>
+          <button class="btn btn-sm" data-action="toggle-focus" title="隐藏左右两栏，把空间留给文档">${state.focusDoc ? "退出专注" : "专注看原文"}</button>
+          <button class="btn btn-sm btn-primary" data-action="toggle-fullscreen" title="全屏查看原文">${state.fullscreen ? "退出全屏" : "全屏查看"}</button>
+        </div>
+        <div class="preview-stage${zoom > 100 ? " zoomed" : ""}" id="previewStage">
+          <div class="preview-frame" style="width:${zoom}%;">
+            <img src="/api/documents/${doc.id}/pages/${page.page_index}/image?t=${state.imageStamp || 1}" alt="第 ${page.page_index} 页原图" draggable="false">
+            <div class="overlay">${blocksHtml}</div>
+          </div>
+        </div>
+        ${evidenceBar}
+      </div>`;
+  }
+
+  function findingCardHTML(f, active) {
+    const sev = f.severity || "低";
+    const cls = [SEV_CLASS[sev] || "sev-low", f.status !== "pending" ? "closed" : "", active ? "active" : ""].filter(Boolean).join(" ");
+    const statusBadge = f.status === "accepted" ? "badge-ok" : f.status === "dismissed" ? "badge-muted" : "badge-warn";
+    const isCross = !f.document_id;
+    const docName = isCross ? "跨文书（综合多份文书）" : (f.document_title || "未命名文书");
+    return `
+      <div class="item-card ${cls}" data-action="locate-finding" data-id="${f.id}" data-finding-id="${f.id}">
+        <div class="item-head">
+          ${badge(sev, SEV_BADGE[sev] || "badge-muted")}
+          ${badge(f.category || "其他", "badge-muted")}
+          ${f.evidence_verified ? badge("证据已核验", "badge-ok") : badge("待人工确认", "badge-warn")}
+          <span class="spacer"></span>
+          ${badge(FINDING_STATUS[f.status] || f.status, statusBadge)}
+        </div>
+        <div class="item-title">${esc(f.title || "")}</div>
+        <div class="finding-doc${isCross ? " cross" : ""}" data-finding-doc>
+          <span class="fd-label">所属文书</span>
+          <span class="fd-name">${esc(docName)}</span>
+          ${f.page_index ? `<span class="fd-page">第 ${f.page_index} 页</span>` : ""}
+        </div>
+        <div class="item-text">${esc(f.reason || "")}</div>
+        ${f.evidence ? `<div class="item-quote">${esc(f.evidence)}</div>` : ""}
+        ${f.suggestion ? `<div class="item-text">修改建议：${esc(f.suggestion)}</div>` : ""}
+        ${f.rule_ref ? `<div class="item-meta"><span>依据：${esc(f.rule_ref)}</span></div>` : ""}
+        <div class="item-actions">
+          ${f.status !== "accepted" ? `<button class="btn btn-xs btn-primary" data-action="finding-status" data-id="${f.id}" data-status="accepted">确认问题</button>` : ""}
+          ${f.status !== "dismissed" ? `<button class="btn btn-xs" data-action="finding-status" data-id="${f.id}" data-status="dismissed">误报忽略</button>` : ""}
+          ${f.status !== "pending" ? `<button class="btn btn-xs" data-action="finding-status" data-id="${f.id}" data-status="pending">恢复待确认</button>` : ""}
+          <button class="btn btn-xs" data-action="feedback-finding" data-id="${f.id}">反馈纠偏…</button>
+        </div>
+      </div>`;
+  }
+
+  function matchesDocFilter(f, filter) {
+    if (!filter || filter === "all") return true;
+    if (filter === "cross") return !f.document_id;
+    return Number(f.document_id) === Number(filter);
+  }
+
+  function docFindings(docId) {
+    const all = (state.caseData && state.caseData.findings) || [];
+    return all.filter((f) => Number(f.document_id) === Number(docId));
+  }
+
+  function filteredFindings() {
+    const all = (state.caseData && state.caseData.findings) || [];
+    const docScoped = all.filter((f) => matchesDocFilter(f, state.docFindingFilter));
+    if (state.findingFilter === "all") return docScoped;
+    return docScoped.filter((f) => f.status === state.findingFilter);
+  }
+
+  function auditInfoText() {
+    const data = state.caseData || {};
+    const findings = data.findings || [];
+    const last = data.last_audit;
+    return last && last.status === "ok"
+      ? `最近审核：模型 ${esc(last.model || "—")} ｜ 当前问题 ${findings.length} 条 ｜ tokens ${last.total_tokens || 0} ｜ 使用技能 ${(last.skills_json || []).length} 个 ｜ 知识条款 ${(last.kb_ids_json || []).length} 条`
+      : last && last.status === "failed" ? `最近审核失败：${esc(last.error_message || "未知错误")}` : "尚未审核：点击右上角“开始智能审核”，将按文书技能包 + 本地知识库检索后交给大模型分析。";
+  }
+
+  function findingsHeaderHTML() {
+    const data = state.caseData || {};
+    const docs = data.documents || [];
+    const findings = data.findings || [];
+    const docFilter = state.docFindingFilter || "all";
+    const docScoped = findings.filter((f) => matchesDocFilter(f, docFilter));
+    const crossCount = findings.filter((f) => !f.document_id).length;
+    const options = [
+      `<option value="all" ${docFilter === "all" ? "selected" : ""}>全部文书（${findings.length} 条）</option>`,
+      ...docs.map((d) => `<option value="${d.id}" ${Number(docFilter) === Number(d.id) ? "selected" : ""}>${esc(d.title || "未命名文书")}（${docFindings(d.id).length} 条）</option>`),
+    ];
+    if (crossCount) options.push(`<option value="cross" ${docFilter === "cross" ? "selected" : ""}>跨文书问题（${crossCount} 条）</option>`);
+    const filterButtons = [["all", "全部"], ["pending", "待确认"], ["accepted", "已确认"], ["dismissed", "已忽略"]].map(([key, label]) => {
+      const count = key === "all" ? docScoped.length : docScoped.filter((f) => f.status === key).length;
+      return `<button class="chip ${state.findingFilter === key ? "active" : ""}" data-action="finding-filter" data-filter="${key}">${label} ${count}</button>`;
+    }).join("");
+    let note = "";
+    if (docFilter === "cross") {
+      note = `<div class="doc-filter-note">当前只显示跨文书问题 <button class="linklike" data-action="doc-filter-all">显示全部文书</button></div>`;
+    } else if (docFilter !== "all") {
+      const activeDoc = docs.find((d) => Number(d.id) === Number(docFilter)) || {};
+      note = `<div class="doc-filter-note">当前只显示「${esc(activeDoc.title || "所选文书")}」的问题 <button class="linklike" data-action="doc-filter-all">显示全部文书</button></div>`;
+    }
+    return `
+      <div class="audit-info">${auditInfoText()}</div>
+      <div class="doc-filter-row">
+        <label class="doc-filter-label" for="findingDocFilter">按文书查看</label>
+        <select class="select inline-input doc-filter-select" id="findingDocFilter" data-change="finding-doc-filter">${options.join("")}</select>
+      </div>
+      ${note}
+      <div class="filter-chips">${filterButtons}</div>`;
+  }
+
+  function findingsCountText() {
+    const all = (state.caseData && state.caseData.findings) || [];
+    const shown = filteredFindings().length;
+    const pathFiltered = (state.docFindingFilter && state.docFindingFilter !== "all") || state.findingFilter !== "all";
+    return pathFiltered && shown !== all.length ? `显示 ${shown} / 共 ${all.length}` : String(all.length);
+  }
+
+  function findingsListHTML() {
+    const list = filteredFindings();
+    const emptyHint = state.docFindingFilter !== "all"
+      ? "该文书下没有符合条件的问题。<br>可切换“全部文书”查看全部问题的集合。"
+      : "当前筛选下没有问题。<br>如尚未审核，请点击上方“开始智能审核”。";
+    return list.map((f) => findingCardHTML(f, f.id === state.highlightFindingId)).join("") || `<div class="empty-hint">${emptyHint}</div>`;
+  }
+
+  function renderCasePage() {
+    const data = state.caseData;
+    if (!data) return;
+    if (!state.selectedDocId || !state.pageDetail) {
+      state.fullscreen = false;
+      document.body.style.overflow = "";
+    }
+    const c = data.case;
+    const docs = data.documents || [];
+    const findings = data.findings || [];
+    const last = data.last_audit;
+    const pending = findings.filter((f) => f.status === "pending").length;
+    const docItems = docs.map((d) => {
+      const docCount = docFindings(d.id).length;
+      return `
+      <div class="doc-item ${d.id === state.selectedDocId ? "active" : ""}" data-doc-id="${d.id}">
+        <button class="doc-select-btn" data-action="select-doc" data-id="${d.id}" title="查看该文书原文及对应问题">
+          <div class="doc-title">${esc(d.title || "")}</div>
+          <div class="doc-sub"><span>${d.page_count || 0} 页</span><span class="doc-finding-count">${docCount} 条问题</span></div>
+          <div class="doc-sub"><span>${esc(d.parse_note || "")}</span></div>
+        </button>
+        <div class="doc-type-row">
+          <select class="select inline-input" data-change="doc-type" data-id="${d.id}">${docTypeOptions(d.doc_type, true)}</select>
+          <button class="btn btn-xs btn-ghost" data-action="delete-doc" data-id="${d.id}">删除</button>
+        </div>
+      </div>`;
+    }).join("");
+    mainEl.innerHTML = `
+      <div class="case-head">
+        <div class="row-between">
+          <div>
+            <div class="row" style="gap:6px;">
+              <button class="btn btn-ghost btn-sm" data-action="back-cases">← 病例列表</button>
+              <h1>${esc(c.case_code)}　${esc(c.patient_name || "（未填姓名）")}</h1>
+              ${pending ? badge(`${pending} 条待确认`, "badge-warn") : badge("无待确认问题", "badge-ok")}
+            </div>
+            <div class="muted xs" style="margin-top:3px;">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · 科室 ${esc(c.department || "—")} · 入院日期 ${esc(c.admission_date || "—")}　<span class="linklike" data-action="edit-case-info">识别有误？编辑患者信息</span></div>
+          </div>
+          <div class="row">
+            <button class="btn btn-primary" data-action="audit-case">${last ? "重新智能审核" : "开始智能审核"}</button>
+            <button class="btn" data-action="upload-pdf">＋ 上传 PDF</button>
+            <button class="btn btn-sm" data-action="edit-case-info">编辑患者信息</button>
+            <input id="pdfUpload" type="file" multiple accept=".pdf,application/pdf" style="display:none">
+          </div>
+        </div>
+      </div>
+      <div class="detail-grid${state.focusDoc ? " focus-mode" : ""}">
+        <div class="panel">
+          <div class="panel-head"><span>文书 <span class="count">${docs.length}</span></span></div>
+          <div class="panel-body">
+            <button class="btn btn-sm btn-primary" data-action="upload-pdf" style="width:100%;margin-bottom:8px;">＋ 上传 PDF 文书</button>
+            <div class="doc-list">
+              ${docItems || '<div class="empty-hint">还没有文书。<br>上传 HIS 导出的护理文书 PDF（支持一次多选）。</div>'}
+            </div>
+          </div>
+        </div>
+        ${previewHTML()}
+        <div class="panel">
+          <div class="panel-head"><span>问题清单 <span class="count" id="findingsCountLabel">${findingsCountText()}</span></span><span class="muted xs">定位不跳页</span></div>
+          <div class="findings-header" id="findingsHeader">${findingsHeaderHTML()}</div>
+          <div class="right-body" id="findingsList">${findingsListHTML()}</div>
+        </div>
+      </div>`;
+  }
+
+  function changeZoom(direction) {
+    const steps = [100, 125, 150, 175, 200, 250];
+    const cur = Math.max(100, Math.min(250, Number(state.zoom) || 100));
+    if (direction === "in") state.zoom = steps.find((z) => z > cur) || 250;
+    else if (direction === "out") state.zoom = [...steps].reverse().find((z) => z < cur) || 100;
+    else state.zoom = 100;
+    updatePreviewPanel(false);
+  }
+
+  function toggleFocusDoc() {
+    state.focusDoc = !state.focusDoc;
+    const grid = document.querySelector(".detail-grid");
+    if (grid) grid.classList.toggle("focus-mode", state.focusDoc);
+    updatePreviewPanel(true);
+  }
+
+  function toggleFullscreen(force) {
+    state.fullscreen = typeof force === "boolean" ? force : !state.fullscreen;
+    document.body.style.overflow = state.fullscreen ? "hidden" : "";
+    updatePreviewPanel(false);
+  }
+
+  function updatePreviewPanel(keepStageScroll) {
+    const old = document.getElementById("centerPanel");
+    if (!old) {
+      renderCasePage();
+      return;
+    }
+    const stage = old.querySelector(".preview-stage");
+    const oldScroll = stage ? stage.scrollTop : 0;
+    const holder = document.createElement("div");
+    holder.innerHTML = previewHTML();
+    const fresh = holder.firstElementChild;
+    if (!fresh) return;
+    old.replaceWith(fresh);
+    if (keepStageScroll) {
+      const ns = fresh.querySelector(".preview-stage");
+      if (ns) ns.scrollTop = oldScroll;
+    }
+    document.querySelectorAll(".doc-item").forEach((el) => {
+      el.classList.toggle("active", Number(el.dataset.docId) === Number(state.selectedDocId));
+    });
+  }
+
+  function updateFindingsList(resetScroll) {
+    const header = document.getElementById("findingsHeader");
+    if (header) header.innerHTML = findingsHeaderHTML();
+    const countLabel = document.getElementById("findingsCountLabel");
+    if (countLabel) countLabel.textContent = findingsCountText();
+    const holder = document.getElementById("findingsList");
+    if (holder) {
+      const keep = holder.scrollTop;
+      holder.innerHTML = findingsListHTML();
+      holder.scrollTop = resetScroll ? 0 : keep;
+    }
+  }
+
+  async function selectDocument(docId, pageIndex) {
+    const docs = (state.caseData && state.caseData.documents) || [];
+    const doc = docs.find((d) => d.id === docId);
+    const page = pageIndex || 1;
+    if (!doc) return;
+    state.highlightFindingId = null;
+    state.docFindingFilter = doc.id;
+    await loadPageDetail(docId, page);
+    updatePreviewPanel(false);
+    updateFindingsList(true);
+  }
+
+  async function gotoPage(pageIndex) {
+    if (!state.selectedDocId) return;
+    const docs = (state.caseData && state.caseData.documents) || [];
+    const doc = docs.find((d) => d.id === state.selectedDocId);
+    if (!doc) return;
+    const max = doc.page_count || 1;
+    const target = Math.max(1, Math.min(max, pageIndex));
+    if (target === state.pageIndex) return;
+    state.highlightFindingId = null;
+    await loadPageDetail(state.selectedDocId, target);
+    updatePreviewPanel(false);
+    updateFindingsList(false);
+  }
+
+  async function locateFinding(findingId) {
+    const f = ((state.caseData && state.caseData.findings) || []).find((x) => x.id === findingId);
+    if (!f) return;
+    state.highlightFindingId = f.id;
+    let viewChanged = false;
+    if (f.document_id && f.page_index) {
+      viewChanged = Number(f.document_id) !== Number(state.selectedDocId) || Number(f.page_index) !== Number(state.pageIndex);
+      if (viewChanged) await loadPageDetail(f.document_id, f.page_index);
+    }
+    updatePreviewPanel(!viewChanged);
+    document.querySelectorAll("#findingsList .item-card").forEach((el) => {
+      el.classList.toggle("active", Number(el.dataset.id) === Number(f.id));
+    });
+  }
+
+  async function setFindingStatus(id, status) {
+    try {
+      const res = await apiJson(`/api/findings/${id}`, "PATCH", { status });
+      const findings = (state.caseData && state.caseData.findings) || [];
+      const idx = findings.findIndex((x) => x.id === id);
+      if (idx >= 0 && res.finding) findings[idx] = res.finding;
+      const card = mainEl.querySelector(`.item-card[data-finding-id="${id}"]`);
+      if (card && res.finding) {
+        const holder = document.createElement("div");
+        holder.innerHTML = findingCardHTML(res.finding, Number(res.finding.id) === Number(state.highlightFindingId));
+        if (holder.firstElementChild) card.replaceWith(holder.firstElementChild);
+      }
+      updateFindingsList(false);
+      toast("已更新问题状态");
+    } catch (err) { toast(err.message, "err"); }
+  }
+
+  function openCaseInfoModal() {
+    const c = state.caseData && state.caseData.case;
+    if (!c) return;
+    openModal({
+      title: "编辑患者信息",
+      body: `
+        <div class="modal-note">这些信息由 PDF 自动识别，识别有误可在这里修改。修改后如需按新信息重新质检，请点击“重新智能审核”。</div>
+        <div class="form-grid">
+          <div class="field"><label>患者姓名</label><input class="input" id="ciName" value="${esc(c.patient_name || "")}"></div>
+          <div class="field"><label>住院号</label><input class="input" id="ciNo" value="${esc(c.inpatient_no || "")}"></div>
+          <div class="field"><label>科室</label><input class="input" id="ciDept" value="${esc(c.department || "")}"></div>
+          <div class="field"><label>床号</label><input class="input" id="ciBed" value="${esc(c.bed_no || "")}"></div>
+          <div class="field"><label>入院日期</label><input class="input" id="ciAdm" type="date" value="${esc((c.admission_date || "").slice(0, 10))}"></div>
+        </div>`,
+      footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="ciSave">保存</button>`,
+      onMount: (mask) => {
+        mask.querySelector("#ciSave").addEventListener("click", async () => {
+          try {
+            await apiJson(`/api/cases/${c.id}`, "PATCH", {
+              patient_name: mask.querySelector("#ciName").value.trim(),
+              inpatient_no: mask.querySelector("#ciNo").value.trim(),
+              department: mask.querySelector("#ciDept").value.trim(),
+              bed_no: mask.querySelector("#ciBed").value.trim(),
+              admission_date: mask.querySelector("#ciAdm").value.trim(),
+            });
+            closeModal();
+            toast("患者信息已保存");
+            await loadCaseData(state.caseId);
+            renderCasePage();
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
+  async function importPdfsAndAudit(files) {
+    if (!files || !files.length) return;
+    const fd = new FormData();
+    Array.from(files).forEach((f) => fd.append("files", f, f.name));
+    try {
+      const res = await withBusy("正在解析 PDF、自动识别患者信息并建立病例，随后调用大模型质检（实时输出见下方）…", async () => {
+        const resp = await fetch("/api/import", { method: "POST", body: fd });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || (data && data.ok === false)) throw new Error((data && data.error) || "导入失败");
+        const auditErrors = [];
+        for (const cid of data.case_ids || []) {
+          try {
+            await apiJson(`/api/cases/${cid}/audit`, "POST", {});
+          } catch (err) {
+            auditErrors.push(err.message);
+          }
+        }
+        return { data, auditErrors };
+      });
+      const data = res.data;
+      const errs = data.errors || [];
+      if (data.cases && data.cases.length) {
+        const docCount = data.cases.reduce((n, c) => n + ((c.documents || []).length), 0);
+        await loadOverview();
+        state.cases = (await api("/api/cases")).cases || [];
+        toast(`已导入 ${docCount} 份 PDF，自动建立/归并 ${data.cases.length} 个病例`);
+        if (data.cases.length === 1) {
+          state.selectedDocId = null;
+          state.pageIndex = 1;
+          state.highlightFindingId = null;
+          state.findingFilter = "all";
+          state.docFindingFilter = "all";
+          navigate(`#/case/${data.cases[0].case.id}`);
+        } else {
+          renderCases();
+        }
+        if (res.auditErrors.length) {
+          toast("智能审核未完成，详见错误弹窗与运行日志", "err");
+          showErrorModal("智能审核失败", res.auditErrors.join("\n\n"));
+        }
+      }
+      if (errs.length) toast(errs.map((e) => `${e.name}：${e.error}`).join("；"), "err");
+    } catch (err) {
+      toast(err.message, "err");
+      showErrorModal("导入失败", err.message);
+    }
+  }
+
+  async function uploadPdfs(files) {
+    if (!files || !files.length || !state.caseId) return;
+    const fd = new FormData();
+    Array.from(files).forEach((file) => fd.append("files", file, file.name));
+    try {
+      const res = await withBusy("正在解析 PDF 文字层（文字型 PDF 不调用 OCR）…", async () => {
+        const resp = await fetch(`/api/cases/${state.caseId}/documents`, { method: "POST", body: fd });
+        const data = await resp.json().catch(() => null);
+        if (!resp.ok || (data && data.ok === false)) throw new Error((data && data.error) || "上传失败");
+        return data;
+      });
+      const errCount = (res.errors || []).length;
+      if (res.documents && res.documents.length) {
+        state.selectedDocId = res.documents[0].id;
+        state.pageIndex = 1;
+      }
+      await loadCaseData(state.caseId);
+      renderCasePage();
+      toast(`已上传 ${res.documents ? res.documents.length : 0} 份 PDF${errCount ? `，${errCount} 个失败` : ""}，请点击“重新智能审核”更新问题清单`);
+      if (errCount) toast((res.errors || []).map((e) => `${e.name}：${e.error}`).join("；"), "err");
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  async function runCaseAudit() {
+    if (!state.caseId) return;
+    try {
+      const res = await withBusy("正在组装病例摘要、技能包与知识库条款并调用大模型（实时输出见下方）…", () =>
+        apiJson(`/api/cases/${state.caseId}/audit`, "POST", {})
+      );
+      const r = res.result || {};
+      const newCount = r.new_findings_count != null ? r.new_findings_count : (r.findings_count || 0);
+      const matchedCount = r.matched_findings_count || 0;
+      toast(`审核完成：本次新增 ${newCount} 条${matchedCount ? `、命中已有 ${matchedCount} 条` : ""}，当前共 ${r.findings_count || 0} 条问题，消耗 tokens ${(r.usage || {}).total_tokens || 0}`);
+      state.highlightFindingId = null;
+      state.findingFilter = "all";
+      state.docFindingFilter = "all";
+      state.pageIndex = 1;
+      await loadCaseData(state.caseId);
+      renderCasePage();
+    } catch (err) {
+      toast(err.message, "err");
+      showErrorModal("智能审核失败", err.message);
+    }
+  }
+
+  // ------------------------------------------------------------------ 反馈中心
+  function renderFeedback() {
+    const items = state.feedback || [];
+    const filters = [["", "全部"], ["pending", "待处理"], ["processed", "已处理"], ["dismissed", "已忽略"]];
+    const chips = filters.map(([key, label]) => `<button class="chip ${state.feedbackFilter === key ? "active" : ""}" data-action="feedback-filter" data-filter="${key}">${label}</button>`).join("");
+    const cards = items.map((f) => `
+      <div class="feedback-card">
+        <div class="fb-head">
+          ${badge(f.code || `#${f.id}`, "badge-muted")}
+          ${badge(FB_STATUS[f.status] || f.status, f.status === "pending" ? "badge-warn" : f.status === "processed" ? "badge-ok" : "badge-muted")}
+          ${f.feedback_type ? badge(f.feedback_type, "badge-info") : ""}
+          ${f.doc_type ? badge(docTypeName(f.doc_type), "badge-muted") : ""}
+          ${f.case_code ? badge(`病例 ${f.case_code}`, "badge-muted") : ""}
+          <span class="spacer"></span>
+          <span class="muted xs">${esc(fmtTime(f.created_at))}</span>
+        </div>
+        <div style="font-weight:600;margin-bottom:3px;">${esc(f.content || "")}</div>
+        ${f.expected ? `<div class="item-text">期望：${esc(f.expected)}</div>` : ""}
+        ${f.finding_title ? `<div class="item-quote" style="margin-top:6px;">关联问题：${esc(f.finding_title)}<br>${esc(f.finding_reason || "")}</div>` : ""}
+        ${f.resolution_id ? `<div class="item-text" style="margin-top:6px;">已处理：${esc(f.resolution_target === "skill" ? "技能包" : "知识库")} ${esc(f.resolution_id)} v${esc(f.resolution_version || 1)}　${esc(f.resolution_summary || "")}</div>` : ""}
+        <div class="item-actions">
+          ${f.status === "pending" ? `<button class="btn btn-xs btn-primary" data-action="process-feedback" data-id="${f.id}">处理 / AI 生成纠偏草稿</button><button class="btn btn-xs" data-action="dismiss-feedback" data-id="${f.id}">忽略</button>` : ""}
+          ${f.status !== "pending" ? `<button class="btn btn-xs" data-action="process-feedback" data-id="${f.id}">查看 / 再次处理</button>` : ""}
+          <button class="btn btn-xs" data-action="feedback-manual-draft" data-id="${f.id}">手动转技能/知识</button>
+        </div>
+      </div>`).join("");
+    mainEl.innerHTML = `
+      <div class="page-head">
+        <div><h1 class="page-title">反馈中心</h1><div class="page-sub">护士长反馈 → AI 生成技能/知识修改草稿 → 确认保存并生成新版本，让系统越用越好用。</div></div>
+        <div class="row"><button class="btn btn-primary" data-action="new-feedback">＋ 新增反馈</button></div>
+      </div>
+      <div class="tabs">${chips}</div>
+      ${cards || '<div class="card"><div class="empty-hint">暂无反馈。可以在病例的问题条目上点击“反馈纠偏…”，或点击右上角“＋ 新增反馈”。</div></div>'}`;
+  }
+
+  function openFeedbackModal(opts) {
+    const o = opts || {};
+    const docType = o.docType || "";
+    openModal({
+      title: o.finding ? `问题反馈：${o.finding.title || ""}` : "新增反馈",
+      body: `
+        <div class="modal-note">反馈会进入反馈中心；处理后可由大模型生成知识条目/审核技能修改草稿，确认保存后写入本地 Markdown 并保留版本历史。</div>
+        <div class="form-grid">
+          <div class="field"><label>反馈类型</label><select class="select" id="fbType">${FB_TYPES.map((t) => `<option ${t === (o.feedbackType || "误报") ? "selected" : ""}>${t}</option>`).join("")}</select></div>
+          <div class="field"><label>文书类型</label><select class="select" id="fbDocType">${docTypeOptions(docType, true)}</select></div>
+        </div>
+        <div class="field" style="margin-top:10px;"><label>反馈内容（哪里不对/缺了什么/应如何判断）</label><textarea class="textarea" id="fbContent" rows="4">${esc(o.content || "")}</textarea></div>
+        <div class="field" style="margin-top:10px;"><label>期望结果（可选）</label><textarea class="textarea" id="fbExpected" rows="2" placeholder="如：该情况应提示缺少镇痛后疼痛评分 / 此类记录可忽略"></textarea></div>`,
+      footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="fbSubmit">提交反馈</button>`,
+      onMount: (mask) => {
+        mask.querySelector("#fbSubmit").addEventListener("click", async () => {
+          const content = mask.querySelector("#fbContent").value.trim();
+          if (!content) { toast("请填写反馈内容", "err"); return; }
+          try {
+            await apiJson("/api/feedback", "POST", {
+              case_id: o.caseId || null,
+              finding_id: o.findingId || null,
+              doc_type: mask.querySelector("#fbDocType").value || null,
+              feedback_type: mask.querySelector("#fbType").value,
+              content,
+              expected: mask.querySelector("#fbExpected").value.trim(),
+            });
+            closeModal();
+            toast("反馈已提交，可在反馈中心处理");
+            if (state.view === "feedback") { await loadFeedback(); renderFeedback(); }
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
+  function openNewFeedbackModal() {
+    openModal({
+      title: "新增反馈",
+      body: `
+        <div class="form-grid">
+          <div class="field"><label>关联病例（可选）</label><select class="select" id="nfCase"><option value="">不关联病例</option>${(state.cases || []).map((c) => `<option value="${c.id}">${esc(c.case_code)} ${esc(c.patient_name || "")}</option>`).join("")}</select></div>
+          <div class="field"><label>文书类型（可选）</label><select class="select" id="nfDocType">${docTypeOptions("", true)}</select></div>
+          <div class="field"><label>反馈类型</label><select class="select" id="nfType">${FB_TYPES.map((t) => `<option>${t}</option>`).join("")}</select></div>
+        </div>
+        <div class="field" style="margin-top:10px;"><label>反馈内容</label><textarea class="textarea" id="nfContent" rows="5" placeholder="例如：分娩镇痛后如果没有记录疼痛评分，应提示缺失复评记录"></textarea></div>
+        <div class="field" style="margin-top:10px;"><label>期望结果（可选）</label><textarea class="textarea" id="nfExpected" rows="2"></textarea></div>`,
+      footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="nfSubmit">提交反馈</button>`,
+      onMount: (mask) => {
+        mask.querySelector("#nfSubmit").addEventListener("click", async () => {
+          const content = mask.querySelector("#nfContent").value.trim();
+          if (!content) { toast("请填写反馈内容", "err"); return; }
+          try {
+            await apiJson("/api/feedback", "POST", {
+              case_id: parseInt(mask.querySelector("#nfCase").value, 10) || null,
+              doc_type: mask.querySelector("#nfDocType").value || null,
+              feedback_type: mask.querySelector("#nfType").value,
+              content,
+              expected: mask.querySelector("#nfExpected").value.trim(),
+            });
+            closeModal();
+            toast("反馈已提交");
+            await loadFeedback();
+            renderFeedback();
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
+  async function openFeedbackProcessor(feedbackId, manualOnly) {
+    let fb = (state.feedback || []).find((x) => x.id === feedbackId);
+    if (!fb) return;
+    let skills = [];
+    let kb = [];
+    try {
+      const [sres, kres] = await Promise.all([api("/api/skills"), api("/api/kb")]);
+      skills = sres.skills || [];
+      kb = kres.knowledge || [];
+    } catch (e) { /* ignore */ }
+    const docType = fb.doc_type || "";
+    const body = `
+      <div class="card" style="margin-bottom:10px;box-shadow:none;">
+        <div class="row" style="margin-bottom:4px;">${badge(fb.code, "badge-muted")} ${badge(fb.feedback_type || "其他", "badge-info")} ${fb.doc_type ? badge(docTypeName(fb.doc_type), "badge-muted") : ""} ${fb.case_code ? badge(`病例 ${fb.case_code}`, "badge-muted") : ""} ${badge(FB_STATUS[fb.status] || fb.status, "badge-warn")}</div>
+        <div style="font-weight:600;white-space:pre-wrap;">${esc(fb.content || "")}</div>
+        ${fb.expected ? `<div class="item-text">期望：${esc(fb.expected)}</div>` : ""}
+        ${fb.finding_title ? `<div class="item-quote">关联问题：${esc(fb.finding_title)}<br>${esc(fb.finding_reason || "")}</div>` : ""}
+        ${fb.resolution_id ? `<div class="item-text">上次处理：${esc(fb.resolution_target === "skill" ? "技能包" : "知识库")} ${esc(fb.resolution_id)} v${esc(fb.resolution_version || 1)}　${esc(fb.resolution_summary || "")}</div>` : ""}
+      </div>
+      <div class="row" style="margin-bottom:10px;">
+        <button class="btn btn-primary" id="fbDraftBtn" ${manualOnly ? "disabled" : ""}>${manualOnly ? "手动填写（不调用大模型）" : "AI 生成修改草稿"}</button>
+        <span class="muted xs">${manualOnly ? "可直接编辑下方内容保存" : "将把反馈、现有技能与相关知识条目发给大模型生成草稿，随后可编辑确认"}</span>
+      </div>
+      <div class="form-grid">
+        <div class="field"><label>保存到</label><select class="select" id="draftTarget"><option value="skill">更新/新建技能包</option><option value="knowledge">新增/更新知识库条目</option></select></div>
+        <div class="field"><label>目标条目 ID（留空=新建）</label><input class="input" id="draftTargetId" list="targetIdList" placeholder="如 skill-BZ / QS-51"><datalist id="targetIdList"></datalist></div>
+        <div class="field"><label>标题 / 技能名称</label><input class="input" id="draftTitle" placeholder="如：分娩镇痛疼痛评分审核要点"></div>
+        <div class="field" id="draftCategoryWrap"><label>知识条目分类</label><input class="input" id="draftCategory" placeholder="如：专科经验 / 危重护理记录单"></div>
+        <div class="field"><label>适用文书类型（逗号分隔，通用填 *）</label><input class="input" id="draftDocTypes" value="${esc(docType || "*")}" placeholder="BZ,CC 或 *"></div>
+        <div class="field"><label>标签（逗号分隔，可选）</label><input class="input" id="draftTags" placeholder="疼痛评估,分娩镇痛"></div>
+      </div>
+      <div class="field" style="margin-top:10px;"><label>修改说明（摘要）</label><input class="input" id="draftSummary" placeholder="一句话说明本次纠偏要点"></div>
+      <div class="field" style="margin-top:10px;"><label>Markdown 正文（可直接编辑；保存后立即生效并生成新版本）</label><textarea class="textarea" id="draftContent" rows="12" placeholder="点击“AI 生成修改草稿”自动填入，或在这里手动编写 Markdown 正文……"></textarea></div>
+      <div class="row" style="margin-top:10px;">
+        <button class="btn btn-primary" id="fbApplyBtn">保存并生效</button>
+        ${fb.status === "pending" ? `<button class="btn" id="fbDismissBtn">忽略此反馈</button>` : ""}
+      </div>`;
+    openModal({
+      title: `处理反馈 ${fb.code}`,
+      wide: true,
+      body,
+      onMount: (mask) => {
+        const targetSel = mask.querySelector("#draftTarget");
+        const idInput = mask.querySelector("#draftTargetId");
+        const datalist = mask.querySelector("#targetIdList");
+        const catWrap = mask.querySelector("#draftCategoryWrap");
+        const updateList = () => {
+          const list = targetSel.value === "skill" ? skills : kb;
+          datalist.innerHTML = list.map((e) => `<option value="${esc(e.id)}">${esc(e.name || e.title || e.id)}</option>`).join("");
+          catWrap.style.display = targetSel.value === "skill" ? "none" : "";
+        };
+        targetSel.addEventListener("change", updateList);
+        updateList();
+        idInput.addEventListener("input", () => {
+          const list = targetSel.value === "skill" ? skills : kb;
+          const existing = list.find((e) => e.id === idInput.value.trim());
+          if (existing) {
+            mask.querySelector("#draftTitle").value = existing.name || existing.title || "";
+            mask.querySelector("#draftDocTypes").value = (existing.doc_types || ["*"]).join(",");
+            mask.querySelector("#draftCategory").value = existing.category || "";
+            mask.querySelector("#draftTags").value = (existing.tags || []).join(",");
+          }
+        });
+        mask.querySelector("#fbDraftBtn").addEventListener("click", async () => {
+          try {
+            const res = await withBusy("正在调用大模型生成纠偏草稿（实时输出见下方）…", () =>
+              apiJson(`/api/feedback/${fb.id}/draft`, "POST", {})
+            );
+            const d = res.draft || {};
+            targetSel.value = d.target === "knowledge" ? "knowledge" : "skill";
+            updateList();
+            idInput.value = d.target_id || "";
+            mask.querySelector("#draftTitle").value = d.title || "";
+            mask.querySelector("#draftCategory").value = d.category || "";
+            mask.querySelector("#draftDocTypes").value = (d.doc_types || ["*"]).join(",");
+            mask.querySelector("#draftTags").value = (d.tags || []).join(",");
+            mask.querySelector("#draftSummary").value = d.summary || "";
+            mask.querySelector("#draftContent").value = d.content || "";
+            toast("已生成草稿，请核对后点击“保存并生效”");
+          } catch (err) { toast(err.message, "err"); }
+        });
+        mask.querySelector("#fbApplyBtn").addEventListener("click", async () => {
+          const content = mask.querySelector("#draftContent").value.trim();
+          if (!content) { toast("草稿正文不能为空", "err"); return; }
+          const draft = {
+            target: targetSel.value,
+            target_id: idInput.value.trim(),
+            title: mask.querySelector("#draftTitle").value.trim(),
+            category: mask.querySelector("#draftCategory").value.trim(),
+            doc_types: mask.querySelector("#draftDocTypes").value.split(",").map((x) => x.trim()).filter(Boolean),
+            tags: mask.querySelector("#draftTags").value.split(",").map((x) => x.trim()).filter(Boolean),
+            summary: mask.querySelector("#draftSummary").value.trim(),
+            content,
+          };
+          try {
+            const res = await apiJson(`/api/feedback/${fb.id}/apply`, "POST", { draft });
+            closeModal();
+            toast(`已保存${res.result.target === "skill" ? "技能包" : "知识库条目"} ${res.result.id} v${res.result.version}`);
+            state.skills = [];
+            await loadFeedback();
+            renderFeedback();
+          } catch (err) { toast(err.message, "err"); }
+        });
+        const dis = mask.querySelector("#fbDismissBtn");
+        if (dis) dis.addEventListener("click", async () => {
+          try {
+            await apiJson(`/api/feedback/${fb.id}`, "PATCH", { status: "dismissed" });
+            closeModal();
+            await loadFeedback();
+            renderFeedback();
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
+  // ------------------------------------------------------------------ 技能包
+  function renderSkills() {
+    const items = state.skills || [];
+    const cards = items.map((s) => `
+      <div class="mini-card">
+        <div class="mc-title">${esc(s.name || s.id)} ${badge(`v${s.version}`, "badge-muted")} ${s.enabled ? badge("启用", "badge-ok") : badge("停用", "badge-muted")}</div>
+        <div class="row">${(s.doc_types || []).map((c) => badge(c === "*" ? "全局通用" : docTypeName(c), "badge-info")).join("")}<span class="muted xs mono">${esc(s.id)}</span></div>
+        <div class="mc-body">${esc((s.body || "").slice(0, 180))}</div>
+        <div class="muted xs">更新：${esc(fmtTime(s.updated_at))}</div>
+        <div class="mc-foot">
+          <button class="btn btn-primary btn-xs" data-action="edit-skill" data-id="${esc(s.id)}">编辑</button>
+          <button class="btn btn-xs" data-action="skill-history" data-id="${esc(s.id)}">历史版本</button>
+        </div>
+      </div>`).join("");
+    mainEl.innerHTML = `
+      <div class="page-head">
+        <div><h1 class="page-title">技能包</h1><div class="page-sub">按文书类型维护审核 Prompt 技能：怎么查、检查重点、可以忽略、重点检查、输出要求。共 ${items.length} 个。</div></div>
+        <div class="row"><button class="btn btn-primary" data-action="new-skill">＋ 新建技能</button></div>
+      </div>
+      <div class="grid-cards">${cards || '<div class="card"><div class="empty-hint">暂无技能包</div></div>'}</div>`;
+  }
+
+  async function openSkillEditor(entryId, focusHistory) {
+    let skill = { id: "", name: "", doc_types: ["*"], enabled: true, body: "", version: 0 };
+    let versions = [];
+    if (entryId) {
+      try {
+        const data = await api(`/api/skills/${encodeURIComponent(entryId)}`);
+        skill = data.skill;
+        versions = data.versions || [];
+      } catch (err) { toast(err.message, "err"); return; }
+    }
+    const renderVersions = () => versions.map((v) => `
+      <div class="version-item">
+        <div class="row-between"><span>${badge(`v${v.version}`, v.is_current ? "badge-ok" : "badge-muted")} ${v.is_current ? "当前版本" : "历史版本"}　${esc(fmtTime(v.updated_at))}</span>
+        <span class="row">${v.is_current ? "" : `<button class="btn btn-xs" data-ver-view="${v.version}">查看</button><button class="btn btn-xs" data-ver-restore="${v.version}">回滚到此版本</button>`}</span></div>
+        <pre class="code-box hidden" data-ver-pre="${v.version}">${esc(v.content)}</pre>
+      </div>`).join("");
+    openModal({
+      title: entryId ? `编辑技能：${skill.name || entryId}` : "新建技能",
+      wide: true,
+      body: `
+        <div class="form-grid">
+          <div class="field"><label>技能名称</label><input class="input" id="skName" value="${esc(skill.name || "")}" placeholder="如：产程记录审核技能"></div>
+          <div class="field"><label>适用文书代码（逗号分隔，通用填 *）</label><input class="input" id="skDocTypes" value="${esc((skill.doc_types || ["*"]).join(","))}"></div>
+        </div>
+        <div class="row" style="margin:8px 0;"><label class="checkbox"><input type="checkbox" id="skEnabled" ${skill.enabled !== false ? "checked" : ""}> 启用此技能（停用后审核不加载）</label><span class="muted xs mono">${esc(skill.id || "新建后自动分配 ID")}</span></div>
+        <div class="field"><label>技能正文（Markdown：怎么查 / 检查重点 / 可以忽略 / 需要重点检查 / 输出要求）</label><textarea class="textarea" id="skBody" rows="16">${esc(skill.body || "")}</textarea></div>
+        <div class="row" style="margin-top:10px;"><button class="btn btn-primary" id="skSave">保存（生成新版本）</button></div>
+        ${entryId ? `<details style="margin-top:12px;" ${focusHistory ? "open" : ""}><summary style="cursor:pointer;font-weight:700;">历史版本（${versions.length}）</summary><div id="skVersions">${renderVersions()}</div></details>` : ""}`,
+      onMount: (mask) => {
+        mask.querySelector("#skSave").addEventListener("click", async () => {
+          const body = {
+            name: mask.querySelector("#skName").value.trim() || "审核技能",
+            doc_types: mask.querySelector("#skDocTypes").value.split(",").map((x) => x.trim()).filter(Boolean),
+            enabled: mask.querySelector("#skEnabled").checked,
+            body: mask.querySelector("#skBody").value,
+          };
+          if (!body.doc_types.length) body.doc_types = ["*"];
+          try {
+            if (entryId) await apiJson(`/api/skills/${encodeURIComponent(entryId)}`, "PUT", body);
+            else await apiJson("/api/skills", "POST", body);
+            closeModal();
+            toast("技能已保存并生成新版本");
+            state.skills = (await api("/api/skills")).skills || [];
+            if (state.view === "skills") renderSkills();
+          } catch (err) { toast(err.message, "err"); }
+        });
+        mask.querySelectorAll("[data-ver-view]").forEach((btn) => btn.addEventListener("click", () => {
+          const pre = mask.querySelector(`[data-ver-pre="${btn.dataset.verView}"]`);
+          if (pre) pre.classList.toggle("hidden");
+        }));
+        mask.querySelectorAll("[data-ver-restore]").forEach((btn) => btn.addEventListener("click", async () => {
+          if (!entryId) return;
+          try {
+            await apiJson(`/api/skills/${encodeURIComponent(entryId)}/restore`, "POST", { version: parseInt(btn.dataset.verRestore, 10) });
+            closeModal();
+            toast("已回滚并生成新版本");
+            state.skills = (await api("/api/skills")).skills || [];
+            if (state.view === "skills") renderSkills();
+          } catch (err) { toast(err.message, "err"); }
+        }));
+      },
+    });
+  }
+
+  // ------------------------------------------------------------------ 知识库
+  function renderKb() {
+    const items = state.kb || [];
+    const rows = items.map((e) => `
+      <tr>
+        <td class="mono xs">${esc(e.id)}</td>
+        <td><b>${esc(e.title || e.name)}</b><div class="muted xs">${esc((e.body || "").slice(0, 100))}</div></td>
+        <td class="xs">${esc(e.category || "")}</td>
+        <td class="xs">${(e.doc_types || []).map((c) => c === "*" ? "通用" : esc(c)).join(", ")}</td>
+        <td>${badge(`v${e.version}`, "badge-muted")} ${e.enabled ? badge("启用", "badge-ok") : badge("停用", "badge-muted")}</td>
+        <td class="xs">${esc(fmtTime(e.updated_at))}</td>
+        <td class="nowrap"><button class="btn btn-xs btn-primary" data-action="edit-kb" data-id="${esc(e.id)}">编辑</button> <button class="btn btn-xs" data-action="kb-history" data-id="${esc(e.id)}">历史</button></td>
+      </tr>`).join("");
+    mainEl.innerHTML = `
+      <div class="page-head">
+        <div><h1 class="page-title">知识库</h1><div class="page-sub">本地 Markdown 知识条目，参与 RAG 检索并注入审核 Prompt。共 ${state.kbTotal || items.length} 条，当前显示 ${items.length} 条。</div></div>
+        <div class="row"><button class="btn btn-primary" data-action="new-kb">＋ 新增知识条目</button></div>
+      </div>
+      <div class="card" style="margin-bottom:12px;">
+        <div class="row">
+          <input class="input" id="kbKeyword" style="max-width:300px;" placeholder="按 ID / 标题 / 内容搜索…" value="${esc(state.kbKeyword)}">
+          <select class="select inline-input" id="kbDocType">${["", "TW", "DC", "TZ", "BZ", "XT", "FM", "CY", "XSE", "HC", "CC", "YZ", "HL"].map((c) => `<option value="${c}" ${state.kbDocType === c ? "selected" : ""}>${c ? esc(docTypeName(c)) : "全部文书类型"}</option>`).join("")}</select>
+          <button class="btn btn-primary btn-sm" data-action="kb-search">搜索</button>
+          <button class="btn btn-sm" data-action="kb-reset">重置</button>
+        </div>
+      </div>
+      <div class="card">
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>ID</th><th>标题 / 内容</th><th>分类</th><th>适用文书</th><th>版本 / 状态</th><th>更新时间</th><th>操作</th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="7" class="empty-row">没有匹配的知识条目。</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>`;
+  }
+
+  async function openKbEditor(entryId, focusHistory) {
+    let entry = { id: "", title: "", category: "专科经验", doc_types: ["*"], tags: [], enabled: true, body: "", version: 0 };
+    let versions = [];
+    if (entryId) {
+      try {
+        const data = await api(`/api/kb/${encodeURIComponent(entryId)}`);
+        entry = data.entry;
+        versions = data.versions || [];
+      } catch (err) { toast(err.message, "err"); return; }
+    }
+    const renderVersions = () => versions.map((v) => `
+      <div class="version-item">
+        <div class="row-between"><span>${badge(`v${v.version}`, v.is_current ? "badge-ok" : "badge-muted")} ${v.is_current ? "当前版本" : "历史版本"}　${esc(fmtTime(v.updated_at))}</span>
+        <span class="row">${v.is_current ? "" : `<button class="btn btn-xs" data-ver-view="${v.version}">查看</button><button class="btn btn-xs" data-ver-restore="${v.version}">回滚到此版本</button>`}</span></div>
+        <pre class="code-box hidden" data-ver-pre="${v.version}">${esc(v.content)}</pre>
+      </div>`).join("");
+    openModal({
+      title: entryId ? `编辑知识条目：${entry.title || entryId}` : "新增知识条目",
+      wide: true,
+      body: `
+        <div class="form-grid">
+          <div class="field"><label>标题</label><input class="input" id="kbTitle" value="${esc(entry.title || "")}"></div>
+          <div class="field"><label>分类</label><input class="input" id="kbCategory" value="${esc(entry.category || "")}" placeholder="如：危重护理记录单 / 专科经验"></div>
+          <div class="field"><label>适用文书代码（逗号分隔，通用填 *）</label><input class="input" id="kbDocTypes" value="${esc((entry.doc_types || ["*"]).join(","))}"></div>
+          <div class="field"><label>标签（逗号分隔）</label><input class="input" id="kbTags" value="${esc((entry.tags || []).join(","))}"></div>
+        </div>
+        <div class="row" style="margin:8px 0;"><label class="checkbox"><input type="checkbox" id="kbEnabled" ${entry.enabled !== false ? "checked" : ""}> 启用此条目（停用后不参与 RAG 检索）</label><span class="muted xs mono">${esc(entry.id || "新建后自动分配 ID")}</span></div>
+        <div class="field"><label>正文（Markdown）</label><textarea class="textarea" id="kbBody" rows="14">${esc(entry.body || "")}</textarea></div>
+        <div class="row" style="margin-top:10px;"><button class="btn btn-primary" id="kbSave">保存（生成新版本）</button></div>
+        ${entryId ? `<details style="margin-top:12px;" ${focusHistory ? "open" : ""}><summary style="cursor:pointer;font-weight:700;">历史版本（${versions.length}）</summary><div id="kbVersions">${renderVersions()}</div></details>` : ""}`,
+      onMount: (mask) => {
+        mask.querySelector("#kbSave").addEventListener("click", async () => {
+          const body = {
+            title: mask.querySelector("#kbTitle").value.trim() || "知识条目",
+            category: mask.querySelector("#kbCategory").value.trim() || "专科经验",
+            doc_types: mask.querySelector("#kbDocTypes").value.split(",").map((x) => x.trim()).filter(Boolean),
+            tags: mask.querySelector("#kbTags").value.split(",").map((x) => x.trim()).filter(Boolean),
+            enabled: mask.querySelector("#kbEnabled").checked,
+            body: mask.querySelector("#kbBody").value,
+          };
+          if (!body.doc_types.length) body.doc_types = ["*"];
+          try {
+            if (entryId) await apiJson(`/api/kb/${encodeURIComponent(entryId)}`, "PUT", body);
+            else await apiJson("/api/kb", "POST", body);
+            closeModal();
+            toast("知识条目已保存并生成新版本");
+            await loadKb();
+            if (state.view === "kb") renderKb();
+          } catch (err) { toast(err.message, "err"); }
+        });
+        mask.querySelectorAll("[data-ver-view]").forEach((btn) => btn.addEventListener("click", () => {
+          const pre = mask.querySelector(`[data-ver-pre="${btn.dataset.verView}"]`);
+          if (pre) pre.classList.toggle("hidden");
+        }));
+        mask.querySelectorAll("[data-ver-restore]").forEach((btn) => btn.addEventListener("click", async () => {
+          if (!entryId) return;
+          try {
+            await apiJson(`/api/kb/${encodeURIComponent(entryId)}/restore`, "POST", { version: parseInt(btn.dataset.verRestore, 10) });
+            closeModal();
+            toast("已回滚并生成新版本");
+            await loadKb();
+            if (state.view === "kb") renderKb();
+          } catch (err) { toast(err.message, "err"); }
+        }));
+      },
+    });
+  }
+
+  // ------------------------------------------------------------------ 模型日志与设置
+  function renderLlmPage() {
+    const s = state.settings || {};
+    const callsData = state.llmCalls || {};
+    const settings = s.settings || {};
+    const rows = (callsData.calls || []).map((c) => `
+      <tr>
+        <td class="nowrap xs">${esc(fmtTime(c.started_at))}</td>
+        <td>${badge(c.type_label || c.call_type || "—", "badge-info")}</td>
+        <td class="xs">${esc(c.model || "—")}</td>
+        <td class="xs">${esc(c.case_code || "—")}</td>
+        <td>${badge(c.status === "ok" ? "成功" : c.status === "failed" ? "失败" : "进行中", c.status === "ok" ? "badge-ok" : c.status === "failed" ? "badge-danger" : "badge-warn")}</td>
+        <td class="mono xs">${c.prompt_tokens || 0}</td>
+        <td class="mono xs">${c.completion_tokens || 0}</td>
+        <td class="mono xs"><b>${c.total_tokens || 0}</b></td>
+        <td class="mono xs">${c.duration_ms != null ? (c.duration_ms / 1000).toFixed(1) + "s" : "—"}</td>
+        <td class="xs">${esc(c.error_message || "")}</td>
+        <td><button class="btn btn-xs" data-action="llm-call-detail" data-id="${c.id}">详情</button></td>
+      </tr>`).join("");
+    const sum = callsData.summary || {};
+    const providers = (s.providers || []).map((p) => `${esc(p.name)}（${esc(p.model)}${p.has_key ? "" : "，无密钥"}）`).join("　") || "未配置可用模型";
+    mainEl.innerHTML = `
+      <div class="page-head">
+        <div><h1 class="page-title">模型日志与设置</h1><div class="page-sub">查看大模型调用过程与 token 消耗；调整模型开关、超时与脱敏选项。</div></div>
+        <div class="row"><button class="btn" data-action="llm-reload">刷新</button></div>
+      </div>
+      <div class="card" style="margin-bottom:12px;">
+        <div class="card-title">大模型设置 ${badge(s.status || "—", settings.llm_enabled ? "badge-purple" : "badge-ok")}</div>
+        <div class="kv" style="margin-bottom:10px;">
+          <div class="k">可用模型</div><div class="v">${providers}</div>
+          <div class="k">数据目录</div><div class="v mono xs">${esc(s.data_dir || "")}</div>
+          <div class="k">密钥位置</div><div class="v xs">本地 <span class="mono">config/llm.key</span>（或环境变量）；不写入数据库与调用日志</div>
+        </div>
+        <div class="row" style="gap:16px;margin-bottom:10px;">
+          <label class="checkbox"><input type="checkbox" id="setLlmEnabled" ${settings.llm_enabled ? "checked" : ""}> 启用大模型辅助</label>
+          <label class="checkbox"><input type="checkbox" id="setLlmMask" ${settings.mask !== false ? "checked" : ""}> 发送前脱敏患者标识</label>
+          <label class="checkbox"><input type="checkbox" id="setLlmShift" ${settings.shift_dates !== false ? "checked" : ""}> 日期保序平移（D0/D1…）</label>
+          <div class="field" style="width:150px;"><label>单次超时（秒）</label><input class="input" id="setLlmTimeout" type="number" min="10" max="600" value="${esc(settings.timeout || 120)}"></div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" data-action="save-llm-settings">保存设置</button>
+          <button class="btn" data-action="test-llm">测试连接</button>
+        </div>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-card"><div class="stat-num">${sum.calls || 0}</div><div class="stat-label">调用次数（成功 ${sum.ok || 0} / 失败 ${sum.failed || 0}）</div></div>
+        <div class="stat-card primary"><div class="stat-num">${sum.total_tokens || 0}</div><div class="stat-label">累计消耗 tokens（合计）</div></div>
+        <div class="stat-card"><div class="stat-num">${sum.prompt_tokens || 0}</div><div class="stat-label">输入 Prompt tokens</div></div>
+        <div class="stat-card"><div class="stat-num">${sum.completion_tokens || 0}</div><div class="stat-label">输出 Completion tokens</div></div>
+      </div>
+      <div class="card">
+        <div class="card-title">调用日志 <span class="muted xs">（最近 ${(callsData.calls || []).length} 条）</span></div>
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>时间</th><th>类型</th><th>模型</th><th>病例</th><th>状态</th><th>Prompt</th><th>Completion</th><th>Total</th><th>耗时</th><th>错误</th><th></th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="11" class="empty-row">暂无调用记录。完成一次智能审核或测试连接后，这里会显示模型、耗时与 token 消耗。</td></tr>'}</tbody>
+          </table>
+        </div>
+      </div>
+      <div class="card" style="margin-top:12px;">
+        <div class="card-title">最近运行日志 <span class="muted xs mono">${esc((state.logsData && state.logsData.path) || "")}</span></div>
+        <pre class="code-box">${esc(((state.logsData && state.logsData.lines) || []).join("\n") || "暂无日志")}</pre>
+      </div>`;
+  }
+
+  async function showLlmCallDetail(id) {
+    try {
+      const d = await api(`/api/llm/calls/${id}`);
+      const c = d.call || {};
+      const tr = d.transcript || {};
+      openModal({
+        title: `调用详情 #${c.id}`,
+        wide: true,
+        body: `
+          <div class="kv" style="margin-bottom:10px;">
+            <div class="k">时间 / 耗时</div><div class="v">${esc(fmtTime(c.started_at))} → ${esc(fmtTime(c.finished_at))}${c.duration_ms != null ? `（${(c.duration_ms / 1000).toFixed(1)} 秒）` : ""}</div>
+            <div class="k">类型 / 模型</div><div class="v">${esc(c.type_label || c.call_type || "")} ｜ ${esc(c.model || "—")}</div>
+            <div class="k">状态</div><div class="v">${esc(c.status || "")}${c.error_message ? "　" + esc(c.error_message) : ""}</div>
+            <div class="k">Token 用量</div><div class="v">输入 ${c.prompt_tokens || 0} ｜ 输出 ${c.completion_tokens || 0} ｜ 合计 ${c.total_tokens || 0}</div>
+          </div>
+          <div class="card-title">请求（已脱敏，不含密钥）</div>
+          <pre class="code-box">${esc(tr.prompt || "（无请求内容留存）")}</pre>
+          <div class="card-title" style="margin-top:10px;">响应</div>
+          <pre class="code-box">${esc(tr.answer || "（无响应内容留存）")}</pre>`,
+        footer: `<button class="btn btn-primary" data-action="close-modal">关闭</button>`,
+      });
+    } catch (err) { toast(err.message, "err"); }
+  }
+
+  async function saveLlmSettings() {
+    try {
+      await apiJson("/api/settings", "PATCH", {
+        llm_enabled: document.getElementById("setLlmEnabled").checked,
+        mask: document.getElementById("setLlmMask").checked,
+        shift_dates: document.getElementById("setLlmShift").checked,
+        timeout: parseInt(document.getElementById("setLlmTimeout").value, 10) || 120,
+      });
+      toast("设置已保存");
+      await loadOverview();
+      await loadLlmPage();
+      renderLlmPage();
+    } catch (err) { toast(err.message, "err"); }
+  }
+
+  async function testLlm() {
+    try {
+      const res = await withBusy("正在测试大模型连接（实时输出见下方）…", () => apiJson("/api/settings/test", "POST", {}));
+      if (res.ok) {
+        openModal({
+          title: "模型连接成功",
+          body: `<div class="modal-note">模型：${esc(res.provider || "")} / ${esc(res.model || "")}，耗时 ${esc(res.elapsed)} 秒，tokens ${esc((res.usage || {}).total_tokens || 0)}</div><pre class="code-box">${esc(res.text || "")}</pre>`,
+          footer: `<button class="btn btn-primary" data-action="close-modal">关闭</button>`,
+        });
+      } else {
+        openModal({
+          title: "模型连接失败",
+          body: `<div class="modal-warn">${esc(res.error || "未知错误")}</div>`,
+          footer: `<button class="btn btn-primary" data-action="close-modal">关闭</button>`,
+        });
+      }
+    } catch (err) { toast(err.message, "err"); }
+  }
+
+  // ------------------------------------------------------------------ 事件
+  mainEl.addEventListener("click", async (e) => {
+    const el = e.target.closest("[data-action]");
+    if (!el || !mainEl.contains(el)) return;
+    const action = el.dataset.action;
+    const id = parseInt(el.dataset.id, 10);
+    try {
+      if (action === "retry-route") await handleRoute();
+      else if (action === "new-case") openNewCaseModal();
+      else if (action === "open-case") { state.selectedDocId = null; state.pageIndex = 1; state.highlightFindingId = null; navigate(`#/case/${id}`); }
+      else if (action === "delete-case") {
+        const ok = await confirmDialog("删除病例", "将删除该病例及其文书、问题、反馈记录（原始 PDF 文件保留在数据目录）。确定删除吗？", "删除", true);
+        if (ok) { await api(`/api/cases/${id}`, { method: "DELETE" }); toast("病例已删除"); await handleRoute(); }
+      } else if (action === "back-cases") navigate("#/cases");
+      else if (action === "edit-case-info") openCaseInfoModal();
+      else if (action === "go-feedback") navigate("#/feedback");
+      else if (action === "go-skills") navigate("#/skills");
+      else if (action === "go-kb") navigate("#/kb");
+      else if (action === "go-llm") navigate("#/llm");
+      else if (action === "audit-case") await runCaseAudit();
+      else if (action === "upload-pdf") { const input = document.getElementById("pdfUpload"); if (input) input.click(); }
+      else if (action === "select-doc") await selectDocument(id, 1);
+      else if (action === "delete-doc") {
+        const ok = await confirmDialog("删除文书", "确定删除这份文书及其页面文本吗？该文书对应的审核问题也会一并清除。", "删除", true);
+        if (ok) {
+          const wasSelected = Number(state.selectedDocId) === Number(id);
+          await api(`/api/documents/${id}`, { method: "DELETE" });
+          toast("文书已删除");
+          if (wasSelected) { state.selectedDocId = null; state.highlightFindingId = null; }
+          await loadCaseData(state.caseId);
+          renderCasePage();
+        }
+      } else if (action === "page-prev") await gotoPage(state.pageIndex - 1);
+      else if (action === "page-next") await gotoPage(state.pageIndex + 1);
+      else if (action === "zoom-in") changeZoom("in");
+      else if (action === "zoom-out") changeZoom("out");
+      else if (action === "zoom-reset") changeZoom("reset");
+      else if (action === "toggle-focus") toggleFocusDoc();
+      else if (action === "toggle-fullscreen") toggleFullscreen();
+      else if (action === "locate-finding") await locateFinding(id);
+      else if (action === "finding-filter") { state.findingFilter = el.dataset.filter || "all"; updateFindingsList(true); }
+      else if (action === "doc-filter-all") { state.docFindingFilter = "all"; updateFindingsList(true); }
+      else if (action === "finding-status") { e.stopPropagation(); await setFindingStatus(id, el.dataset.status); }
+      else if (action === "feedback-finding") {
+        e.stopPropagation();
+        const f = ((state.caseData && state.caseData.findings) || []).find((x) => x.id === id);
+        if (f) {
+          const doc = ((state.caseData.documents) || []).find((d) => d.id === f.document_id);
+          openFeedbackModal({ caseId: state.caseId, findingId: f.id, finding: f, docType: doc ? doc.doc_type : "", content: `问题“${f.title}”判定不准确：`, feedbackType: "误报" });
+        }
+      } else if (action === "new-feedback") { state.cases = (await api("/api/cases")).cases || []; openNewFeedbackModal(); }
+      else if (action === "feedback-filter") { state.feedbackFilter = el.dataset.filter || ""; await loadFeedback(); renderFeedback(); }
+      else if (action === "process-feedback") await openFeedbackProcessor(id, false);
+      else if (action === "feedback-manual-draft") await openFeedbackProcessor(id, true);
+      else if (action === "dismiss-feedback") { await apiJson(`/api/feedback/${id}`, "PATCH", { status: "dismissed" }); await loadFeedback(); renderFeedback(); }
+      else if (action === "new-skill") await openSkillEditor(null);
+      else if (action === "edit-skill") await openSkillEditor(el.dataset.id, false);
+      else if (action === "skill-history") await openSkillEditor(el.dataset.id, true);
+      else if (action === "new-kb") await openKbEditor(null);
+      else if (action === "edit-kb") await openKbEditor(el.dataset.id, false);
+      else if (action === "kb-history") await openKbEditor(el.dataset.id, true);
+      else if (action === "kb-search") {
+        state.kbKeyword = (document.getElementById("kbKeyword").value || "").trim();
+        state.kbDocType = document.getElementById("kbDocType").value || "";
+        await loadKb(); renderKb();
+      } else if (action === "kb-reset") {
+        state.kbKeyword = ""; state.kbDocType = "";
+        await loadKb(); renderKb();
+      } else if (action === "save-llm-settings") await saveLlmSettings();
+      else if (action === "test-llm") await testLlm();
+      else if (action === "llm-reload") { await loadOverview(); await loadLlmPage(); renderLlmPage(); }
+      else if (action === "llm-call-detail") await showLlmCallDetail(id);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  });
+
+  mainEl.addEventListener("change", async (e) => {
+    const el = e.target;
+    if (el.id === "homePdfUpload") {
+      if (el.files && el.files.length) await importPdfsAndAudit(el.files);
+      el.value = "";
+      return;
+    }
+    if (el.id === "pdfUpload") {
+      if (el.files && el.files.length) await uploadPdfs(el.files);
+      el.value = "";
+      return;
+    }
+    if (el.dataset.change === "doc-type") {
+      try {
+        await apiJson(`/api/documents/${el.dataset.id}`, "PATCH", { doc_type: el.value || null });
+        toast("文书类型已保存");
+        await loadCaseData(state.caseId);
+        renderCasePage();
+      } catch (err) { toast(err.message, "err"); }
+    } else if (el.dataset.change === "page-select") {
+      await gotoPage(parseInt(el.value, 10) || 1);
+    } else if (el.dataset.change === "finding-doc-filter") {
+      const raw = el.value;
+      state.docFindingFilter = raw === "all" || raw === "cross" ? raw : (parseInt(raw, 10) || "all");
+      updateFindingsList(true);
+    }
+  });
+
+  modalRoot.addEventListener("click", (e) => {
+    const btn = e.target.closest('[data-action="close-modal"]');
+    if (btn) closeModal();
+  });
+  document.addEventListener("keydown", (e) => {
+    if (e.key !== "Escape") return;
+    if (state.fullscreen) {
+      toggleFullscreen(false);
+      return;
+    }
+    closeModal();
+  });
+  document.querySelectorAll(".nav-item").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.nav;
+      if (target === "cases") state.caseId = null;
+      navigate(target === "cases" ? "#/cases" : `#/${target}`);
+    });
+  });
+  window.addEventListener("hashchange", () => handleRoute());
+
+  (async function boot() {
+    try {
+      await loadOverview();
+    } catch (err) {
+      mainEl.innerHTML = `<div class="error-block"><div style="font-weight:700;margin-bottom:6px;">无法连接本地服务</div><div>${esc(err.message)}</div></div>`;
+      return;
+    }
+    await handleRoute();
+  })();
+})();

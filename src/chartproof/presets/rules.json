@@ -3070,7 +3070,7 @@
       },
       "params": {},
       "locator": {},
-      "message": "第{row}行血糖时点缺少：{fields}",
+      "message": "血糖时点缺少：{fields}",
       "suggestion": "补齐各时点血糖；未进食也要记录说明",
       "quality": {
         "min_confidence": null,

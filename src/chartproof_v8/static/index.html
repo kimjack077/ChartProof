@@ -1,0 +1,55 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>ChartProof V8 · 护理文书智能审核</title>
+  <link rel="icon" href="/assets/logo.png">
+  <link rel="stylesheet" href="/static/app.css?v=8h">
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <img src="/assets/logo.png" alt="ChartProof" class="logo">
+      <div>
+        <div class="brand-title">ChartProof V8 <span class="tag-version">智能审核</span></div>
+        <div class="brand-sub">本地知识库 + 大语言模型 · 越用越懂本科室审核口径</div>
+      </div>
+    </div>
+    <div class="top-right">
+      <span id="modePill" class="pill pill-ok">离线模式</span>
+      <span id="dataDirTop" class="muted xs mono"></span>
+    </div>
+  </header>
+
+  <div class="shell">
+    <aside class="sidebar">
+      <nav class="nav">
+        <button class="nav-item active" data-nav="cases"><span class="nav-ico">▤</span>工作台</button>
+        <button class="nav-item" data-nav="feedback"><span class="nav-ico">✎</span>反馈中心</button>
+        <button class="nav-item" data-nav="skills"><span class="nav-ico">✦</span>技能包</button>
+        <button class="nav-item" data-nav="kb"><span class="nav-ico">▦</span>知识库</button>
+        <button class="nav-item" data-nav="llm"><span class="nav-ico">◈</span>模型日志</button>
+      </nav>
+      <div class="sidebar-foot">
+        <div class="muted xs">本地知识库 + 大语言模型</div>
+        <div class="muted xs" style="margin-top:4px;">技能包与知识库均为本机 Markdown 文件，修改后立即生效并自动留档历史版本。</div>
+      </div>
+    </aside>
+    <main id="main" class="content" aria-live="polite"></main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <div id="modalRoot"></div>
+  <div id="busy" class="busy hidden">
+    <div class="busy-card">
+      <div class="busy-main"><div class="spinner"></div><div id="busyText">处理中…</div></div>
+      <div id="aiLiveBox" class="ai-live hidden">
+        <div id="aiLiveMeta" class="ai-live-meta"></div>
+        <pre id="aiLiveText" class="ai-live-text"></pre>
+      </div>
+    </div>
+  </div>
+  <script src="/static/app.js?v=8h"></script>
+</body>
+</html>

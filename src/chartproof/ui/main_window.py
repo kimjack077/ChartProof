@@ -546,7 +546,7 @@ class MainWindow(QMainWindow):
             ("回收站与清理…", "recycle"),
             ("任务队列…", "tasks"),
             ("操作日志…", "logs"),
-            ("模型调用记录…", "ai_calls"),
+            ("大模型调用日志…", "ai_calls"),
         ]
         for text, key in entries:
             act = QAction(text, self)

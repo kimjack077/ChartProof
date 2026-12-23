@@ -1,7 +1,7 @@
 """识别（V7 FR-06～FR-08）：文本层有效的页面直接提取文字和位置；其余页面和照片在本机离线识别。
 
-- PDF：逐页判定文本层是否有效；有效页不调用识别；无效页转图片识别。另对首页做一次抽样核对
-  （文本层“看似有效”但与页面显示不符时，整份转识别）。
+- PDF：逐页判定文本层是否有效；有效页直接提取、不调用 OCR；无效页转图片识别。
+  默认不再对文字层有效页额外跑 OCR 抽样（可在设置 ocr.verify_text_layer 显式开启首页抽样核对）。
 - 照片：按 EXIF 校正方向、裁边、（可选）去歪斜、增强后识别；一图两页时拆成两页。
 - 原始文件不动；工作副本（页面图）存入 working/<document_id>/pages/，并记录变换参数。
 - 识别模型在应用生命周期内只加载一次；运行时不联网。
@@ -71,12 +71,21 @@ class PageOutput:
 
 
 class Recognizer:
-    def __init__(self, settings: Any, *, backend: OcrBackend | None = None, verify_text_layer: bool = True):
+    def __init__(self, settings: Any, *, backend: OcrBackend | None = None, verify_text_layer: bool | None = None):
         self.settings = settings
-        self.verify_text_layer = verify_text_layer
+        # None：跟随设置 ocr.verify_text_layer（默认关闭，文字层有效的 PDF 全程不调用 OCR）
+        self._verify_text_layer_override = verify_text_layer
         self._backend = backend
         self._lock = threading.Lock()
         self.last_elapsed = 0.0
+
+    @property
+    def verify_text_layer(self) -> bool:
+        if self._verify_text_layer_override is not None:
+            return bool(self._verify_text_layer_override)
+        if self.settings is None:
+            return False
+        return bool(self.settings.get("ocr.verify_text_layer", False))
 
     # ------------------------------------------------------------------ 识别后端
     @property

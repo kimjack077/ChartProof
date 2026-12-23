@@ -52,7 +52,11 @@
     settings: null,
     backups: null,
     logs: [],
+    aiCalls: null,
+    aiBaselineSeq: 0,
+    aiLiveSnapshot: null,
   };
+  let aiLiveTimer = null;
 
   // ------------------------------------------------------------------ 工具
   function esc(v) {
@@ -87,12 +91,69 @@
     busyEl.classList.add("hidden");
   }
 
+  function renderAiLive(snapshot) {
+    const box = document.getElementById("aiLiveBox");
+    const meta = document.getElementById("aiLiveMeta");
+    const pre = document.getElementById("aiLiveText");
+    if (!box || !meta || !pre) return;
+    const baseline = state.aiBaselineSeq || 0;
+    const active = (snapshot.active || []).filter((x) => x.seq > baseline);
+    const recent = (snapshot.recent || []).filter((x) => x.seq > baseline);
+    const item = active.length ? active[active.length - 1] : recent[0];
+    if (!item) {
+      box.classList.add("hidden");
+      return;
+    }
+    box.classList.remove("hidden");
+    const statusText = item.status === "running" ? "分析中" : item.status === "ok" ? "已完成" : "调用失败";
+    const usage = item.usage || null;
+    const tokenText = usage ? ` ｜ tokens 输入 ${usage.prompt_tokens} / 输出 ${usage.completion_tokens} / 合计 ${usage.total_tokens}` : "";
+    const modelText = `${item.provider ? item.provider + " / " : ""}${item.model || "等待分配模型…"}`;
+    meta.textContent = `大模型${statusText}：${item.label || item.call_type || ""} ｜ 模型 ${modelText}${tokenText}${item.error ? " ｜ " + item.error : ""}`;
+    pre.textContent = item.text || (item.status === "running" ? "已发送请求，等待模型返回…" : "（无输出内容）");
+    pre.scrollTop = pre.scrollHeight;
+  }
+
+  async function pollAiLive() {
+    try {
+      const snap = await api("/api/ai/live");
+      state.aiLiveSnapshot = snap;
+      if (!busyEl.classList.contains("hidden")) renderAiLive(snap);
+    } catch (e) {
+      /* 忽略轮询失败，不影响主流程 */
+    }
+  }
+
+  function startAiLivePolling() {
+    if (aiLiveTimer) return;
+    aiLiveTimer = setInterval(pollAiLive, 500);
+  }
+
+  function stopAiLivePolling() {
+    if (aiLiveTimer) {
+      clearInterval(aiLiveTimer);
+      aiLiveTimer = null;
+    }
+  }
+
   async function withBusy(text, fn) {
     showBusy(text);
     await new Promise((r) => setTimeout(r, 40));
     try {
+      const live = await api("/api/ai/live");
+      state.aiLiveSnapshot = live;
+      state.aiBaselineSeq = live.seq || 0;
+      renderAiLive(live);
+    } catch (e) {
+      state.aiBaselineSeq = 0;
+    }
+    startAiLivePolling();
+    try {
       return await fn();
     } finally {
+      stopAiLivePolling();
+      const box = document.getElementById("aiLiveBox");
+      if (box) box.classList.add("hidden");
       hideBusy();
     }
   }
@@ -246,7 +307,7 @@
     if (parts[0] === "case" && parts[1]) {
       return { view: "workbench", caseId: parseInt(parts[1], 10) || null };
     }
-    const view = ["workbench", "rules", "templates", "settings"].includes(parts[0]) ? parts[0] : "workbench";
+    const view = ["workbench", "ai", "rules", "templates", "settings"].includes(parts[0]) ? parts[0] : "workbench";
     return { view, caseId: null };
   }
 
@@ -282,6 +343,9 @@
           state.selectedDocId = null;
           await loadCases();
         }
+      } else if (state.view === "ai") {
+        state.aiCalls = null;
+        state.aiCalls = await api("/api/ai/calls?limit=500");
       } else if (state.view === "rules") {
         if (!state.rules) state.rules = await api("/api/rules");
       } else if (state.view === "templates") {
@@ -311,6 +375,8 @@
     if (state.view === "workbench") {
       if (state.caseId) renderCaseDetail();
       else renderWorkbenchHome();
+    } else if (state.view === "ai") {
+      renderAiCalls();
     } else if (state.view === "rules") {
       renderRules();
     } else if (state.view === "templates") {
@@ -584,7 +650,7 @@
   function renderPreviewPanel(doc) {
     if (!doc || !state.docDetail) {
       return `
-        <div class="panel">
+        <div class="panel" id="centerPanel">
           <div class="panel-head"><span>原页预览</span></div>
           <div class="panel-body"><div class="empty-hint">还没有文书可预览。<br>点击左上角“＋ 导入”添加 HIS 导出的 PDF 或照片，导入完成后会自动校对。</div></div>
         </div>`;
@@ -592,6 +658,8 @@
     const detail = state.docDetail;
     const pages = detail.pages || [];
     const page = pages.find((p) => p.page_index === state.pageIndex) || pages[0] || null;
+    const ps = detail.parse_summary || { pages: pages.length, text_pdf_pages: pages.filter((p) => p.is_text_pdf).length, ocr_pages: pages.filter((p) => p.is_text_pdf === false).length };
+    const parseInfo = ps.ocr_pages ? `文字层直提 ${ps.text_pdf_pages}/${ps.pages} 页，OCR ${ps.ocr_pages} 页` : `全部 ${ps.pages} 页文字层直接提取（无需 OCR）`;
     const pageOptions = pages.map((p) => `<option value="${p.page_index}" ${p.page_index === state.pageIndex ? "selected" : ""}>第 ${p.page_index} 页 / 共 ${pages.length} 页</option>`).join("");
     const docStatus = detail.document.status;
     let stage = "";
@@ -641,11 +709,11 @@
             </div>
           </div>`;
       } else {
-        blockEditor = `<div class="block-editor muted xs">点击页面上的文字框可修正识别文字；点击右侧问题可高亮定位。${page.diagnosis ? `　本页说明：${esc(page.diagnosis)}` : ""}</div>`;
+        blockEditor = `<div class="block-editor muted xs">本页解析方式：${esc(page.pipeline_label || "—")}。点击页面上的文字框可修正识别文字；点击右侧问题可高亮定位。${page.diagnosis ? `　本页说明：${esc(page.diagnosis)}` : ""}</div>`;
       }
     }
     return `
-      <div class="panel">
+      <div class="panel" id="centerPanel">
         <div class="panel-head">
           <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(doc.doc_type_code ? `[${doc.doc_type_code}] ` : "")}${esc(doc.title)}</span>
           ${badge(docStatus === "handled" ? "已在 HIS 修改" : docStatus === "pending" ? "待校对" : docStatus === "ready" ? "已校对" : docStatus || "—", docStatus === "handled" ? "badge-ok" : "badge-muted")}
@@ -656,6 +724,7 @@
           <button class="btn btn-sm" data-action="page-next" ${!page || !pages.length || page.page_index >= pages[pages.length - 1].page_index ? "disabled" : ""}>下一页</button>
           <label class="checkbox"><input type="checkbox" data-change="toggle-blocks" ${state.showBlocks ? "checked" : ""}> 显示文字块</label>
           <span class="spacer"></span>
+          ${badge(parseInfo, ps.ocr_pages ? "badge-warn" : "badge-ok")}
           <button class="btn btn-sm" data-action="his-toggle" data-id="${doc.id}" data-done="${docStatus === "handled" ? "0" : "1"}">${docStatus === "handled" ? "撤销“已在 HIS 修改”" : "标记已在 HIS 修改"}</button>
         </div>
         ${stage}
@@ -1026,6 +1095,89 @@
       </div>`;
   }
 
+  function renderAiCalls() {
+    const data = state.aiCalls;
+    if (!data) {
+      mainEl.innerHTML = '<div class="loading-block">正在加载大模型调用日志…</div>';
+      return;
+    }
+    const s = data.summary || {};
+    const calls = data.calls || [];
+    const providers = (data.providers || []).map((p) => `${esc(p.name)}（${esc(p.model)}${p.has_key ? "" : "，未配置密钥"}）`).join("　") || "未配置可用模型";
+    const byType = (data.by_type || []).map((t) => `<span class="pill pill-muted">${esc(t.label)}：${t.calls} 次 / ${t.total_tokens} tokens</span>`).join(" ");
+    const rows = calls.map((r) => `
+      <tr>
+        <td class="nowrap xs">${esc(fmtTime(r.started_at))}</td>
+        <td>${badge(r.type_label || r.call_type || "—", "badge-info")}</td>
+        <td class="xs">${esc(r.model || "—")}</td>
+        <td class="xs">${esc(r.case_code || "—")}${r.document_title ? `<div class="muted xs">${esc(r.document_title)}</div>` : ""}</td>
+        <td class="xs">${esc(r.rule_no || "—")}</td>
+        <td class="xs">${esc(r.masked_label || "—")}</td>
+        <td>${badge(r.status === "ok" ? "成功" : r.status === "failed" ? "失败" : "进行中", r.status === "ok" ? "badge-ok" : r.status === "failed" ? "badge-danger" : "badge-warn")}</td>
+        <td class="mono xs">${r.prompt_tokens ?? 0}</td>
+        <td class="mono xs">${r.completion_tokens ?? 0}</td>
+        <td class="mono xs"><b>${r.total_tokens ?? 0}</b></td>
+        <td class="mono xs">${r.duration_ms != null ? (r.duration_ms / 1000).toFixed(1) + " 秒" : "—"}</td>
+        <td class="xs">${esc(r.error_message || "")}</td>
+        <td><button class="btn btn-xs" data-action="ai-call-detail" data-id="${r.id}">详情</button></td>
+      </tr>`).join("");
+    mainEl.innerHTML = `
+      <div class="page-head">
+        <div><h1 class="page-title">大模型调用日志</h1><div class="page-sub">记录每次大模型调用的模型、耗时、状态与 token 消耗；请求与响应原文仅保存在本机数据目录 ai/calls/，不记录 API Key。</div></div>
+        <div class="row"><button class="btn" data-action="reload-ai-calls">刷新</button></div>
+      </div>
+      <div class="card" style="margin-bottom:12px;">
+        <div class="kv">
+          <div class="k">当前状态</div><div class="v">${badge(data.status || "—", data.llm_enabled ? "badge-purple" : "badge-ok")}</div>
+          <div class="k">可用模型</div><div class="v">${providers}</div>
+          <div class="k">按类型</div><div class="v">${byType || "暂无调用"}</div>
+        </div>
+        <div class="muted xs" style="margin-top:8px;">可在“设置与备份 → 大模型辅助”中开启或关闭；开启后校对过程中会实时显示模型输出。</div>
+      </div>
+      <div class="stat-grid">
+        <div class="stat-card"><div class="stat-num">${s.calls ?? 0}</div><div class="stat-label">调用次数（成功 ${s.ok ?? 0} / 失败 ${s.failed ?? 0}）</div></div>
+        <div class="stat-card primary"><div class="stat-num">${s.total_tokens ?? 0}</div><div class="stat-label">累计消耗 token（合计）</div></div>
+        <div class="stat-card"><div class="stat-num">${s.prompt_tokens ?? 0}</div><div class="stat-label">输入 Prompt tokens</div></div>
+        <div class="stat-card"><div class="stat-num">${s.completion_tokens ?? 0}</div><div class="stat-label">输出 Completion tokens</div></div>
+      </div>
+      <div class="card">
+        <div class="table-wrap">
+          <table class="tbl">
+            <thead><tr><th>时间</th><th>类型</th><th>模型</th><th>患者组 / 文书</th><th>规则/条款</th><th>遮蔽</th><th>状态</th><th>Prompt</th><th>Completion</th><th>Total</th><th>耗时</th><th>错误</th><th></th></tr></thead>
+            <tbody>${rows || '<tr><td colspan="13" class="empty-row">暂无大模型调用记录。开启大模型辅助并完成一次校对后，这里会显示每次调用及 token 消耗。</td></tr>'}</tbody>
+          </table>
+        </div>
+        <div class="muted xs" style="margin-top:8px;">上方合计为最近 ${calls.length} 条调用记录；超过 500 条时只展示最近记录。</div>
+      </div>`;
+  }
+
+  async function showAiCallDetail(id) {
+    try {
+      const detail = await api(`/api/ai/calls/${id}`);
+      const r = detail.call || {};
+      const tr = detail.transcript || {};
+      openModal({
+        title: `大模型调用详情 #${r.id ?? id}`,
+        wide: true,
+        body: `
+          <div class="kv" style="margin-bottom:10px;">
+            <div class="k">时间 / 耗时</div><div class="v">${esc(fmtTime(r.started_at))} → ${esc(fmtTime(r.finished_at))}${r.duration_ms != null ? `（${(r.duration_ms / 1000).toFixed(1)} 秒）` : ""}</div>
+            <div class="k">类型 / 模型</div><div class="v">${esc(r.type_label || r.call_type || "")} ｜ ${esc(r.model || tr.model || "—")}</div>
+            <div class="k">患者组 / 文书</div><div class="v">${esc(r.case_code || "—")}　${esc(r.document_title || "")}</div>
+            <div class="k">状态</div><div class="v">${esc(r.status || "—")}${r.error_message ? "　" + esc(r.error_message) : ""}</div>
+            <div class="k">Token 用量</div><div class="v">输入 ${r.prompt_tokens ?? 0} ｜ 输出 ${r.completion_tokens ?? 0} ｜ 合计 ${r.total_tokens ?? 0}</div>
+          </div>
+          <div class="card-title">请求（已脱敏，不含密钥）</div>
+          <pre class="code-box">${esc(tr.prompt || "（无请求内容留存）")}</pre>
+          <div class="card-title" style="margin-top:10px;">响应</div>
+          <pre class="code-box">${esc(tr.answer || "（无响应内容留存）")}</pre>`,
+        footer: `<button class="btn btn-primary" data-action="close-modal">关闭</button>`,
+      });
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
   function renderSettings() {
     const s = state.settings;
     const b = state.backups;
@@ -1035,19 +1187,43 @@
     }
     const print = s.print || {};
     const quality = s.quality || {};
+    const llm = s.llm || {};
+    const llmProviders = (llm.providers || []).map((p) => `${esc(p.name)}（${esc(p.model)}${p.has_key ? "" : "，未配置密钥"}）`).join("　") || "未配置可用模型";
     const backups = (b && b.backups) || [];
     const logs = state.logs || [];
     mainEl.innerHTML = `
-      <div class="page-head"><div><h1 class="page-title">设置与备份</h1><div class="page-sub">网页版与桌面版共用同一数据目录；这里可以调整打印隐私选项、立即备份或恢复。</div></div></div>
+      <div class="page-head"><div><h1 class="page-title">设置与备份</h1><div class="page-sub">网页版与桌面版共用同一数据目录；这里可以调整大模型辅助、打印隐私选项、立即备份或恢复。</div></div></div>
       <div class="card" style="margin-bottom:12px;">
         <div class="card-title">当前状态</div>
         <div class="kv">
           <div class="k">当前操作人</div><div class="v">${esc(s.operator)}（打开即用，无需登录）</div>
-          <div class="k">运行模式</div><div class="v">${badge(s.mode, s.llm_enabled ? "badge-purple" : "badge-ok")}　大模型辅助默认关闭；如需配置请在桌面版“设置 → 大模型辅助设置”中进行。</div>
+          <div class="k">运行模式</div><div class="v">${badge(s.mode, s.llm_enabled ? "badge-purple" : "badge-ok")}　${s.llm_enabled ? "大模型辅助已开启，校对时会显示实时输出并记录 token 消耗。" : "离线模式：大模型辅助已关闭，软件不发起任何网络请求。"}</div>
           <div class="k">数据目录</div><div class="v mono xs">${esc(s.data_dir)}</div>
           <div class="k">版本</div><div class="v">应用 ${esc((s.version && s.version.app_version) || "—")}　预置 ${esc((s.version && s.version.presets_version) || "—")}　规则 ${esc((s.version && s.version.rules_total) || "—")} 条</div>
           <div class="k">质量阈值（临时值）</div><div class="v">字段置信度门槛 ${esc(quality.default_min_confidence ?? "—")}　每页最少文字块 ${esc(quality.page_min_blocks ?? "—")}　平均置信度下限 ${esc(quality.page_min_mean_confidence ?? "—")}</div>
         </div>
+      </div>
+
+      <div class="card" style="margin-bottom:12px;">
+        <div class="card-title">大模型辅助 ${badge(llm.enabled ? "已开启" : "离线关闭", llm.enabled ? "badge-purple" : "badge-ok")}</div>
+        <div class="modal-note">开启后，校对时会把脱敏后的跨文书摘要与匹配到的评价标准条款发送到模型接口做语义审核；模型输出只作为“AI 提示”复核项，不自动判定合格或不合格。校对弹窗会实时显示模型输出，每次调用的 token 消耗记录在“大模型日志”中。</div>
+        <div class="kv" style="margin-bottom:10px;">
+          <div class="k">当前状态</div><div class="v">${esc(llm.status || "—")}</div>
+          <div class="k">可用模型</div><div class="v">${llmProviders}</div>
+        </div>
+        <div class="row" style="gap:16px;margin-bottom:8px;">
+          <label class="checkbox"><input type="checkbox" id="setLlmEnabled" ${llm.enabled ? "checked" : ""}> 启用大模型辅助（开启前会再次确认）</label>
+          <label class="checkbox"><input type="checkbox" id="setLlmMask" ${llm.mask !== false ? "checked" : ""}> 发送前脱敏患者标识</label>
+        </div>
+        <div class="row" style="margin-bottom:10px;">
+          <div class="field" style="min-width:160px;"><label>单次超时（秒）</label><input class="input" id="setLlmTimeout" type="number" min="5" max="600" value="${esc(llm.timeout ?? 60)}"></div>
+        </div>
+        <div class="row">
+          <button class="btn btn-primary" data-action="save-llm-settings">保存大模型设置</button>
+          <button class="btn" data-action="test-llm">测试连接</button>
+          <button class="btn btn-ghost" data-action="open-ai-logs">查看调用日志与 token 消耗</button>
+        </div>
+        <div class="muted xs" style="margin-top:6px;">API Key 只保存在本机数据目录 config/llm.key 或环境变量，不写入数据库、日志、导出与备份。</div>
       </div>
 
       <div class="card" style="margin-bottom:12px;">
@@ -1115,6 +1291,38 @@
     return ((state.workspace && state.workspace.reviews) || []).find((r) => r.id === id);
   }
 
+  function updateLocatedView(pageChanged) {
+    const ws = state.workspace;
+    const oldCenter = document.getElementById("centerPanel");
+    if (!ws || !oldCenter) {
+      render();
+      return;
+    }
+    const docs = ws.documents || [];
+    // 1) 左侧文书列表仅切换选中态，不重建列表
+    document.querySelectorAll(".doc-list .doc-item").forEach((el) => {
+      el.classList.toggle("active", Number(el.dataset.id) === Number(state.selectedDocId));
+    });
+    // 2) 只替换中间的 PDF 预览面板，保留整页与右侧清单的滚动位置
+    const stageScroll = (document.getElementById("previewStage") || {}).scrollTop || 0;
+    const currentDoc = docs.find((d) => Number(d.id) === Number(state.selectedDocId)) || null;
+    const holder = document.createElement("div");
+    holder.innerHTML = renderPreviewPanel(currentDoc);
+    const newPanel = holder.firstElementChild;
+    if (newPanel) {
+      oldCenter.replaceWith(newPanel);
+      const stage = document.getElementById("previewStage");
+      if (stage) stage.scrollTop = pageChanged ? 0 : stageScroll;
+    }
+    // 3) 右侧清单仅更新高亮卡片，不重建列表
+    document.querySelectorAll(".right-body .item-card").forEach((el) => {
+      const id = el.dataset.id;
+      const action = el.dataset.action;
+      const active = (action === "locate-issue" && Number(state.highlightIssueId) === Number(id)) || (action === "locate-review" && state.highlightIssueId === `r${id}`);
+      el.classList.toggle("active", active);
+    });
+  }
+
   async function locateItem(item, key) {
     if (!item) return;
     const docId = item.document_id;
@@ -1122,9 +1330,11 @@
       toast("该事项未关联到具体文书页面");
       return;
     }
+    const prevDocId = state.selectedDocId;
+    const prevPage = state.pageIndex;
     if (key !== undefined) state.highlightIssueId = key;
     state.highlightBBox = Array.isArray(item.bbox_json) && item.bbox_json.length === 4 ? item.bbox_json : null;
-    if (docId !== state.selectedDocId) {
+    if (Number(docId) !== Number(state.selectedDocId)) {
       state.selectedDocId = docId;
       state.docDetail = await api(`/api/documents/${docId}`);
     }
@@ -1132,15 +1342,14 @@
     const wanted = item.page_index || (pages[0] && pages[0].page_index) || 1;
     state.pageIndex = pages.some((p) => p.page_index === wanted) ? wanted : (pages[0] && pages[0].page_index) || 1;
     state.selectedBlockId = null;
-    render();
-    const target = document.getElementById("previewStage");
-    if (target) target.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    const pageChanged = Number(docId) !== Number(prevDocId) || state.pageIndex !== prevPage;
+    updateLocatedView(pageChanged);
   }
 
   async function proofreadCase(documentId) {
     if (!state.caseId) return;
     try {
-      const res = await withBusy("正在本地识别文字并执行规则，请稍候…", () =>
+      const res = await withBusy("正在本地识别文字、执行规则；如已开启大模型辅助，下方会实时显示模型分析过程…", () =>
         apiJson(`/api/cases/${state.caseId}/proofread`, "POST", documentId ? { document_id: documentId } : {})
       );
       const s = res.summary || {};
@@ -1700,6 +1909,62 @@
     }
   }
 
+  async function saveLlmSettings() {
+    const enabledEl = document.getElementById("setLlmEnabled");
+    const maskEl = document.getElementById("setLlmMask");
+    const timeoutEl = document.getElementById("setLlmTimeout");
+    if (!enabledEl) return;
+    const wasEnabled = !!(state.settings && state.settings.llm && state.settings.llm.enabled);
+    const enabled = enabledEl.checked;
+    if (enabled && !wasEnabled) {
+      const ok = await confirmDialog(
+        "开启大模型辅助——知情确认",
+        "开启后，校对时会把脱敏后的患者摘要与评价标准条款发送到所配置的模型接口；模型输出只作为“AI 提示”复核项进入复核清单，不自动判定合格或不合格。<br><br>确认开启吗？",
+        "确认开启"
+      );
+      if (!ok) {
+        enabledEl.checked = false;
+        return;
+      }
+    }
+    const body = {
+      llm_enabled: enabled,
+      llm_mask: maskEl ? maskEl.checked : true,
+      llm_timeout: parseInt(timeoutEl ? timeoutEl.value : "60", 10) || 60,
+    };
+    try {
+      await apiJson("/api/settings", "PATCH", body);
+      toast(enabled ? "大模型辅助已开启" : "大模型辅助已关闭");
+      await loadOverview();
+      state.settings = await api("/api/settings");
+      state.logs = (await api("/api/logs?limit=40")).logs || [];
+      renderSettings();
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
+  async function testLlm() {
+    try {
+      const res = await withBusy("正在测试大模型连接（大模型输出会实时显示）…", () => apiJson("/api/ai/test", "POST", {}));
+      if (res.ok) {
+        openModal({
+          title: "模型连接测试成功",
+          body: `<div class="modal-note">模型：${esc(res.provider || "")} / ${esc(res.model || "")}，耗时 ${esc(res.elapsed)} 秒</div><pre class="code-box">${esc(res.text || "")}</pre>`,
+          footer: `<button class="btn btn-primary" data-action="close-modal">关闭</button>`,
+        });
+      } else {
+        openModal({
+          title: "模型连接测试失败",
+          body: `<div class="modal-warn">${esc(res.error || "未知错误")}</div>`,
+          footer: `<button class="btn btn-primary" data-action="close-modal">关闭</button>`,
+        });
+      }
+    } catch (err) {
+      toast(err.message, "err");
+    }
+  }
+
   async function backupNow() {
     try {
       const res = await withBusy("正在备份数据库与原始文件…", () => apiJson("/api/backups", "POST", {}));
@@ -1880,6 +2145,17 @@
         renderRules();
       } else if (action === "save-print-settings") {
         await savePrintSettings();
+      } else if (action === "save-llm-settings") {
+        await saveLlmSettings();
+      } else if (action === "test-llm") {
+        await testLlm();
+      } else if (action === "reload-ai-calls") {
+        state.aiCalls = await api("/api/ai/calls?limit=500");
+        renderAiCalls();
+      } else if (action === "ai-call-detail") {
+        await showAiCallDetail(id);
+      } else if (action === "open-ai-logs") {
+        navigate("#/ai");
       } else if (action === "backup-now") {
         await backupNow();
       } else if (action === "backup-verify") {
