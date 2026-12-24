@@ -11,14 +11,14 @@ from pathlib import Path
 from typing import Any
 
 from .config import V8Paths
-from .llm import LlmCancelled, LlmClient, LlmError
+from .llm import LlmCancelled, LlmClient
 from .log import log_error, log_info, log_warning
 from .store import V8Store, guess_doc_type
 from .util import now_iso, safe_filename
 
 ALLOWED_CATEGORIES = ("跨文书矛盾", "记录缺失", "临床逻辑", "时间错误", "术语规范", "其他")
 ALLOWED_SEVERITIES = ("高", "中", "低")
-MARKDOWN_FORMAT_MARK = "解析增强版"  # 解析格式标记：缺少该标记的旧文书在下次审核时按新版解析重建 Markdown
+MARKDOWN_FORMAT_MARK = "解析增强版v2"  # 解析格式标记：缺少该标记的旧文书在下次审核时按新版解析重建 Markdown
 
 
 # ------------------------------------------------------------------ PDF 导入与预览
@@ -80,74 +80,156 @@ def _parse_pdf_file(file_path: Path, original_name: str) -> dict[str, Any]:
             }
         )
     title = Path(original_name).stem.strip() or "未命名文书"
+    # 文书类别优先看 PDF 正文标题/表头（医院导出文件名常是患者姓名或随机编号），再用文件名兜底
+    head_text = "\n".join(
+        "\n".join(str(b.get("text") or "") for b in page.get("blocks") or []) + "\n" + str(page.get("text") or "")[:400]
+        for page in pages[:2]
+    )
+    doc_type = guess_doc_type(title)
+    type_basis = "文件名" if doc_type else ""
+    if doc_type is None:
+        doc_type = guess_doc_type(head_text)
+        type_basis = "正文标题" if doc_type else ""
     note = f"共 {info.page_count} 页：{ok_pages} 页文字层直接提取"
     if ok_pages < info.page_count:
         note += f"，{info.page_count - ok_pages} 页无有效文字层（MVP 暂不 OCR）"
     if ok_pages:
         note += f"，已生成 Markdown 表格（{table_count} 个）" if table_count else "，已生成 Markdown 文本"
         note += f"，{MARKDOWN_FORMAT_MARK}"
+    if type_basis:
+        note += f"，类别识别依据：{type_basis}"
     return {
         "title": title,
-        "doc_type": guess_doc_type(title),
+        "doc_type": doc_type,
         "page_count": info.page_count,
         "parse_note": note,
         "pages": pages,
     }
 
 
+_LABEL_WORD_SET = {
+    "性别", "年龄", "科室", "科别", "床号", "住院号", "病案号", "入院日期", "出院日期", "姓名",
+    "孕产次", "预产期", "胎位", "诊断", "备注", "日期", "时间",
+}
+_NEXT_IDENTITY_LABEL = r"(?:性\s*别|年\s*龄|病\s*案\s*号|住\s*院\s*号|科\s*室|科\s*别|床\s*号|入\s*院\s*日\s*期|孕\s*产\s*次|预\s*产\s*期|胎\s*位|诊\s*断)"
+_DATE_LIKE_RE = re.compile(r"^\s*(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2})?")
+
+
+def _clean_identity_text(text: str) -> str:
+    """把 Markdown 表格管道符与常见分隔符统一为空白，兼容“| 姓名 | 李小明 |”形式。"""
+    return re.sub(r"[|｜]", " ", str(text or ""))
+
+
 def _parse_identity_text(text: str) -> dict[str, str]:
     info: dict[str, str] = {}
-    m = re.search(r"姓\s*名\s*[:：]?\s*([\u4e00-\u9fff·]{2,10}?(?:之[子女])?)(?=\s|$|性\s*别|年\s*龄|病\s*案|住\s*院|科\s*室|床\s*号)", text)
+    raw = _clean_identity_text(text)
+
+    def _next_label_boundary(rest: str) -> str:
+        # 取标签后到下一个已知标签/换行/标点之间的值
+        stop = re.search(rf"(?=\s*(?:{_NEXT_IDENTITY_LABEL})|\n|[;；,，])", rest)
+        return rest[: stop.start()] if stop else rest
+
+    m = re.search(r"姓\s*名\s*[:：]?\s*", raw)
     if m:
-        info["patient_name"] = m.group(1).strip()
-    if "patient_name" not in info:
-        m = re.search(r"姓\s*名\s*[:：]\s*([\u4e00-\u9fff·]{2,10})", text)
-        if m:
-            info["patient_name"] = m.group(1).strip()
-    m = re.search(r"(?:病\s*案\s*号|住\s*院\s*号)\s*[:：]?\s*([A-Za-z0-9_\-]{3,30})", text)
+        value = _next_label_boundary(raw[m.end():])
+        name = re.sub(r"\s+", "", value).strip("·")
+        if (
+            2 <= len(name) <= 12
+            and re.fullmatch(r"[\u4e00-\u9fff·]+", name)
+            and name not in _LABEL_WORD_SET
+            and not re.search(r"日期|性别|年龄|科室|住院|病案|床号", name)
+        ):
+            info["patient_name"] = name
+    m = re.search(r"(?:病\s*案\s*号|住\s*院\s*号)\s*[:：]?\s*", raw)
     if m:
-        info["inpatient_no"] = m.group(1).strip()
-    m = re.search(r"床\s*号\s*[:：]?\s*([A-Za-z0-9\u4e00-\u9fff]{1,8})", text)
+        value = _next_label_boundary(raw[m.end():]).strip()
+        token = re.match(r"[A-Za-z0-9][A-Za-z0-9_\-]{2,29}", value)
+        if token:
+            candidate = token.group(0).strip()
+            if candidate not in _LABEL_WORD_SET and not _DATE_LIKE_RE.match(candidate):
+                info["inpatient_no"] = candidate
+    m = re.search(r"床\s*号\s*[:：]?\s*", raw)
     if m:
-        info["bed_no"] = m.group(1).strip()
-    m = re.search(r"入\s*院\s*日\s*期\s*[:：]?\s*(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", text)
+        value = _next_label_boundary(raw[m.end():]).strip()
+        token = re.match(r"[A-Za-z0-9\u4e00-\u9fff]{1,8}", value)
+        if token:
+            candidate = token.group(0).strip()
+            if candidate not in _LABEL_WORD_SET and not _DATE_LIKE_RE.match(candidate) and not candidate.startswith(("住院", "病案", "性别", "年龄", "科室")):
+                info["bed_no"] = candidate
+    m = re.search(r"入\s*院\s*日\s*期\s*[:：]?\s*(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", raw)
     if m:
         info["admission_date"] = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-    # HIS 打印文本中“科室 产房”不一定带冒号
-    m = re.search(r"科\s*室\s*[:：]?\s*([\u4e00-\u9fff]{2,10})", text)
+    # HIS 打印文本中“科室 产房/科别 产房”不一定带冒号
+    m = re.search(r"(?:科\s*室|科\s*别)\s*[:：]?\s*", raw)
     if m:
-        info["department"] = m.group(1).strip()
+        value = _next_label_boundary(raw[m.end():]).strip()
+        token = re.match(r"[\u4e00-\u9fff]{2,10}", value)
+        if token:
+            candidate = token.group(0)
+            if candidate not in _LABEL_WORD_SET and not _DATE_LIKE_RE.match(candidate):
+                info["department"] = candidate
     return info
 
 
 def _extract_identity(pages: list[dict[str, Any]]) -> dict[str, str]:
-    """从 PDF 文字层自动识别患者基本信息（姓名/住院号/床号/入院日期/科室）。"""
-    texts = [str(p.get("text") or "") for p in pages]
-    info = _parse_identity_text("\n".join(texts[:2]))
-    if not (info.get("patient_name") or info.get("inpatient_no")):
-        # 前两页未识别时扩大到全部页面，减少带封面/续页 PDF 被误判为“无身份”
-        extra = _parse_identity_text("\n".join(texts))
-        for key, value in extra.items():
-            info.setdefault(key, value)
+    """从 PDF 文字层自动识别患者基本信息（姓名/住院号/床号/入院日期/科室）。
+
+    优先使用原始坐标文字行 blocks（不受表格转 Markdown 排版影响）；每个字段分别向后页补齐，
+    避免前两页只找到病案号就停止扫描导致姓名/入院日期漏识别。
+    """
+    page_texts: list[str] = []
+    for page in pages:
+        blocks = page.get("blocks") or []
+        block_text = "\n".join(str(b.get("text") or "") for b in blocks if str(b.get("text") or "").strip())
+        text = str(page.get("text") or "")
+        page_texts.append(block_text if block_text.strip() else text)
+    info: dict[str, str] = {}
+    wanted = ("patient_name", "inpatient_no", "bed_no", "admission_date", "department")
+    for text in page_texts:
+        if not text.strip():
+            continue
+        parsed = _parse_identity_text(text)
+        for key in wanted:
+            if key not in info and parsed.get(key):
+                info[key] = parsed[key]
+        if all(k in info for k in wanted):
+            break
     return info
 
 
 def _main_inpatient_no(value: Any) -> str:
-    return re.sub(r"[_\-]\d+$", "", str(value or "").strip())
+    """仅剥离明确的母婴副号（如 T1001_1/_2），不能误伤 ZY2026-001 这类本身含连字符的住院号。"""
+    text = str(value or "").strip()
+    return re.sub(r"_[1-9]\d?$", "", text)
+
+
+def _norm_admission_date(value: Any) -> str:
+    return str(value or "").strip()[:10]
 
 
 def _find_import_case(store: V8Store, identity: dict[str, str]) -> dict[str, Any] | None:
-    """按病案号/姓名匹配已有病例；双方都有病案号但不同时视为不同患者，不再按姓名归并。"""
+    """按(住院号+入院日期)/姓名匹配已有病例；双方都有病案号但不同或入院日期明显不同则视为不同就诊。"""
     inpatient = _main_inpatient_no(identity.get("inpatient_no"))
     name = str(identity.get("patient_name") or "").strip()
+    admission = _norm_admission_date(identity.get("admission_date"))
+    same_name_cases: list[dict[str, Any]] = []
     for case in store.list_cases():
         case_inpatient = _main_inpatient_no(case.get("inpatient_no"))
+        case_admission = _norm_admission_date(case.get("admission_date"))
         if inpatient and case_inpatient:
-            if inpatient == case_inpatient:
-                return case
-            continue
-        if name and str(case.get("patient_name") or "").strip() == name:
+            if inpatient != case_inpatient:
+                continue
+            # 同一病案号跨年度/不同入院日期再次入院不能合并成一次就诊记录
+            if admission and case_admission and admission != case_admission:
+                continue
             return case
+        if not inpatient and name and str(case.get("patient_name") or "").strip() == name:
+            if admission and case_admission and admission != case_admission:
+                continue
+            same_name_cases.append(case)
+    # 只有姓名没有病案号：仅当同名候选唯一时才自动归并，多个同名病例不静默选择
+    if not inpatient and len(same_name_cases) == 1:
+        return same_name_cases[0]
     return None
 
 
@@ -241,6 +323,8 @@ def _prepare_pdf_upload(paths: V8Paths, filename: str, data: bytes) -> dict[str,
             pass
         raise
     identity = _extract_identity(parsed["pages"])
+    has_identity = bool(identity.get("patient_name") or identity.get("inpatient_no"))
+    weak_identity = bool(has_identity and not identity.get("inpatient_no"))
     return {
         "filename": filename,
         "original_name": original_name,
@@ -248,7 +332,8 @@ def _prepare_pdf_upload(paths: V8Paths, filename: str, data: bytes) -> dict[str,
         "temp_path": temp_path,
         "parsed": parsed,
         "identity": identity,
-        "has_identity": bool(identity.get("patient_name") or identity.get("inpatient_no")),
+        "has_identity": has_identity,
+        "weak_identity": weak_identity,
         "file_hash": hashlib.sha256(data).hexdigest(),
     }
 
@@ -269,6 +354,7 @@ def _store_prepared_pdf(paths: V8Paths, store: V8Store, prep: dict[str, Any], ca
             "created_case": created_case,
             "reassigned": reassigned,
             "identity_unverified": not prep["has_identity"],
+            "weak_identity": bool(prep.get("weak_identity")),
             "duplicate": True,
         }
     case_dir = paths.originals_dir / str(case_id)
@@ -300,6 +386,7 @@ def _store_prepared_pdf(paths: V8Paths, store: V8Store, prep: dict[str, Any], ca
             "created_case": created_case,
             "reassigned": reassigned,
             "identity_unverified": not prep["has_identity"],
+            "weak_identity": bool(prep.get("weak_identity")),
             "duplicate": False,
         }
     except Exception:
@@ -336,6 +423,7 @@ def auto_import_pdf(paths: V8Paths, store: V8Store, filename: str, data: bytes, 
                 "created_case": False,
                 "reassigned": False,
                 "identity_unverified": not has_identity,
+                "weak_identity": bool(prep.get("weak_identity")),
                 "duplicate": True,
             }
         if has_identity:
@@ -468,6 +556,13 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
                         "merged_to_batch_case": merged,
                     }
                 )
+            elif prep.get("weak_identity"):
+                warnings.append(
+                    {
+                        "name": prep["original_name"],
+                        "message": f"仅识别到姓名（未识别到住院号/病案号），已归入病例 {case.get('case_code') or ''}，请核对文书归属",
+                    }
+                )
         for entry in cases_map.values():
             entry["case"] = store.get_case(entry["case"]["id"]) or entry["case"]
         return {
@@ -593,6 +688,7 @@ def retrieve_kb(store: V8Store, query_text: str, doc_codes: list[str], event_tag
     chunks: list[KbChunk] = []
     for e in entries:
         text = e["body"]
+        manual_tags = [str(t).strip() for t in (e.get("tags") or []) if str(t).strip()]
         chunks.append(
             KbChunk(
                 chunk_id=e["id"],
@@ -600,7 +696,7 @@ def retrieve_kb(store: V8Store, query_text: str, doc_codes: list[str], event_tag
                 category=e.get("category") or "知识库",
                 text=text,
                 doc_types=list(e.get("doc_types") or ["*"]),
-                tags=detect_event_tags(f"{e['title']} {e.get('category') or ''} {text}"),
+                tags=sorted(set(detect_event_tags(f"{e['title']} {e.get('category') or ''} {text}")) | set(manual_tags)),
                 version=str(e.get("version") or 1),
             )
         )
@@ -675,6 +771,7 @@ def _build_audit_prompt(
     masked_digest: str,
     *,
     scope_doc: dict[str, Any] | None = None,
+    date_shifted: bool = False,
 ) -> tuple[str, str]:
     focus = scope_doc is not None
     if focus:
@@ -712,9 +809,15 @@ def _build_audit_prompt(
     freq_no = dedupe_no + 1
     delivery_no = freq_no + 1
     tw_rule = (
-        "电子体温单（TW）属于图形曲线表：文本层中的坐标刻度、图例、●/✘/▲ 符号及单列数字（如疼痛强度刻度、大便/尿量、住院天数）不构成完整逐日记录，"
-        "不得据此报告住院天数、大便次数、血压/疼痛评分频次或缺失类问题（体重栏写“卧床”时可提示未记录具体数值）；仅报告能明确对应表头身份/日期或文字说明的问题；"
+        "电子体温单（TW）属于图形曲线表：文本层中的坐标刻度、图例、●/✘/▲ 符号及曲线区单列数字（如住院天数、刻度数字）不构成完整逐日记录，"
+        "不得据此报告住院天数、血压/疼痛评分频次等图形推断类问题；但体温单上的文字字段（入院生命体征、体重与评估、大便记录、事件时间、表头身份信息）应按表格列名正常核对，明确缺失时应报告；"
+        "体重栏写“卧床”属于科室认可的合规写法，不得作为问题报告；"
         if any(str(d.get("doc_type") or "").upper() == "TW" for d in docs)
+        else ""
+    )
+    date_rule = (
+        "注意：摘要包中的日期已脱敏平移为【D0】【D1】…等相对日期占位符（【D0】为入院当日），请按相对日期理解；不要检查或报告“日期写法不统一/日期格式不一致”。\n"
+        if date_shifted
         else ""
     )
     if focus:
@@ -742,7 +845,7 @@ def _build_audit_prompt(
 {kb_block}
 
 ## 四、患者跨文书摘要包（已脱敏；日期可能平移为【D0】【D1】…等占位符，请按相对日期理解）
-摘要包中同时包含：带列名的跨文书时间线（每行格式为“列名=值”）、以及按文书逐页整理的 Markdown 原文（含表格上下的页眉字段、备注、诊断等页面文字；表格每行对应原 PDF 的同一行，列名与数值一一对应；请优先按表格列名对应关系理解数据）。同类型有多份文书时，方括号标签带 #编号 后缀（如 HL#12），用于区分具体文书。
+{date_rule}摘要包中同时包含：带列名的跨文书时间线（每行格式为“列名=值”）、以及按文书逐页整理的 Markdown 原文（含表格上下的页眉字段、备注、诊断等页面文字；表格每行对应原 PDF 的同一行，列名与数值一一对应；请优先按表格列名对应关系理解数据）。同类型有多份文书时，方括号标签带 #编号 后缀（如 HL#12），用于区分具体文书。
 {masked_digest}
 
 ## 五、输出要求
@@ -753,15 +856,22 @@ def _build_audit_prompt(
 1. 只报告确实存在、临床质控需要核实或修改的问题，最多 50 条，按严重程度从高到低排序；
 2. evidence 必须逐字来自上面的摘要包或对应文书，不得改写、编造；
 3. rule_ref 只能填写上方第二节技能（如方括号/标题后列出的 skill- 开头 ID）或第三节知识条目方括号中**实际列出**的 ID，原样照抄，严禁编造未列出的编号；没有明确引用依据时必须留空字符串 ""。document_title 在同类型多份文书时请带上对应 #编号 标签或确保 evidence 能唯一定位该文书；
-{focus_rule}{missing_no}. 判断某信息“未记录/缺失/未见”前，必须核对该文书全部字段与全部列，不得只看备注列就判定缺失：①逐列核对表格中独立的剂量、滴数/滴速、血压、胎位、检查者/签名、备注等列（例如“遵医嘱静滴缩宫素”所在行的剂量列、滴数列已有数值时，不得判为“未记录剂量、滴速”）；②核对页首/页眉与其他字段（出生时间、性别、病案号、清宫术过程与效果、镇痛效果等常记录在开头或备注中）；③核对前后相邻时间行的复查与转归（处理后下一行已记录胎心恢复、NST 反应型或效果评价时，不得判为“无复查/无处理闭环”，确需提示时只指出具体哪次异常后缺少处理或评价）；④分娩记录已写“分娩镇痛：椎管内麻醉”时不得称“未记录给药/镇痛方式”（只可指出具体药物、疼痛评分或效果评价缺失）；备注已记述清宫术过程与清出组织量、产后观察记录已列阴道出血量时，不得称“清宫/出血量缺失”；⑤含大量“是/否”勾选项的核查类表单（如安全核查记录）的勾选痕迹与手写签名通常不体现在文字层，原文已出现“医师/助产士”等签名栏角色或“是/否”选项文字时，不得直接判定“未勾选/未签名/核查结果缺失”，确需提示只能列为低严重级别并注明“需人工核对原图”。只有全文所有相关位置均无该信息时才可报告，并在 reason 中写明已核对的列/位置；
+{focus_rule}{missing_no}. 判断某信息“未记录/缺失/未见”前，必须核对该文书全部字段与全部列，不得只看备注列就判定缺失：①逐列核对表格中独立的剂量、滴数/滴速、血压、胎位、检查者/签名、备注等列（例如“遵医嘱静滴缩宫素”所在行的剂量列、滴数列已有数值时，不得判为“未记录剂量、滴速”）；②核对页首/页眉与其他字段（出生时间、性别、病案号、清宫术过程与效果、镇痛效果等常记录在开头或备注中）；③核对前后相邻时间行的复查与转归（处理后下一行已记录胎心恢复、NST 反应型或效果评价时，不得判为“无复查/无处理闭环”，确需提示时只指出具体哪次异常后缺少处理或评价）；④分娩记录已写“分娩镇痛：椎管内麻醉”时不得称“未记录给药/镇痛方式”（只可指出具体药物、疼痛评分或效果评价缺失）；备注已记述清宫术过程与清出组织量、产后观察记录已列阴道出血量时，不得称“清宫/出血量缺失”；
+⑥所有文书类型的手写签名、手写勾选痕迹、手写日期通常不体现在 PDF 文字层：不得因文字层看不到就判定“签名空白/记录者签名缺失/未勾选/核查结果缺失”，确需提示只能列为低严重级别并注明“需人工核对原图签名”，且 evidence 不得仅引用签名栏标签；只有全文所有相关位置均无该信息时才可报告，并在 reason 中写明已核对的列/位置；
 {thorough_no}. evidence 必须逐字引用摘要包或原文中包含关键数值/字段的片段（表格行请带列名或整行关键字段），不得改写或编造；evidence 无法在原文核实的条目不要输出；
 {dedupe_no}. 同一问题只输出一条：同一缺失项、同一异常事件或同一句话的不同表述必须合并（例如“无疼痛评分”与“缺复评记录”合并为一条），保留信息最全的表述，禁止换一种说法重复列出；
 {freq_no}. 报告“记录频次不足/间隔不连续/长时间空档”前，必须逐日逐时段核对原文中的记录时间点，并在 reason 中写明缺失的具体日期或时段；未逐条核实不得凭印象报告（例如原文每日实际记录多次体温时，不得称“仅1-2次/日”）；
 {delivery_no}. 核对产程时限时按 24 小时制仔细计算：若第一、第二、第三产程时长之和等于总产程，且各产程时长与宫缩规律、宫口开全、胎儿娩出、胎盘娩出时间点相符，不得报告“产程时限不自洽”；破膜晚于宫口开全属于常见正常过程，不得判为时间颠倒或矛盾；核对出血量/出入量等合计时须逐项相加（“未测量”项不参与求和），相加结果与合计一致时不得报告“合计与逐次之和不符”；
-{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON（最多 50 条）；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；{tw_rule}
+{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON（最多 50 条）；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告（正常过程白名单：临产/破膜/规律宫缩早于入院登记属于常见就诊过程，不得判为时间倒置；同一记录行合并书写产后结局概要，或记录行末患者已分娩，不得判为时间矛盾或要求后续复查；患者转床换床、短时多次调泵属于正常时序推进，不得仅凭此判矛盾）；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；生命体征每 4 小时记录频次仅适用于危重/病重患者，非危重患者不得套用病重频次标准；{tw_rule}
 {confirmed_no}. findings 只允许输出经核实**确实成立**的问题；如果核实后不成立、予以撤回或无需修改，必须直接从 findings 数组中删除，严禁输出“此条不成立/予以撤回/无需修改”这类对象；
 {no_finding_no}. 没有发现问题时输出 {{"findings":[]}}。"""
     return system, prompt
+
+
+def _real_page_text(text: str) -> str:
+    """剔除旧版本解析器合成的“本页全空列”提示行，证据核验只针对真实原文。"""
+    lines = [ln for ln in str(text or "").splitlines() if not ln.strip().startswith("本页全空列")]
+    return "\n".join(lines)
 
 
 def _verify_evidence(
@@ -771,6 +881,8 @@ def _verify_evidence(
     masked_pages: dict[tuple[Any, int], str],
     masked_digest_norm: str,
 ) -> bool:
+    if "本页全空列" in str(evidence or ""):
+        return False
     q = _strip_punct_ws(evidence)
     if not q:
         return False
@@ -778,12 +890,52 @@ def _verify_evidence(
         exact = [t for (did, pno), t in masked_pages.items() if did == document_id and page is not None and pno == page]
         all_doc = [t for (did, _pno), t in masked_pages.items() if did == document_id]
         candidates = exact or all_doc
-        return any(q in _strip_punct_ws(t) for t in candidates)
-    return q in masked_digest_norm or any(q in _strip_punct_ws(text) for text in masked_pages.values())
+        return any(q in _strip_punct_ws(_real_page_text(t)) for t in candidates)
+    return q in masked_digest_norm or any(q in _strip_punct_ws(_real_page_text(text)) for text in masked_pages.values())
+
+
+def _locate_evidence_page(masked_pages: dict[tuple[Any, int], str], document_id: Any, preferred_page: int | None, q: str) -> int | None:
+    """证据在指定页未命中时，按同文书实际命中页自动修正页码。"""
+    if len(q) < 4:
+        return preferred_page
+    pages = sorted(pno for (did, pno) in masked_pages if did == document_id)
+    if preferred_page is not None and preferred_page in pages:
+        if q in _strip_punct_ws(_real_page_text(masked_pages.get((document_id, preferred_page), ""))):
+            return preferred_page
+    for pno in pages:
+        if q in _strip_punct_ws(_real_page_text(masked_pages.get((document_id, pno), ""))):
+            return pno
+    return preferred_page
+
+
+def _related_evidence_docs(docs: list[dict[str, Any]], masked_pages: dict[tuple[Any, int], str], q: str, text_hint: str, matched_doc: dict[str, Any] | None) -> list[dict[str, Any]]:
+    """跨文书问题关联的实际证据文书与页码列表（用于前端跨文书筛选、定位、删除依赖）。"""
+    related: list[dict[str, Any]] = []
+    seen: set[Any] = set()
+    for d in docs:
+        did = d.get("id")
+        if did is None:
+            continue
+        title = str(d.get("title") or "")
+        hit_page: int | None = None
+        if len(q) >= 4:
+            for (k, pno), t in sorted(masked_pages.items(), key=lambda item: item[0][1]):
+                if k == did and q in _strip_punct_ws(_real_page_text(t)):
+                    hit_page = int(pno)
+                    break
+        if hit_page is None and title and title in text_hint:
+            hit_page = 1
+        if hit_page is None and matched_doc is not None and matched_doc.get("id") == did:
+            hit_page = 1
+        if hit_page is not None and did not in seen:
+            seen.add(did)
+            related.append({"document_id": did, "title": title, "page": hit_page})
+    return related
 
 
 _CODE_TAG_RE = re.compile(r"[\[【(（]\s*([A-Za-z]{2,5})\s*[\]】)）]")
 _HASH_ID_RE = re.compile(r"#(\d+)")
+_MISSING_CLAIM_RE = re.compile(r"空白|缺失|未记录|漏记|未填|未签名|未勾选|空缺|无签名|无记录")
 
 
 def _match_document(
@@ -815,7 +967,7 @@ def _match_document(
 
     clean_title = _CODE_TAG_RE.sub("", raw)
     clean_title = _HASH_ID_RE.sub("", clean_title)
-    clean_title = re.sub(rf"^\s*({'|'.join(sorted(known_codes, key=len, reverse=True))})\s*[-—:：]\s*", "", clean_title, flags=re.I) if known_codes else clean_title
+    clean_title = re.sub(rf"^\s*({'|'.join(re.escape(c) for c in sorted(known_codes, key=len, reverse=True))})\s*[-—:：]\s*", "", clean_title, flags=re.I) if known_codes else clean_title
     clean_title = re.sub(r"^[\s\-—:：_]+|[\s\-—:：_]+$", "", clean_title)
     clean_low = clean_title.lower()
     raw_low = raw.lower()
@@ -884,7 +1036,10 @@ def _is_retracted_finding(title: str, reason: str, suggestion: str) -> bool:
     return False
 
 
-_RULE_ID_SEARCH_RE = re.compile(r"(?:QS-\d+|KB-[A-Z0-9][A-Z0-9_-]*|STD-[A-Z0-9][A-Z0-9_-]*|skill-[A-Za-z0-9][A-Za-z0-9_-]*)", re.IGNORECASE)
+_RULE_ID_SEARCH_RE = re.compile(
+    r"(?:QS-\d+|KB-[A-Z0-9][A-Z0-9_-]*|STD-[A-Z0-9][A-Z0-9_-]*|skill-[A-Za-z0-9][A-Za-z0-9_-]*|R-[A-Za-z]+-\d+)",
+    re.IGNORECASE,
+)
 
 
 def _filter_rule_ref(rule_ref: str, valid_rule_refs: set[str] | None) -> str:
@@ -898,20 +1053,29 @@ def _filter_rule_ref(rule_ref: str, valid_rule_refs: set[str] | None) -> str:
         if val and val not in kept:
             kept.append(val)
 
+    def canon_for(raw_id: str) -> str | None:
+        if re.match(r"^R-", raw_id, re.IGNORECASE):
+            # V7 旧规则号（R-TW-01 等）在 V8 没有可执行规则，禁止出现在依据中
+            return None
+        return valid_low.get(raw_id.lower()) or valid_low.get(re.sub(r"-v\d+$", "", raw_id, flags=re.I).lower())
+
     # 只按明确枚举分隔符切分，保留标准号中的 / 与普通说明文字中的空格
     for part in re.split(r"[,，;；、\n]+", ref):
         seg = part.strip().strip("`'\"").strip()
         if not seg:
             continue
+        whole = valid_low.get(seg.lower())
+        if whole:
+            add_unique(whole)
+            continue
+        # 严格白名单：白名单外的 QS-/KB-/STD-/skill-/R- 编号一律丢弃；纯标准名称（不含规则编号）可保留
         matches = list(_RULE_ID_SEARCH_RE.finditer(seg))
         if not matches:
-            # 完全不含条目 ID 形态的通用说明（如标准名称）原样保留
-            add_unique(seg)
+            if not re.search(r"[Rr]-[A-Za-z]+-\d+", seg):
+                add_unique(seg)
             continue
-        # 段内出现条目 ID 形态时只保留校验通过的 ID；带方括号/说明包装的虚构 ID 同样剔除
         for m in matches:
-            raw_id = m.group(0)
-            canon = valid_low.get(raw_id.lower()) or valid_low.get(re.sub(r"-v\d+$", "", raw_id, flags=re.I).lower())
+            canon = canon_for(m.group(0))
             if canon:
                 add_unique(canon)
     return "、".join(kept)
@@ -955,11 +1119,21 @@ def _parse_findings(
         if doc is None and scope_doc is not None:
             # 单文书聚焦审核时所有问题都归属被审核的那份文书
             doc = scope_doc
+        is_cross = category == "跨文书矛盾" and scope_doc is None
+        related_docs: list[dict[str, Any]] = []
         if doc is not None:
             if page is not None and not (1 <= page <= int(doc.get("page_count") or 1)):
                 page = 1
             if page is None:
                 page = 1
+        q = _strip_punct_ws(evidence)
+        if is_cross:
+            related_docs = _related_evidence_docs(docs, masked_pages, q, f"{doc_title_raw} {evidence} {reason}", doc)
+            # 跨文书矛盾统一不挂单一 document_id，前端按跨文书筛选/定位/删除依赖处理
+            doc = None
+            page = None
+        elif doc is not None and q:
+            page = _locate_evidence_page(masked_pages, doc.get("id"), page, q)
         verified = _verify_evidence(evidence, doc.get("id") if doc else None, page, masked_pages, digest_norm)
         suggestion = str(item.get("suggestion") or "").strip()
         rule_ref = str(item.get("rule_ref") or item.get("kb_ref") or item.get("skill_ref") or "").strip()
@@ -971,7 +1145,10 @@ def _parse_findings(
         if _is_retracted_finding(title, reason, suggestion):
             # 模型已核实“此条不成立/予以撤回/无需修改”，不能仍写入问题清单
             continue
-        key = (category, title, _strip_punct_ws(evidence))
+        if verified and _MISSING_CLAIM_RE.search(f"{title} {reason}") and not re.search(r"\d", evidence) and len(q) <= 14:
+            # “缺失/空白/未签名”类结论不能靠签名栏标签本身的子串匹配证明成立
+            verified = False
+        key = (category, title, q)
         if key in seen:
             continue
         seen.add(key)
@@ -988,6 +1165,7 @@ def _parse_findings(
                 "suggestion": suggestion,
                 "rule_ref": rule_ref,
                 "evidence_verified": bool(verified),
+                "related_docs": related_docs,
             }
         )
     return findings
@@ -1086,9 +1264,10 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     doc_codes: list[str] = []
     pages_total = 0
     for doc in docs:
-        code = str(doc.get("doc_type") or guess_doc_type(doc.get("title") or "") or "UNK").upper()
-        doc_codes.append(code)
         pages = _document_pages_for_audit(paths, store, doc)
+        first_text = str(pages[0][1] or "")[:600] if pages else ""
+        code = str(doc.get("doc_type") or guess_doc_type(doc.get("title") or "") or guess_doc_type(first_text) or "UNK").upper()
+        doc_codes.append(code)
         pages_total += max(int(doc.get("page_count") or 0), len(pages))
         packets.append(DocPacket(doc_code=code, title=str(doc.get("title") or code), pages=pages, doc_id=doc.get("id")))
     pages_included = sum(1 for packet in packets for _, text in packet.pages if str(text or "").strip())
@@ -1131,10 +1310,39 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         prompt_tag = code if code_counts[code] == 1 else f"{code}#{d.get('id')}"
         masked_docs.append({**d, "title": session.mask(str(d.get("title") or "")), "prompt_tag": prompt_tag})
     masked_scope = masked_docs[0] if scope_doc is not None else None
-    system, prompt = _build_audit_prompt(masked_case, masked_docs, skills, kb_chunks, masked_digest, scope_doc=masked_scope)
+    system, prompt = _build_audit_prompt(masked_case, masked_docs, skills, kb_chunks, masked_digest, scope_doc=masked_scope, date_shifted=shift_dates)
 
     run_id = store.create_audit_run(case_id, document_id=int(scope_doc["id"]) if scope_doc is not None else None)
     scope_desc = f"单文书聚焦 doc_id={scope_doc['id']} title={scope_doc.get('title')}" if scope_doc is not None else "全量审核"
+    if pages_included == 0:
+        # 纯图片/无有效文字层 PDF 不能当作“审完没问题”，单独标记 no_text 并提示需要人工核对或 OCR
+        message = "所选文书均无有效文字层（MVP 暂不 OCR），未进行有效审核"
+        store.finish_audit_run(run_id, status="no_text", error=message, pages_total=pages_total, pages_included=0)
+        log_warning(paths, f"智能审核未执行 case_id={case_id} run_id={run_id}：{message}")
+        return {
+            "run_id": run_id,
+            "scope": "document" if scope_doc is not None else "full",
+            "scope_document_id": int(scope_doc["id"]) if scope_doc is not None else None,
+            "scope_document_title": str(scope_doc.get("title") or "") if scope_doc is not None else "",
+            "model": "",
+            "usage": {},
+            "call_id": None,
+            "findings": store.list_findings(case_id),
+            "findings_count": len(store.list_findings(case_id)),
+            "run_findings_count": 0,
+            "new_findings_count": 0,
+            "matched_findings_count": 0,
+            "retained_findings_count": 0,
+            "removed_findings_count": 0,
+            "pages_total": pages_total,
+            "pages_included": 0,
+            "prompt_chars": 0,
+            "skills": [{"id": s["id"], "name": s["name"], "version": s["version"]} for s in skills],
+            "kb_ids": [c.chunk_id for c in kb_chunks],
+            "mask_summary": {},
+            "no_text": True,
+            "message": message,
+        }
     log_info(paths, f"开始智能审核 case_id={case_id} run_id={run_id} scope={scope_desc} docs={len(docs)} doc_codes={','.join(doc_codes)}")
     label_prefix = f"智能审核（单文书聚焦：{masked_scope['title']}）" if masked_scope is not None else "智能审核（文书技能包 + 本地知识库 RAG）"
     try:
@@ -1168,7 +1376,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             findings = _parse_findings(retry["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs)
             answer = retry
         purged = _purge_retracted_findings(store, case_id, int(scope_doc["id"]) if scope_doc is not None else None)
-        merged = store.merge_findings(case_id, run_id, findings)
+        merged = store.merge_findings(case_id, run_id, findings, scope_document_id=int(scope_doc["id"]) if scope_doc is not None else None)
         stored = merged["findings"]
         usage = answer.get("usage") or {}
         store.finish_audit_run(
@@ -1198,6 +1406,8 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             "new_findings_count": merged["added"],
             "matched_findings_count": merged["matched"],
             "retained_findings_count": merged["retained"],
+            "removed_findings_count": merged.get("removed", 0),
+            "suppressed_findings_count": merged.get("suppressed", 0),
             "pages_total": pages_total,
             "pages_included": pages_included,
             "prompt_chars": len(prompt),
@@ -1211,7 +1421,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         store.finish_audit_run(run_id, status="cancelled", error=str(exc))
         log_warning(paths, f"智能审核已取消 case_id={case_id} run_id={run_id}")
         raise
-    except (LlmError, ValueError) as exc:
+    except Exception as exc:  # noqa: BLE001  # 任何异常（含解析/正则等意外错误）都必须结束 running 状态
         store.finish_audit_run(run_id, status="failed", error=str(exc))
         log_error(paths, f"智能审核失败 case_id={case_id} run_id={run_id}", exc)
         raise
@@ -1397,7 +1607,7 @@ def _unique_matching_skill(store: V8Store, doc_types: list[Any]) -> dict[str, An
         return None
     matches = [
         s
-        for s in store.skills.list()
+        for s in store.skills.list(enabled_only=True)
         if {str(x).strip().upper() for x in (s.get("doc_types") or [])} == targets
     ]
     return matches[0] if len(matches) == 1 else None
@@ -1424,6 +1634,9 @@ def apply_feedback_draft(store: V8Store, feedback_id: int, draft: dict[str, Any]
             # 同类文书已有唯一技能时默认更新它，避免误新建 skill-BZ-2 造成同类型技能口径冲突
             target_id = matched_skill["id"]
     existing = collection.get(target_id) if target_id else None
+    warning = ""
+    if target == "skill" and existing is not None and not existing.get("enabled", True):
+        warning = "该技能当前处于停用状态，新规则保存后暂不参与审核，请到“技能包”页启用该技能"
     meta: dict[str, Any] = {"doc_types": doc_types}
     if target == "skill":
         meta["name"] = _generalize_feedback_text(draft.get("title")).strip() or (existing or {}).get("name") or "审核技能"
@@ -1437,6 +1650,7 @@ def apply_feedback_draft(store: V8Store, feedback_id: int, draft: dict[str, Any]
             meta["tags"] = tags
     entry = collection.save(target_id if existing else None, meta=meta, body=content, actor="本机操作人", note=f"反馈 {fb.get('code') or feedback_id} 纠偏")
     summary = str(draft.get("summary") or "").strip()
+    note_text = f"由反馈 #{fb.get('code') or feedback_id} 生成" + (f"；{warning}" if warning else "")
     updated = store.update_feedback(
         feedback_id,
         {
@@ -1445,7 +1659,7 @@ def apply_feedback_draft(store: V8Store, feedback_id: int, draft: dict[str, Any]
             "resolution_id": entry["id"],
             "resolution_version": entry["version"],
             "resolution_summary": summary or f"已更新{'技能' if target == 'skill' else '知识'} {entry['id']}",
-            "resolution_note": f"由反馈 #{fb.get('code') or feedback_id} 生成",
+            "resolution_note": note_text,
             "processed_at": now_iso(),
         },
     )
@@ -1455,4 +1669,5 @@ def apply_feedback_draft(store: V8Store, feedback_id: int, draft: dict[str, Any]
         "version": entry["version"],
         "entry": entry,
         "feedback": updated,
+        "warning": warning,
     }

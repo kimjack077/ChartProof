@@ -23,31 +23,33 @@ DOC_TYPES: list[tuple[str, str]] = [
     ("FM", "分娩记录"),
     ("CY", "催产引产记录"),
     ("XSE", "出生记录"),
-    ("HC", "手术安全核查记录"),
+    ("HC", "分娩安全核查记录"),
     ("CC", "产程记录"),
     ("YZ", "医嘱单"),
     ("HL", "护理记录单"),
 ]
 DOC_TYPE_NAMES = dict(DOC_TYPES)
+DOC_TYPE_CODES = {code for code, _name in DOC_TYPES}
 
 DOC_TYPE_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     ("TW", ("体温单", "体温")),
     ("DC", ("待产",)),
-    ("TZ", ("生命体征",)),
+    ("TZ", ("生命体征", "体征单")),
     ("BZ", ("危重", "病重", "病危")),
     ("XT", ("血糖",)),
-    ("FM", ("分娩记录",)),
+    ("FM", ("分娩记录", "分娩单")),
     ("CY", ("催产", "引产", "缩宫素")),
     ("XSE", ("出生记录", "新生儿", "出生")),
-    ("HC", ("安全核查", "核查")),
+    ("HC", ("分娩安全核查", "安全核查", "核查单", "核查表")),
     ("CC", ("产程",)),
     ("YZ", ("医嘱",)),
-    ("HL", ("护理记录", "一般护理")),
+    ("HL", ("护理记录", "一般护理", "护理单")),
 ]
 
 
 def guess_doc_type(title: str) -> str | None:
     text = str(title or "")
+    # 先匹配更具体的“分娩记录/分娩单”等，避免“出生”误伤；关键词表顺序已按优先级排列
     for code, keywords in DOC_TYPE_KEYWORDS:
         if any(kw in text for kw in keywords):
             return code
@@ -164,28 +166,59 @@ class MarkdownCollection:
         self.kind = kind
         self.directory.mkdir(parents=True, exist_ok=True)
         self.versions_dir.mkdir(parents=True, exist_ok=True)
+        # 进程内索引：{path: ((mtime_ns, size), entry)}；仅文件变更时重新读取，避免每次 get/save 全目录重扫 O(N²)
+        self._cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
 
     def _files(self) -> list[Path]:
         return sorted(self.directory.glob("*.md"), key=lambda p: p.name.lower())
 
+    def _load_path(self, path: Path) -> dict[str, Any] | None:
+        key = str(path)
+        try:
+            st = path.stat()
+        except OSError:
+            self._cache.pop(key, None)
+            return None
+        sig = (st.st_mtime_ns, st.st_size)
+        cached = self._cache.get(key)
+        if cached is not None and cached[0] == sig:
+            return dict(cached[1])
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            return None
+        meta, body = parse_markdown(text, default_id=path.stem)
+        entry = _normalize_entry(meta, body, str(meta.get("id") or path.stem), path)
+        self._cache[key] = (sig, entry)
+        return dict(entry)
+
     def list(self, *, enabled_only: bool = False) -> list[dict[str, Any]]:
         out: list[dict[str, Any]] = []
-        for path in self._files():
-            try:
-                text = path.read_text(encoding="utf-8")
-            except OSError:
+        files = self._files()
+        seen: set[str] = set()
+        for path in files:
+            seen.add(str(path))
+            entry = self._load_path(path)
+            if entry is None:
                 continue
-            meta, body = parse_markdown(text, default_id=path.stem)
-            entry = _normalize_entry(meta, body, str(meta.get("id") or path.stem), path)
             if enabled_only and not entry["enabled"]:
                 continue
             out.append(entry)
+        for stale in list(self._cache):
+            if stale not in seen:
+                self._cache.pop(stale, None)
         return out
 
     def get(self, entry_id: str) -> dict[str, Any] | None:
         target = str(entry_id or "").strip().lower()
         if not target:
             return None
+        # 快路径：ID 通常等于文件名，直接读单个文件；仅找不到时才回退全表匹配
+        for path in self._files():
+            if path.stem.lower() == target:
+                entry = self._load_path(path)
+                if entry is not None and entry["id"].lower() == target:
+                    return entry
         for entry in self.list():
             if entry["id"].lower() == target:
                 return entry
@@ -193,9 +226,30 @@ class MarkdownCollection:
 
     def _id_taken(self, candidate: str) -> bool:
         target = candidate.lower()
-        if self.get(candidate) is not None:
+        if any(p.stem.lower() == target for p in self._files()):
             return True
-        return any(p.stem.lower() == target for p in self._files())
+        return self.get(candidate) is not None
+
+    def delete(self, entry_id: str) -> bool:
+        """删除条目文件及其历史版本（内置条目由调用方先行拦截）。"""
+        entry = self.get(entry_id)
+        if entry is None:
+            return False
+        path = Path(entry["path"])
+        try:
+            path.unlink(missing_ok=True)
+        except OSError as exc:
+            raise ValueError(f"删除条目文件失败：{exc}") from exc
+        self._cache.pop(str(path), None)
+        arch_dir = self.versions_dir / str(entry["id"])
+        try:
+            if arch_dir.is_dir():
+                import shutil
+
+                shutil.rmtree(arch_dir, ignore_errors=True)
+        except OSError:
+            pass
+        return True
 
     def _next_id(self, prefix: str) -> str:
         nums = []
@@ -320,6 +374,7 @@ class MarkdownCollection:
         merged_meta["updated_at"] = now
         new_body = existing["body"] if (existing is not None and body is None) else (body or "")
         path.write_text(dump_markdown(merged_meta, new_body), encoding="utf-8")
+        self._cache.pop(str(path), None)
         saved = self.get(entry_id)
         if saved is None:
             raise RuntimeError("保存技能/知识条目失败")
@@ -369,9 +424,9 @@ DEFAULT_SKILLS = [
 
 ## 检查重点
 1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式等）。
-2. 记录缺失：应记录而未记录（危重单每班交班小结、疼痛评分与镇痛后复评、生命体征频次、异常事件处理闭环等）。
-3. 临床逻辑：时间倒置、数值异常（如脉压差 < 20mmHg）、处置与记录不匹配、转科/手术期间记录断档。
-4. 术语规范：错别字（辅料→敷料）、不规范缩写（d/分→滴/分、大夫→医师、“二联”未写药名）、语句残缺、日期写法不统一。
+2. 记录缺失：应记录而未记录（每班接班评估/病情变化记录、疼痛评分与镇痛后复评、生命体征频次、异常事件处理闭环等）。
+3. 临床逻辑：时间倒置、数值异常（如脉压差 < 20mmHg）、处置与记录不匹配、转科/手术期间记录断档。注意：临产/破膜早于入院登记属于正常就诊过程，不得判为时间倒置。
+4. 术语规范：错别字（辅料→敷料）、不规范缩写（d/分→滴/分、大夫→医师、“二联”未写药名）、语句残缺。日期脱敏平移开启时不检查“日期写法不统一”。
 
 ## 可以忽略
 - 表头中已脱敏的占位符（【患者1姓名】等）；
@@ -382,7 +437,7 @@ DEFAULT_SKILLS = [
 ## 需要重点检查
 - 同一事件在两份文书上的时间不一致；
 - 关键评估/复评缺失（疼痛、跌倒、压疮、VTE、自理能力等）；
-- 危重/病重患者记录频次与交班小结；
+- 危重/病重患者记录频次与每班接班评估；
 - 用药名称、剂量、滴速与观察记录的逻辑关系。
 
 ## 输出要求
@@ -398,16 +453,17 @@ DEFAULT_SKILLS = [
 ## 检查重点
 - 表头身份信息（入院日期、床号、病案号）与明确文字说明是否准确、与其他文书一致；
 - 入院/转入/分娩/手术/出院/死亡等明确标注的事件时间与实际、医嘱执行时间是否一致；
-- 体重栏写“卧床”等未给出具体数值的明确文字情况（仅作提示）。
+- 体温单上的文字字段（入院生命体征、体重与评估、大便记录等）按表格列名正常核对，明确缺失时报告；体重栏写“卧床”属于科室认可的合规写法，不得作为问题报告。
 
 ## 可以忽略
 - 体温曲线为图形，不做图形还原；
-- 文本层中的坐标刻度、图例、●/✘/▲ 符号及单列数字（如住院天数、大便次数、尿量、疼痛强度刻度、血压刻度）不构成完整逐日记录，不得据此报告住院天数、大便次数、血压/疼痛评分频次或缺失类问题；
+- 曲线区域/坐标轴上的刻度、图例、●/✘/▲ 符号及单列刻度数字（如住院天数刻度）不构成完整逐日记录，不得据此报告频次或缺失类问题；
 - 页眉页脚、印刷体医院名称、图例及已脱敏的姓名/住院号占位符。
 
 ## 需要重点检查
 - 表头身份信息与日期错误；
 - 明确文字事件时间与危重单/待产记录/医嘱执行时间矛盾；
+- 入院生命体征、体重与评估、大便记录等文字栏位的明确缺失；
 - 仅在有明确文本依据时报告，禁止凭图形缺失推测漏测。""",
     },
     {
@@ -442,7 +498,7 @@ DEFAULT_SKILLS = [
 按时间顺序核对每一条生命体征记录（体温、脉搏、呼吸、血压、血氧等），检查记录频次、时间连续性、异常值以及是否与危重单/体温单重复或矛盾。
 
 ## 检查重点
-- 危重/病重患者生命体征至少每 4 小时记录 1 次，体温至少每日 4 次（无特殊变化时）；
+- 仅对危重/病重患者要求生命体征至少每 4 小时记录 1 次、体温至少每日 4 次；非危重患者不得套用病重频次标准；
 - 血压明显异常或脉压差过窄（如 110/98，脉压 12mmHg）需核实是否为录入错误；
 - 分娩后 2 小时生命体征连续监测；
 - 同时间点与危重单、体温单的数值是否一致；有无漏项/只有日期没有时间。
@@ -453,7 +509,7 @@ DEFAULT_SKILLS = [
 - 已脱敏的标识。
 
 ## 需要重点检查
-- 记录时间间隔超过 4 小时的空档；
+- 危重/病重患者住院期间记录时间间隔超过 4 小时的空档；
 - 脉压差异常、血压与危重单重复；
 - 停心电监护后仍按监护频次记录或反之。""",
     },
@@ -466,7 +522,7 @@ DEFAULT_SKILLS = [
 
 ## 检查重点
 - 新下病重/病危首次记录是否写明病情简要进展、下达危重原因、腕带位置；
-- 每班交班前是否书写本班工作小结、接班者是否确认（本地统计交班小结数为 0 时应重点提示）；
+- 每班是否有接班评估与病情变化记录（按班次/时间段判断内容连续性，不以是否出现“交班小结”字面标题作硬性缺失判定）；
 - 生命体征至少每 4 小时 1 次、体温每日至少 4 次；
 - 出入量：食物含水量、饮水量、出量颜色/性状；
 - 病情观察、护理措施及效果是否客观完整；手术/介入患者是否记录麻醉方式、手术名称、返回病室时间、切口/引流情况；
@@ -477,10 +533,11 @@ DEFAULT_SKILLS = [
 - 正常停测胎心、入睡巡视等常规记录（除非频次/时间异常）。
 
 ## 需要重点检查
-- 交班小结缺失、记录频次不足、转科/手术记录断档；
+- 每班接班评估/病情变化记录断档、记录频次不足、转科/手术记录断档；
 - “辅料”“d/分”“大夫”等错别字/不规范用词；
 - 血压脉压差过窄、重复时间戳、生命体征异常未处理；
-- 与待产记录/分娩记录/生命体征记录单的时间与数值矛盾。""",
+- 与待产记录/分娩记录/生命体征记录单的时间与数值矛盾；
+- 手写签名/勾选痕迹不在文字层，不判定签名缺失（确需提示仅列低危并注明人工核对原图）。""",
     },
     {
         "id": "skill-XT",
@@ -512,7 +569,7 @@ DEFAULT_SKILLS = [
 - 时间链：宫缩规律→宫口开全→胎儿娩出→胎盘娩出，各产程时限计算是否自洽；
 - 破膜时间、方式、羊水性状与催产引产记录/产程记录是否一致；
 - GPAL、孕周、诊断与其他文书一致；
-- 新生儿性别/体重/身长/Apgar 与出生记录一致；
+- 新生儿性别/体重/身长与出生记录一致（Apgar 评分在出生记录中核对，分娩记录不要求记录 Apgar）；
 - 会阴裂伤/侧切/缝合、产后出血量、分娩镇痛记录与“辅料→敷料”等术语。
 
 ## 可以忽略
@@ -566,22 +623,25 @@ DEFAULT_SKILLS = [
     },
     {
         "id": "skill-HC",
-        "name": "手术安全核查记录审核技能",
+        "name": "分娩安全核查记录审核技能",
         "doc_types": ["HC"],
         "body": """## 怎么查
-核对手术安全核查记录（麻醉实施前、手术开始前、患者离开手术室前）三方核查项目：患者身份、手术方式、部位、知情同意、过敏史、皮肤完整性、物品清点、标本、签名与时间。
+核对产房分娩安全核查表（确定临产、准备接产、分娩后2小时三个阶段）的核查项目：产妇及胎儿异常征象、急产/产后出血/子宫瘢痕等风险史、备血/抗菌药物/硫酸镁等准备、新生儿复苏用品、产后出血与转儿科评估等。若确为手术安全核查表，则按麻醉实施前/手术开始前/患者离开手术室前三时点核对，不将产房核查表误当手术核查表。
 
 ## 检查重点
-- 三个时点核查是否齐全、有无空项/漏勾/漏签名；
-- 患者身份、术式、部位、麻醉方式与分娩/手术记录一致；
-- 时间与手术记录/分娩记录是否一致；
-- 物品清点、皮肤情况、出血量/输血等记录。
+- 产房分娩安全核查三个阶段（确定临产/准备接产/分娩后2小时）的项目记录是否齐全；
+- 核查表中的异常征象、风险因素、用药/备血/复苏准备与分娩记录、产程记录、护理记录是否一致；
+- 记录时间与临产、接产、产后2小时观察时间是否吻合；
+- 表头身份信息与其他文书一致。
 
 ## 可以忽略
-- 印刷体选项与表格线；已脱敏标识。
+- 印刷体选项与表格线；已脱敏标识；
+- 手写勾选、手写签名与日期不在文字层，不判定“未勾选/漏签名”（确需提示仅列低危并注明需人工核对原图）。
 
 ## 需要重点检查
-- 应勾选未勾选、签名缺失、时间矛盾、术式与记录不一致。""",
+- 核查项目与产程/分娩/产后记录矛盾；
+- 风险因素或异常征象已出现但核查表未记录的明确文字项；
+- 不要把产房分娩安全核查表当作手术安全核查表要求三时点或手术清点。""",
     },
     {
         "id": "skill-CC",
@@ -615,13 +675,13 @@ DEFAULT_SKILLS = [
 - 医嘱时间逻辑（开始≤停止、临时医嘱执行时间）；
 - 高危药品/皮试/抗生素等记录完整性；
 - 医嘱与护理记录执行时间、途径、剂量是否一致；
-- 签字/执行者/核对者是否齐全。
+- 执行记录是否完整（手写签名不在文字层，不判定缺签名）。
 
 ## 可以忽略
-- 表格线、印刷体页眉页脚、已脱敏标识。
+- 表格线、印刷体页眉页脚、已脱敏标识；手写签名/核对者签名痕迹。
 
 ## 需要重点检查
-- 有医嘱无执行记录、时间矛盾、剂量途径不一致、缺签名。""",
+- 有医嘱无执行记录、时间矛盾、剂量途径不一致。""",
     },
     {
         "id": "skill-HL",
@@ -693,8 +753,9 @@ CATEGORY_DOC_TYPES = {
     "医嘱执行": "YZ",
     "护理记录单": "HL,BZ,DC,CC,FM",
     "危重护理记录单": "BZ",
+    "分娩安全核查记录": "HC",
     "手术安全核查记录": "HC",
-    "手术清点记录": "HC",
+    "手术清点记录": "*",
     "其他": "*",
     "总原则": "*",
     "PDA管理": "*",
@@ -702,29 +763,49 @@ CATEGORY_DOC_TYPES = {
 }
 
 
-def _seed_knowledge_files(collection: MarkdownCollection) -> int:
-    if collection.list():
-        return 0
+def _preset_standards() -> list[dict[str, Any]]:
     preset = Path(__file__).resolve().parent / "presets" / "quality_standards.json"
     try:
         data = json.loads(preset.read_text(encoding="utf-8"))
     except (OSError, ValueError):
-        return 0
+        return []
     standards = data.get("standards") if isinstance(data, dict) else []
+    return [x for x in (standards or []) if isinstance(x, dict)]
+
+
+def _preset_body(item: dict[str, Any], *, legacy_note: bool = False) -> str:
+    """内置评价标准正文：只保留规范原文与分值；开发状态备注/旧规则号不再注入审核 Prompt。"""
+    category = str(item.get("category") or "其他").strip()
+    text = str(item.get("text") or "").strip()
+    body = f"## 评价标准\n{text}"
+    if item.get("score") is not None:
+        body += f"\n\n## 分值\n{category}｜{item.get('score')} 分"
+    if legacy_note:
+        note = str(item.get("note") or "").strip()
+        if note:
+            body += f"\n\n## 检查提示\n{note}"
+    return body
+
+
+def builtin_skill_ids() -> set[str]:
+    return {str(item["id"]) for item in DEFAULT_SKILLS}
+
+
+def builtin_knowledge_ids() -> set[str]:
+    return {str(item.get("id") or "").strip() for item in _preset_standards() if str(item.get("id") or "").strip()}
+
+
+def _seed_knowledge_files(collection: MarkdownCollection) -> int:
+    if collection.list():
+        return 0
     count = 0
-    for item in standards or []:
+    for item in _preset_standards():
         sid = str(item.get("id") or "").strip()
         text = str(item.get("text") or "").strip()
         if not sid or not text:
             continue
         category = str(item.get("category") or "其他").strip()
         doc_types = str(item.get("doc_type_code") or CATEGORY_DOC_TYPES.get(category, "*") or "*")
-        note = str(item.get("note") or "").strip()
-        body = f"## 评价标准\n{text}"
-        if item.get("score") is not None:
-            body += f"\n\n## 分值\n{category}｜{item.get('score')} 分"
-        if note:
-            body += f"\n\n## 检查提示\n{note}"
         collection.save(
             sid,
             meta={
@@ -732,12 +813,52 @@ def _seed_knowledge_files(collection: MarkdownCollection) -> int:
                 "category": category,
                 "doc_types": [x.strip() for x in doc_types.split(",") if x.strip()],
                 "score": item.get("score"),
-                "enabled": True,
+                # 只默认启用已映射为自动审核项（mapped）；候选/仅人工/超范围条款默认停用，由管理员审阅后手动开启
+                "enabled": str(item.get("disposition") or "").strip() == "mapped",
             },
-            body=body,
+            body=_preset_body(item),
         )
         count += 1
     return count
+
+
+def _migrate_knowledge_presets(paths: V8Paths, collection: MarkdownCollection) -> int:
+    """一次性迁移旧版已播种的 95 条知识：去掉开发备注、仅启用 mapped 条款。"""
+    marker = paths.config_dir / "knowledge_presets_v2.migrated"
+    if marker.exists():
+        return 0
+    updated = 0
+    for item in _preset_standards():
+        sid = str(item.get("id") or "").strip()
+        if not sid:
+            continue
+        entry = collection.get(sid)
+        if entry is None:
+            continue
+        old_body = _preset_body(item, legacy_note=True).strip()
+        new_body = _preset_body(item).strip()
+        cur_body = str(entry.get("body") or "").strip()
+        disposition = str(item.get("disposition") or "").strip()
+        if cur_body == new_body:
+            if disposition != "mapped" and entry.get("enabled", True):
+                collection.save(sid, meta={"enabled": False})
+                updated += 1
+            continue
+        # 仅升级仍为旧版默认正文的条目，用户自行改过的正文保持原样
+        if cur_body != old_body:
+            continue
+        collection.save(
+            sid,
+            meta={"enabled": bool(entry.get("enabled", True)) and disposition == "mapped"},
+            body=new_body,
+        )
+        updated += 1
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("v2\n", encoding="utf-8")
+    except OSError:
+        pass
+    return updated
 
 
 # ------------------------------------------------------------------ SQLite 存储
@@ -758,6 +879,7 @@ class V8Store:
         self.knowledge = MarkdownCollection(paths.knowledge_dir, paths.versions_dir / "knowledge", "knowledge")
         _write_skill_files(paths, self.skills)
         _seed_knowledge_files(self.knowledge)
+        _migrate_knowledge_presets(paths, self.knowledge)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -825,6 +947,7 @@ class V8Store:
                     suggestion TEXT,
                     rule_ref TEXT,
                     evidence_verified INTEGER DEFAULT 0,
+                    related_docs_json TEXT DEFAULT '[]',
                     status TEXT DEFAULT 'pending',
                     created_at TEXT NOT NULL
                 );
@@ -890,6 +1013,9 @@ class V8Store:
             fb_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(feedback)").fetchall()}
             if "case_code" not in fb_cols:
                 self.conn.execute("ALTER TABLE feedback ADD COLUMN case_code TEXT")
+            find_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(finding)").fetchall()}
+            if "related_docs_json" not in find_cols:
+                self.conn.execute("ALTER TABLE finding ADD COLUMN related_docs_json TEXT DEFAULT '[]'")
             self.conn.commit()
 
     def close(self) -> None:
@@ -924,14 +1050,17 @@ class V8Store:
         findings = self._rows("SELECT status, COUNT(*) AS n FROM finding WHERE case_id = ? GROUP BY status", (case_id,))
         counts = {r["status"]: r["n"] for r in findings}
         total = sum(counts.values())
-        last = self._one("SELECT finished_at, created_at FROM audit_run WHERE case_id = ? AND status = 'ok' ORDER BY id DESC LIMIT 1", (case_id,))
+        last_any = self._one("SELECT status, finished_at, created_at FROM audit_run WHERE case_id = ? ORDER BY id DESC LIMIT 1", (case_id,))
+        last_ok = self._one("SELECT finished_at, created_at FROM audit_run WHERE case_id = ? AND status = 'ok' ORDER BY id DESC LIMIT 1", (case_id,))
+        last_audit_at = (last_ok or {}).get("finished_at") or (last_ok or {}).get("created_at") or ""
         return {
             "documents": docs["n"],
             "findings_total": total,
             "findings_pending": counts.get("pending", 0),
             "findings_accepted": counts.get("accepted", 0),
             "findings_dismissed": counts.get("dismissed", 0),
-            "last_audit_at": (last or {}).get("finished_at") or (last or {}).get("created_at") or "",
+            "last_audit_at": last_audit_at,
+            "last_audit_status": (last_any or {}).get("status") or "",
         }
 
     def create_case(self, data: dict[str, Any]) -> dict[str, Any]:
@@ -1102,7 +1231,10 @@ class V8Store:
     def update_document(self, document_id: int, data: dict[str, Any]) -> None:
         allowed = {}
         if "doc_type" in data:
-            allowed["doc_type"] = str(data.get("doc_type") or "").strip() or None
+            raw_type = str(data.get("doc_type") or "").strip().upper() or None
+            if raw_type is not None and raw_type not in DOC_TYPE_CODES:
+                raise ValueError(f"文书类别代码无效：{raw_type}")
+            allowed["doc_type"] = raw_type
         if "title" in data:
             allowed["title"] = str(data.get("title") or "").strip() or "未命名文书"
         if not allowed:
@@ -1117,11 +1249,20 @@ class V8Store:
             self.conn.execute("DELETE FROM document WHERE id = ?", (document_id,))
             if doc is not None:
                 case_id = int(doc["case_id"])
-                # 跨文书结论可能依赖任一被删文书；缺少逐条文书依赖关系时一并清理，避免残留已失效跨文书问题
-                self.conn.execute(
-                    "DELETE FROM finding WHERE case_id = ? AND (document_id = ? OR document_id IS NULL)",
-                    (case_id, document_id),
-                )
+                # 仅删除“本问题直接归属该文书”或“跨文书结论依赖该文书”的问题，避免误删无关跨文书结论
+                rows = self.conn.execute("SELECT id, document_id, related_docs_json FROM finding WHERE case_id = ?", (case_id,)).fetchall()
+                for row in rows:
+                    related_ids: set[int] = set()
+                    try:
+                        for item in json.loads(row["related_docs_json"] or "[]"):
+                            if isinstance(item, dict) and item.get("document_id") is not None:
+                                related_ids.add(int(item["document_id"]))
+                    except (ValueError, TypeError):
+                        related_ids = set()
+                    if row["document_id"] is not None and int(row["document_id"]) == int(document_id):
+                        self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
+                    elif related_ids and int(document_id) in related_ids:
+                        self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
             self.conn.commit()
             stored_path = str(doc["stored_path"] or "") if doc is not None else ""
         self._remove_document_files(document_id, stored_path)
@@ -1204,7 +1345,7 @@ class V8Store:
             self.conn.execute("DELETE FROM finding WHERE case_id = ?", (case_id,))
             for f in findings:
                 self.conn.execute(
-                    "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         case_id,
                         run_id,
@@ -1219,6 +1360,7 @@ class V8Store:
                         f.get("suggestion") or "",
                         f.get("rule_ref") or "",
                         1 if f.get("evidence_verified") else 0,
+                        json.dumps(f.get("related_docs") or [], ensure_ascii=False),
                         "pending",
                         now,
                     ),
@@ -1234,8 +1376,20 @@ class V8Store:
         return ("cross", "")
 
     @staticmethod
+    def _numeric_anchors(text: Any) -> set[str]:
+        return set(re.findall(r"\d+(?:[:：.]\d+)*", str(text or "")))
+
+    @staticmethod
+    def _event_anchors(text: Any) -> tuple[set[str], set[str]]:
+        """提取证据中的时间点(HH:MM)与日期锚点，用于区分同名但不同时间的新旧事件。"""
+        raw = str(text or "")
+        times = {re.sub(r"：", ":", m) for m in re.findall(r"\d{1,2}[:：]\d{2}", raw)}
+        dates = set(re.findall(r"\d{4}[-/.]\d{1,2}[-/.]\d{1,2}", raw))
+        return times, dates
+
+    @staticmethod
     def _finding_match_score(existing: dict[str, Any], incoming: dict[str, Any]) -> float:
-        """返回已有问题与本次模型问题的匹配分数；0 表示不是同一问题。"""
+        """返回已有问题与本次模型问题的匹配分数；0 表示不是同一问题（需同时匹配文书、标题与证据锚点）。"""
         from difflib import SequenceMatcher
 
         old_title = _norm_finding_text(existing.get("title"))
@@ -1244,22 +1398,41 @@ class V8Store:
         new_evidence = _norm_finding_text(incoming.get("evidence"))
         same_doc = V8Store._finding_doc_key(existing) == V8Store._finding_doc_key(incoming)
         same_category = str(existing.get("category") or "") == str(incoming.get("category") or "")
-        title_equal = bool(new_title) and old_title == new_title
-        evidence_equal = bool(new_evidence) and old_evidence == new_evidence
-        if title_equal and (same_doc or evidence_equal):
-            return 1.0
-        if same_doc and evidence_equal:
-            return 0.98
-        if same_doc and old_evidence and new_evidence:
-            # 模型有时引用原始页文本、有时引用摘要包行（带日期/页码前缀），用包含关系兜底匹配同一证据
-            shorter, longer = sorted((old_evidence, new_evidence), key=len)
-            if len(shorter) >= 8 and shorter in longer:
-                return 0.92
         if not (old_title and new_title):
             return 0.0
+        title_equal = old_title == new_title
+        evidence_equal = bool(new_evidence) and old_evidence == new_evidence
+        # 关键事件锚点（时间/数值）完全不同时，即使标题相同也不得视为同一条问题（防止新事件顶替旧问题）
+        old_anchors = V8Store._numeric_anchors(old_evidence)
+        new_anchors = V8Store._numeric_anchors(new_evidence)
+        if old_anchors and new_anchors and not (old_anchors & new_anchors):
+            return 0.0
+        old_times, old_dates = V8Store._event_anchors(existing.get("evidence"))
+        new_times, new_dates = V8Store._event_anchors(incoming.get("evidence"))
+        if old_times and new_times and not (old_times & new_times):
+            return 0.0
+        if old_dates and new_dates and not (old_dates & new_dates):
+            return 0.0
+        if evidence_equal and (same_doc or title_equal):
+            return 1.0
+        if same_doc and old_evidence and new_evidence:
+            shorter, longer = sorted((old_evidence, new_evidence), key=len)
+            if len(shorter) >= 8 and shorter in longer:
+                if title_equal:
+                    return 0.95
+                evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio()
+                if evidence_ratio >= 0.35:
+                    return 0.92
+        if title_equal and same_doc:
+            if old_evidence and new_evidence:
+                evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio()
+                return 0.8 + evidence_ratio * 0.2 if evidence_ratio >= 0.72 else 0.0
+            return 0.8 if same_category else 0.0
         title_ratio = SequenceMatcher(None, old_title, new_title).ratio()
         evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio() if old_evidence and new_evidence else 0.0
         if same_doc and same_category and title_ratio >= 0.8:
+            if old_evidence and new_evidence and evidence_ratio < 0.5:
+                return title_ratio * 0.5
             return title_ratio
         if same_doc and same_category and evidence_ratio >= 0.8:
             return evidence_ratio
@@ -1267,11 +1440,30 @@ class V8Store:
             return min(title_ratio, evidence_ratio)
         return 0.0
 
-    def merge_findings(self, case_id: int, run_id: int, findings: list[dict[str, Any]]) -> dict[str, Any]:
-        """把本次审核结果合并进已有问题：命中则更新并保留人工状态，未命中旧问题保留，新问题追加。"""
+    @staticmethod
+    def _finding_evidence_ratio(existing: dict[str, Any], incoming: dict[str, Any]) -> float:
+        from difflib import SequenceMatcher
+
+        old_evidence = _norm_finding_text(existing.get("evidence"))
+        new_evidence = _norm_finding_text(incoming.get("evidence"))
+        if not old_evidence or not new_evidence:
+            return 0.0
+        return SequenceMatcher(None, old_evidence, new_evidence).ratio()
+
+    def merge_findings(self, case_id: int, run_id: int, findings: list[dict[str, Any]], *, scope_document_id: int | None = None) -> dict[str, Any]:
+        """本次审核与已有问题对账合并：
+
+        - 命中已有问题（匹配度 >= 0.72）则更新内容并保留人工状态；
+        - 命中已忽略(dismissed)的旧问题时按忽略规则抑制本次输出，绝不让新事件覆盖旧记录沿用 dismissed；
+        - 已确认(accepted)/已忽略(dismissed)的人工结论始终保留；
+        - 未命中的机器 pending 旧问题按本次审核范围清理（全量审核=全病例；聚焦审核=该文书）；
+        - 新问题追加为 pending。
+        """
         now = now_iso()
         added = 0
         matched = 0
+        suppressed = 0
+        removed = 0
         with self._lock:
             existing = self._rows("SELECT * FROM finding WHERE case_id = ? ORDER BY id", (case_id,))
             used: set[int] = set()
@@ -1287,44 +1479,79 @@ class V8Store:
                 suggestion = f.get("suggestion") or ""
                 rule_ref = f.get("rule_ref") or ""
                 verified = 1 if f.get("evidence_verified") else 0
+                related_json = json.dumps(f.get("related_docs") or [], ensure_ascii=False)
                 best_row: dict[str, Any] | None = None
                 best_score = 0.0
+                best_ev = 0.0
                 for row in existing:
                     if int(row["id"]) in used:
                         continue
                     score = self._finding_match_score(row, f)
-                    if score > best_score:
+                    if score <= 0.0:
+                        continue
+                    ev = self._finding_evidence_ratio(row, f)
+                    if score > best_score + 1e-9 or (abs(score - best_score) <= 1e-9 and ev > best_ev):
                         best_score = score
                         best_row = row
-                if best_row is not None:
+                        best_ev = ev
+                if best_row is not None and best_score >= 0.72:
                     used.add(int(best_row["id"]))
+                    if best_row.get("status") == "dismissed":
+                        # 人工已忽略的同类问题：抑制本次相同输出，不修改旧记录状态
+                        suppressed += 1
+                        continue
                     matched += 1
                     self.conn.execute(
-                        "UPDATE finding SET run_id = ?, severity = ?, category = ?, title = ?, document_id = ?, document_title = ?, page_index = ?, evidence = ?, reason = ?, suggestion = ?, rule_ref = ?, evidence_verified = ? WHERE id = ?",
-                        (run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, int(best_row["id"])),
+                        "UPDATE finding SET run_id = ?, severity = ?, category = ?, title = ?, document_id = ?, document_title = ?, page_index = ?, evidence = ?, reason = ?, suggestion = ?, rule_ref = ?, evidence_verified = ?, related_docs_json = ? WHERE id = ?",
+                        (run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, int(best_row["id"])),
                     )
                 else:
                     added += 1
                     self.conn.execute(
-                        "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (case_id, run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, "pending", now),
+                        "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (case_id, run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, "pending", now),
                     )
+            # 对账清理：本次未再命中的机器 pending 旧问题（人工 accepted/dismissed 永远保留）
+            for row in existing:
+                if int(row["id"]) in used:
+                    continue
+                if str(row.get("status") or "pending") in ("accepted", "dismissed"):
+                    continue
+                if scope_document_id is not None:
+                    # 聚焦审核只清理该文书范围内的问题，不碰其他文书与跨文书结论
+                    row_doc = row.get("document_id")
+                    if row_doc is None or int(row_doc) != int(scope_document_id):
+                        continue
+                self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
+                removed += 1
             self.conn.commit()
-            total = len(existing) + added
+            total = len(existing) - removed + added
         return {
             "findings": self.list_findings(case_id),
             "added": added,
             "matched": matched,
-            "retained": len(existing) - matched,
+            "suppressed": suppressed,
+            "removed": removed,
+            "retained": len(existing) - matched - removed - suppressed,
             "total": total,
         }
 
+    @staticmethod
+    def _decode_finding(row: dict[str, Any]) -> dict[str, Any]:
+        try:
+            related = json.loads(row.get("related_docs_json") or "[]")
+        except (ValueError, TypeError):
+            related = []
+        row["related_docs"] = related if isinstance(related, list) else []
+        return row
+
     def list_findings(self, case_id: int) -> list[dict[str, Any]]:
         order = "CASE severity WHEN '高' THEN 0 WHEN '中' THEN 1 WHEN '低' THEN 2 ELSE 3 END, id"
-        return self._rows(f"SELECT * FROM finding WHERE case_id = ? ORDER BY {order}", (case_id,))
+        return [self._decode_finding(row) for row in self._rows(f"SELECT * FROM finding WHERE case_id = ? ORDER BY {order}", (case_id,))]
 
     def get_finding(self, finding_id: int) -> dict[str, Any] | None:
-        return self._one("SELECT * FROM finding WHERE id = ?", (finding_id,))
+        row = self._one("SELECT * FROM finding WHERE id = ?", (finding_id,))
+        return self._decode_finding(row) if row else None
 
     def update_finding_status(self, finding_id: int, status: str) -> None:
         if status not in ("pending", "accepted", "dismissed"):

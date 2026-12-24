@@ -37,7 +37,7 @@ from .config import (
 )
 from .llm import CALL_TYPE_LABELS, LlmCancelled, LlmClient, LlmError
 from .log import log_error, log_warning, recent_log_lines
-from .store import DOC_TYPE_NAMES, DOC_TYPES, V8Store
+from .store import DOC_TYPE_NAMES, DOC_TYPES, V8Store, builtin_knowledge_ids, builtin_skill_ids
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
@@ -96,7 +96,7 @@ class V8App:
             pass
 
     # ------------------------------------------------------------------ 分发
-    def handle(self, method: str, path: str, query: dict[str, str], req: "RequestHandler") -> tuple[int, bytes, str, dict[str, str]]:
+    def handle(self, method: str, path: str, query: dict[str, str], req: RequestHandler) -> tuple[int, bytes, str, dict[str, str]]:
         try:
             if method == "GET":
                 return self._get(path, query)
@@ -130,7 +130,6 @@ class V8App:
 
     # ------------------------------------------------------------------ GET
     def _get(self, path: str, query: dict[str, str]) -> tuple[int, bytes, str, dict[str, str]]:
-        app = self
         if path in ("/", "/index.html"):
             return self._static("index.html")
         if path.startswith("/static/"):
@@ -211,7 +210,8 @@ class V8App:
                 raise ApiError(404, str(exc)) from exc
             return 200, image_path.read_bytes(), "image/jpeg", {"Cache-Control": "no-cache"}
         if path == "/api/skills":
-            all_items = self.store.skills.list()
+            builtin_ids = builtin_skill_ids()
+            all_items = [{**s, "builtin": s["id"] in builtin_ids} for s in self.store.skills.list()]
             items = all_items
             doc_type = (query.get("doc_type") or "").strip().upper()
             if doc_type:
@@ -222,20 +222,23 @@ class V8App:
             entry = self.store.skills.get(urllib.parse.unquote(m.group(1)))
             if entry is None:
                 raise ApiError(404, "技能不存在")
+            entry = {**entry, "builtin": entry["id"] in builtin_skill_ids()}
             return json_response({"skill": entry, "versions": self.store.skills.versions(entry["id"])})
         m = re.fullmatch(r"/api/skills/([^/]+)/versions", path)
         if m:
             entry_id = urllib.parse.unquote(m.group(1))
             return json_response({"versions": self.store.skills.versions(entry_id)})
         if path == "/api/kb":
-            items = self.store.knowledge.list()
+            builtin_kb_ids = builtin_knowledge_ids()
+            items = [{**e, "builtin": e["id"] in builtin_kb_ids} for e in self.store.knowledge.list()]
             keyword = (query.get("keyword") or "").strip().lower()
             doc_type = (query.get("doc_type") or "").strip().upper()
             out = []
             for item in items:
                 if doc_type and not ("*" in item.get("doc_types", []) or doc_type in [str(x).upper() for x in item.get("doc_types", [])]):
                     continue
-                if keyword and keyword not in (item["id"] + " " + item["title"] + " " + item["category"] + " " + item["body"]).lower():
+                haystack = (item["id"] + " " + item["title"] + " " + item["category"] + " " + item["body"] + " " + " ".join(item.get("tags") or [])).lower()
+                if keyword and keyword not in haystack:
                     continue
                 out.append(item)
             return json_response({"knowledge": out, "total": len(items)})
@@ -244,6 +247,7 @@ class V8App:
             entry = self.store.knowledge.get(urllib.parse.unquote(m.group(1)))
             if entry is None:
                 raise ApiError(404, "知识条目不存在")
+            entry = {**entry, "builtin": entry["id"] in builtin_knowledge_ids()}
             return json_response({"entry": entry, "versions": self.store.knowledge.versions(entry["id"])})
         m = re.fullmatch(r"/api/kb/([^/]+)/versions", path)
         if m:
@@ -311,7 +315,7 @@ class V8App:
             "call_type_labels": CALL_TYPE_LABELS,
         }
 
-    def _read_upload(self, req: "RequestHandler") -> tuple[dict[str, str], list[tuple[str, bytes]]]:
+    def _read_upload(self, req: RequestHandler) -> tuple[dict[str, str], list[tuple[str, bytes]]]:
         content_type = req.headers.get("Content-Type") or ""
         if "multipart/form-data" not in content_type:
             raise ApiError(400, "上传请求必须是 multipart/form-data")
@@ -336,7 +340,7 @@ class V8App:
         return fields, files
 
     # ------------------------------------------------------------------ POST
-    def _post(self, path: str, query: dict[str, str], req: "RequestHandler") -> tuple[int, bytes, str, dict[str, str]]:
+    def _post(self, path: str, query: dict[str, str], req: RequestHandler) -> tuple[int, bytes, str, dict[str, str]]:
         if path == "/api/import":
             _fields, files = self._read_upload(req)
             if not files:
@@ -554,7 +558,13 @@ class V8App:
             from .store import parse_markdown
 
             meta, md_body = parse_markdown(content["content"], default_id=entry_id)
-            restore_meta: dict[str, Any] = {"doc_types": meta.get("doc_types") or ["*"], "enabled": True}
+            current = self.store.skills.get(entry_id) or {}
+            restored_enabled = meta.get("enabled")
+            if isinstance(restored_enabled, str):
+                restored_enabled = restored_enabled.strip().lower() in ("true", "1", "yes", "on")
+            # 回滚恢复目标版本的启用状态；目标版本未记录时保留当前启用状态，不再硬编码强制启用
+            enabled_value = bool(restored_enabled) if restored_enabled is not None else bool(current.get("enabled", True))
+            restore_meta: dict[str, Any] = {"doc_types": meta.get("doc_types") or ["*"], "enabled": enabled_value}
             restored_name = str(meta.get("name") or meta.get("title") or "").strip()
             if restored_name:
                 restore_meta["name"] = restored_name
@@ -571,6 +581,11 @@ class V8App:
             from .store import parse_markdown
 
             meta, md_body = parse_markdown(content["content"], default_id=entry_id)
+            current = self.store.knowledge.get(entry_id) or {}
+            restored_enabled = meta.get("enabled")
+            if isinstance(restored_enabled, str):
+                restored_enabled = restored_enabled.strip().lower() in ("true", "1", "yes", "on")
+            enabled_value = bool(restored_enabled) if restored_enabled is not None else bool(current.get("enabled", True))
             entry = self.store.knowledge.save(
                 entry_id,
                 meta={
@@ -578,7 +593,7 @@ class V8App:
                     "category": meta.get("category") or "专科经验",
                     "doc_types": meta.get("doc_types") or ["*"],
                     "tags": meta.get("tags") or [],
-                    "enabled": True,
+                    "enabled": enabled_value,
                 },
                 body=md_body,
                 note=f"回滚到 v{version}",
@@ -590,7 +605,7 @@ class V8App:
         raise ApiError(404, "接口不存在")
 
     # ------------------------------------------------------------------ PUT
-    def _put(self, path: str, query: dict[str, str], req: "RequestHandler") -> tuple[int, bytes, str, dict[str, Any]]:
+    def _put(self, path: str, query: dict[str, str], req: RequestHandler) -> tuple[int, bytes, str, dict[str, Any]]:
         if path == "/api/llm/providers":
             body = req.read_json()
             with self.lock:
@@ -650,7 +665,7 @@ class V8App:
         raise ApiError(404, "接口不存在")
 
     # ------------------------------------------------------------------ PATCH / DELETE
-    def _patch(self, path: str, query: dict[str, str], req: "RequestHandler") -> tuple[int, bytes, str, dict[str, Any]]:
+    def _patch(self, path: str, query: dict[str, str], req: RequestHandler) -> tuple[int, bytes, str, dict[str, Any]]:
         if path == "/api/settings":
             body = req.read_json()
             try:
@@ -671,7 +686,10 @@ class V8App:
             doc_id = _int(m.group(1), 0) or 0
             if self.store.get_document(doc_id) is None:
                 raise ApiError(404, "文书不存在")
-            self.store.update_document(doc_id, req.read_json())
+            try:
+                self.store.update_document(doc_id, req.read_json())
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from exc
             return json_response({"ok": True, "document": self.store.get_document(doc_id)})
         m = re.fullmatch(r"/api/findings/(\d+)", path)
         if m:
@@ -692,7 +710,10 @@ class V8App:
             body = req.read_json()
             changes: dict[str, Any] = {}
             if body.get("status"):
-                changes["status"] = str(body.get("status"))
+                status_val = str(body.get("status"))
+                if status_val not in ("pending", "processed", "dismissed"):
+                    raise ApiError(400, "无效的反馈处理状态")
+                changes["status"] = status_val
             if body.get("resolution_note") is not None:
                 changes["resolution_note"] = str(body.get("resolution_note") or "")
             if body.get("status") in ("processed", "dismissed"):
@@ -700,8 +721,13 @@ class V8App:
 
                 changes["processed_at"] = now_iso()
             elif body.get("status") == "pending":
-                # 重新打开反馈：恢复待处理并清空处理时间
+                # 重新打开反馈：恢复待处理并清空处理时间与上一次处理结果，避免“待处理却显示已处理结果”
                 changes["processed_at"] = None
+                changes["resolution_target"] = None
+                changes["resolution_id"] = None
+                changes["resolution_version"] = None
+                changes["resolution_note"] = None
+                changes["resolution_summary"] = None
             fb = self.store.update_feedback(fid, changes)
             return json_response({"ok": True, "feedback": fb})
         raise ApiError(404, "接口不存在")
@@ -718,6 +744,28 @@ class V8App:
             doc_id = _int(m.group(1), 0) or 0
             with self.lock:
                 self.store.delete_document(doc_id)
+            return json_response({"ok": True})
+        m = re.fullmatch(r"/api/skills/([^/]+)", path)
+        if m:
+            entry_id = urllib.parse.unquote(m.group(1))
+            entry = self.store.skills.get(entry_id)
+            if entry is None:
+                raise ApiError(404, "技能不存在")
+            if entry["id"] in builtin_skill_ids():
+                raise ApiError(400, "内置技能不可删除，可改为停用")
+            with self.lock:
+                self.store.skills.delete(entry["id"])
+            return json_response({"ok": True})
+        m = re.fullmatch(r"/api/kb/([^/]+)", path)
+        if m:
+            entry_id = urllib.parse.unquote(m.group(1))
+            entry = self.store.knowledge.get(entry_id)
+            if entry is None:
+                raise ApiError(404, "知识条目不存在")
+            if entry["id"] in builtin_knowledge_ids():
+                raise ApiError(400, "内置知识条目不可删除，可改为停用")
+            with self.lock:
+                self.store.knowledge.delete(entry["id"])
             return json_response({"ok": True})
         raise ApiError(404, "接口不存在")
 

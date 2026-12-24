@@ -236,7 +236,8 @@ def test_pdf_table_markdown_merges_group_header_and_wrapped_rows():
             ["", "", "", "", "病情稳定。", ""],
         ]
     )
-    assert "本页全空列：签字" in md
+    # 解析器不得把合成的“本页全空列”提示句写入原文文本层（否则会被证据核验误命中）
+    assert "本页全空列" not in md
     assert "|日期|时间|入量-项目|入量-实入|病情变化及护理记录-体温℃|" in md
     assert "|2026.1 1.28|17:30|盐水|100|患者神志清， 病情稳定。|" in md
     assert "|签字|" not in md
@@ -386,7 +387,9 @@ def test_v8_default_cloud_providers_and_key_config(tmp_path):
     assert v8config.provider_config_source(paths) == "default"
     configs = v8config.provider_configs(paths)
     assert [c["key"] for c in configs] == ["primary", "fallback", "backup"]
-    assert [c["has_key"] for c in configs] == [True, True, True]
+    # 恢复默认后，原自定义 primary 模型与默认 primary 模型不同，旧密钥不再套用到默认商汤模型
+    assert [c["has_key"] for c in configs] == [False, True, True]
+    assert all(p["key"] != "primary" for p in v8config.build_providers(paths))
     with pytest.raises(ValueError):
         v8config.save_provider_configs(paths, [])
     with pytest.raises(ValueError):
@@ -448,7 +451,8 @@ def test_v8_web_llm_provider_config_api(tmp_path):
         )
         assert status == 200 and res["settings"]["provider_source"] == "custom"
         assert [c["key"] for c in res["settings"]["all_provider_configs"]] == ["primary", "custom-1"]
-        assert [c["has_key"] for c in res["settings"]["all_provider_configs"]] == [True, True]
+        # primary 的模型已从 deepseek-flash 改为 sensenova-6.9-flash，旧密钥不再复用；custom-1 新填密钥生效
+        assert [c["has_key"] for c in res["settings"]["all_provider_configs"]] == [False, True]
         body_text = json.dumps(res, ensure_ascii=False)
         assert "magpie" not in body_text and "sk-secret-test-123" not in body_text
 
@@ -921,10 +925,10 @@ def test_v8_delete_document_and_case_cleanup(tmp_path):
         assert fb_path.is_file()
         call_id = store.create_llm_call(case_id=case["id"], call_type="audit", model="m", status="ok", started_at="2026-12-23T10:00:00")
 
-        # 删除其中一份文书：该文书问题、跨文书问题、原 PDF 与页面缓存都清除；另一份文书问题保留
+        # 删除其中一份文书：该文书问题、原 PDF 与页面缓存都清除；未声明依赖该文书的跨文书问题与另一份文书问题保留
         store.delete_document(doc1)
         left = store.list_findings(case["id"])
-        assert [f["title"] for f in left] == ["待产记录问题"]
+        assert {f["title"] for f in left} == {"跨文书问题", "待产记录问题"}
         assert store.get_document(doc1) is None and not stored1.exists() and not cache1.exists()
         assert stored2.exists() and cache2.exists()
         assert store.list_pages(doc1) == []
@@ -1338,13 +1342,15 @@ def test_v8_audit_with_fake_llm_and_feedback_correction(tmp_path):
         assert result["findings_count"] == 4
         assert len(fake.prompts) == 1
         prompt = fake.prompts[0]
-        assert "skill-BZ" in prompt and "QS-51" in prompt and "跨文书摘要" in prompt
+        assert "skill-BZ" in prompt and "跨文书摘要" in prompt
+        assert "QS-" in prompt  # 已启用的 mapped 内置知识条款可被 RAG 召回并注入
         assert "测试患者甲" not in prompt  # 已脱敏
         assert "G2P1A0L1" in prompt
         findings = store.list_findings(case["id"])
         by_title = {f["title"]: f for f in findings}
         assert by_title["GPAL 不一致"]["evidence_verified"] == 1
-        assert by_title["交班小结缺失"]["evidence_verified"] == 1
+        # “缺失”类结论仅引用短标签（无具体数值/时间段）不能凭标签子串拿到“证据已核验”绿标
+        assert by_title["交班小结缺失"]["evidence_verified"] == 0
         assert by_title["证据不存在的问题"]["evidence_verified"] == 0
         assert any(f["rule_ref"] == "skill-BZ" for f in findings)
         last = store.last_audit_run(case["id"])
@@ -1442,13 +1448,13 @@ def test_v8_reaudit_merges_findings_and_preserves_old_documents(tmp_path):
         }
         second = run_audit(paths, store, fake, case["id"])
         rows = store.list_findings(case["id"])
-        assert second["findings_count"] == len(rows) == 6  # 3 条旧问题全部保留 + 3 条新增（2 条新文书 + 1 条跨文书）
+        # 本次未再输出的机器 pending 旧问题被清理；人工已确认问题始终保留；新增 3 条（2 条新文书 + 1 条跨文书）
+        assert second["findings_count"] == len(rows) == 5
         assert second["new_findings_count"] == 3
         assert second["matched_findings_count"] == 2
-        assert second["retained_findings_count"] == 1
+        assert second["removed_findings_count"] == 1
         by_title = {f["title"]: f for f in rows}
-        assert "历史问题本次未再输出" in by_title and by_title["历史问题本次未再输出"]["status"] == "pending"
-        assert by_title["历史问题本次未再输出"]["document_id"] == dc_id
+        assert "历史问题本次未再输出" not in by_title
         accepted = by_title["滴速单位书写不规范d/分"]
         assert accepted["id"] == accepted_id and accepted["status"] == "accepted" and accepted["severity"] == "高"
         tz_finding = by_title["脉压差过窄疑为血压录入错误"]
@@ -1462,7 +1468,7 @@ def test_v8_reaudit_merges_findings_and_preserves_old_documents(tmp_path):
 
         # 再次审核返回完全相同的内容：不重复追加，人工确认状态保持
         third = run_audit(paths, store, fake, case["id"])
-        assert third["findings_count"] == 6 and third["new_findings_count"] == 0 and third["matched_findings_count"] == 5
+        assert third["findings_count"] == 5 and third["new_findings_count"] == 0 and third["matched_findings_count"] == 5
         assert store.get_finding(accepted_id)["status"] == "accepted"
 
         # 跨次合并兼容模型改写标题与引用摘要前缀；不同文书不误合并
@@ -1690,6 +1696,10 @@ def test_v8_audit_recalls_late_risk_kb_and_hides_numeric_bed(tmp_path):
             page_count=1, parse_note="解析增强版",
             pages=[{"page_index": 1, "text": "\n".join(lines), "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
         )
+        # 超范围(out_of_scope)评估单条款默认停用，管理员审阅启用后才参与检索；此处显式启用验证后段风险事件仍可召回
+        assert store.knowledge.get("QS-75")["enabled"] is False
+        store.knowledge.save("QS-75", meta={"enabled": True})
+        store.knowledge.save("QS-76", meta={"enabled": True})
         fake = FakeClient({"findings": []})
         res = run_audit(paths, store, fake, case["id"])
         assert "QS-75" in res["kb_ids"] and "QS-76" in res["kb_ids"]

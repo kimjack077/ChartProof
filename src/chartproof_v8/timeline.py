@@ -17,7 +17,7 @@ from typing import Any
 _TS_FULL_RE = re.compile(
     r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?\s*(\d{1,2})[:：时](\d{2})(?::\d{2})?"
 )
-_TS_MD_RE = re.compile(r"(?<!\d)(\d{1,2})-(\d{1,2})\s+(\d{1,2}):(\d{2})(?!\d)")
+_TS_MD_RE = re.compile(r"(?<!\d)(\d{1,2})[-/.](\d{1,2})\s+(\d{1,2}):(\d{2})(?!\d)")
 # 行首时间（PDF 按列拆行时常见：'2026-12-19 容指' / '18:30 松' / '17:30 体温...'）
 _LEAD_FULL_DATE_RE = re.compile(r"^\s*(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:\s*(\d{1,2})[:：](\d{2}))?")
 _LEAD_MD_DT_RE = re.compile(r"^\s*(\d{1,2})[.](\d{1,2})\s+(\d{1,2})[:：](\d{2})(?!\d)")
@@ -44,11 +44,9 @@ _TYPO_MAP = {
     "大夫": "医师/医生",
 }
 _METRIC_LABELS = {
-    "bz_shift_summary_count": "危重单交班小结数",
     "typo_counts": "不规范用词统计",
     "gpal_by_doc": "各文书GPAL",
     "gpal_conflict": "GPAL是否跨文书冲突",
-    "bed_changes_by_doc": "同一文书内床号变化",
     "narrow_pulse_pressure_bp": "窄脉压差血压记录(脉压<20mmHg)",
     "duplicate_timestamps_count": "重复时间戳数量",
     "analgesia_mentions": "分娩镇痛提及次数",
@@ -206,8 +204,10 @@ def _compact_markdown_table(lines: list[str]) -> str:
     prefix: list[str] = []
     idx = 0
     while idx < len(lines) and not lines[idx].strip().startswith("|"):
-        if lines[idx].strip():
-            prefix.append(lines[idx].strip())
+        text_line = lines[idx].strip()
+        # 兼容清理旧版本已入库的合成提示行，避免进入提示词与证据核验
+        if text_line and not text_line.startswith("本页全空列"):
+            prefix.append(text_line)
         idx += 1
     table = lines[idx:]
     if len(table) < 3:
@@ -220,22 +220,10 @@ def _compact_markdown_table(lines: list[str]) -> str:
     for ln in table[2:]:
         cells = _split_md_table_row(ln)
         raw_rows.append((cells + [""] * width)[:width])
-    # 老版本已入库的 Markdown 表格也在这里丢掉整页全空列，并在表前注明全空列名
+    # 整页全空列直接不输出（不再合成“本页全空列”句子写入文本层）
     keep_cols = [j for j in range(width) if any(r[j].strip() for r in raw_rows)]
-    dropped = [j for j in range(width) if j not in keep_cols]
     if len(keep_cols) < 2:
         keep_cols = list(range(width))
-        dropped = []
-    empty_labels: list[str] = []
-    kept_labels = {re.sub(r"\s+", "", headers[j]) for j in keep_cols}
-    for j in dropped:
-        label = re.sub(r"\s+", "", headers[j]) or f"列{j + 1}"
-        if label not in kept_labels and label not in empty_labels:
-            empty_labels.append(label)
-    if empty_labels:
-        note = "本页全空列：" + "、".join(empty_labels)
-        if note not in prefix:
-            prefix.append(note)
     headers = [headers[j] for j in keep_cols]
     width = len(keep_cols)
     out = prefix + ["|" + "|".join(c or " " for c in headers) + "|", "|" + "|".join("---" for _ in range(width)) + "|"]
@@ -254,8 +242,7 @@ def _extract_markdown_table_blocks(page_text: str) -> list[str]:
             j = i + 2
             while j < len(lines) and "|" in lines[j] and lines[j].strip():
                 j += 1
-            start = i - 1 if i > 0 and lines[i - 1].strip().startswith("本页全空列") else i
-            block = _compact_markdown_table(lines[start:j])
+            block = _compact_markdown_table(lines[i:j])
             if block:
                 blocks.append(block)
             i = j
@@ -269,9 +256,10 @@ def _remove_markdown_table_lines(page_text: str) -> str:
     kept: list[str] = []
     i = 0
     while i < len(lines):
+        if lines[i].strip().startswith("本页全空列"):
+            i += 1
+            continue
         if i + 1 < len(lines) and "|" in lines[i] and _MD_TABLE_SEP_RE.match(lines[i + 1] or ""):
-            if kept and kept[-1].strip().startswith("本页全空列"):
-                kept.pop()
             i += 2
             while i < len(lines) and "|" in lines[i] and lines[i].strip():
                 i += 1
@@ -569,7 +557,7 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None) -
         if current_ts and current_parts:
             body = re.sub(r"\s+", " ", " ".join(current_parts)).strip()
             if body:
-                records.append((current_ts, body[:260]))
+                records.append((current_ts, body))
         current_ts = None
         current_parts = []
 
@@ -696,8 +684,8 @@ def _parse_timeline_events(doc_code: str, page_no: int, text: str, default_year:
                 "辅料", "敷料", "NST", "阴检", "医嘱", "分娩", "/", "未测量",
             )
         )
-        if is_key or len(body) > 18:
-            events.append((ts_key, f"[{ts_key} | {doc_code} P{page_no}] {body[:260]}"))
+        if is_key or len(body) > 18 or "=" in body:
+            events.append((ts_key, f"[{ts_key} | {doc_code} P{page_no}] {body}"))
     return events
 
 
@@ -714,10 +702,8 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
     typo_counts: Counter[str] = Counter()
     narrow_bp_events: list[str] = []
     dup_ts_rows: list[str] = []
-    shift_summary_count = 0
     analgesia_count = 0
     pain_score_count = 0
-    bed_values_by_doc: dict[str, set[str]] = {}
     gpal_values_by_doc: dict[str, str] = {}
     seen_doc_ts: dict[tuple[str, str], int] = {}
     anchor_year: int | None = None
@@ -747,7 +733,7 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
         row_parts = [f"{k}={v}" for k, v in h.items() if k not in ("doc_code", "title")]
         header_rows.append(
             f"- [{line_code}] {doc.title}（{len(doc.pages)}页）："
-            + ("；".join(row_parts) if row_parts else "自动表头摘要未提取到字段（不代表文书缺少这些信息，请以文书原文为准）")
+            + ("；".join(row_parts) if row_parts else "（表头字段未自动提取）")
         )
         if "GPAL" in h:
             gpal_values_by_doc[doc_label] = h["GPAL"]
@@ -765,10 +751,6 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
             # 只放表格块会让“出生时间/羊水情况/复苏方法”等非表格字段在摘要包中丢失。
             if str(page_text or "").strip():
                 markdown_tables.append((line_code, doc.title, int(page_no), str(page_text).strip()))
-
-            # 床号跨页变化检查
-            for bm in _BED_RE.findall(page_text):
-                bed_values_by_doc.setdefault(doc_label, set()).add(bm)
 
             # 时间线事件抽取
             all_events.extend(_parse_timeline_events(line_code, page_no, page_text, default_year=case_default_year))
@@ -794,13 +776,17 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
                     dup_ts_rows.append(f"{doc_label}: {ts}")
 
         full_text = "\n".join(full_doc_text_parts)
-        if doc.doc_code == "BZ":
-            shift_summary_count += len(re.findall(r"(?:本班小结|交班小结|工作小结)", full_text))
-        if "分娩镇痛" in full_text:
-            analgesia_count += full_text.count("分娩镇痛")
+        # 分娩镇痛仅统计肯定性记录，排除“未行分娩镇痛/无分娩镇痛”和栏位标题类否定表述
+        for m in re.finditer(r"分娩镇痛", full_text):
+            prefix_text = full_text[max(0, m.start() - 4): m.start()]
+            if any(k in prefix_text for k in ("未行", "未用", "未采用", "未 ")):
+                continue
+            analgesia_count += 1
             detected_events.add("疼痛评估")
-        if re.search(r"疼痛(?:评分|等级)\s*\d", full_text):
-            pain_score_count += len(re.findall(r"疼痛(?:评分|等级)\s*\d", full_text))
+        # 疼痛评分：兼容表格列名与数值被 | 分隔，同时排除“疼痛评分0-10”这类说明范围
+        pain_matches = re.findall(r"疼痛(?:评分|等级)[\s|｜:：=]{0,8}(\d{1,2})(?!\s*[-~～]\s*\d)", full_text)
+        if pain_matches:
+            pain_score_count += len(pain_matches)
         if "缩宫素" in full_text or "催产素" in full_text:
             detected_events.add("缩宫素催产")
         if re.search(r"(?:1[6-9]\d|2\d\d)\s*[-~]\s*\d+|10\d\s*[-~]\s*1[4-5]\d", full_text):
@@ -816,18 +802,17 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
             timeline_lines.append(line)
 
     # 确定性指标汇总（供防幻觉缺失类校验使用）
-    if any(d.doc_code == "BZ" for d in docs):
-        metrics["bz_shift_summary_count"] = shift_summary_count
     metrics["typo_counts"] = dict(typo_counts)
     metrics["gpal_by_doc"] = gpal_values_by_doc
     metrics["gpal_conflict"] = len(set(gpal_values_by_doc.values())) > 1
-    metrics["bed_changes_by_doc"] = {k: sorted(v) for k, v in bed_values_by_doc.items() if len(v) > 1}
     if narrow_bp_events:
         metrics["narrow_pulse_pressure_bp"] = narrow_bp_events[:10]
     if dup_ts_rows:
         metrics["duplicate_timestamps_count"] = len(dup_ts_rows)
     if analgesia_count:
         metrics["analgesia_mentions"] = analgesia_count
+        metrics["pain_score_mentions"] = pain_score_count
+    elif pain_score_count:
         metrics["pain_score_mentions"] = pain_score_count
 
     return CaseDigest(

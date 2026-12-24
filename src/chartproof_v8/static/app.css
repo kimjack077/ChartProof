@@ -118,7 +118,7 @@ a { color: var(--primary); text-decoration: none; }
 .tbl tr:hover td { background: #fbfcfe; }
 .empty-row { text-align: center; color: var(--text-3); padding: 24px 10px !important; }
 
-.upload-zone { border: 2px dashed var(--primary-border); background: linear-gradient(135deg, #ecfdf5, #f0f9ff); border-radius: 12px; padding: 24px 18px; text-align: center; cursor: pointer; transition: border-color 0.15s, background 0.15s, transform 0.15s; margin-bottom: 14px; }
+.upload-zone { display: block; position: relative; border: 2px dashed var(--primary-border); background: linear-gradient(135deg, #ecfdf5, #f0f9ff); border-radius: 12px; padding: 24px 18px; text-align: center; cursor: pointer; transition: border-color 0.15s, background 0.15s, transform 0.15s; margin-bottom: 14px; }
 .upload-zone:hover, .upload-zone.drag-over { border-color: var(--primary); background: #d1fae5; transform: translateY(-1px); }
 .uz-title { font-size: 15px; font-weight: 800; color: var(--primary-dark); margin-bottom: 5px; }
 .uz-sub { color: var(--text-2); font-size: 12px; line-height: 1.6; }

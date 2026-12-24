@@ -35,7 +35,7 @@ class V8Paths:
     data_dir: Path
 
     @staticmethod
-    def detect(data_dir: str | Path | None = None) -> "V8Paths":
+    def detect(data_dir: str | Path | None = None) -> V8Paths:
         return V8Paths(data_dir=Path(data_dir).expanduser().resolve() if data_dir else default_data_dir())
 
     @property
@@ -212,6 +212,7 @@ def save_provider_configs(paths: V8Paths, providers: list[dict[str, Any]]) -> li
     """保存页面提交的模型清单到本机数据目录 config/llm_defaults.json（不含密钥）。"""
     if not isinstance(providers, list):
         raise ValueError("模型配置格式不正确")
+    load_llm_defaults_before = load_llm_defaults(paths)
     cleaned: list[dict[str, Any]] = []
     seen: set[str] = set()
     for idx, item in enumerate(providers):
@@ -247,17 +248,49 @@ def save_provider_configs(paths: V8Paths, providers: list[dict[str, Any]]) -> li
     path = _custom_provider_file(paths)
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(json.dumps(payload, ensure_ascii=False, indent=2), encoding="utf-8")
+    _clear_changed_provider_keys(paths, load_llm_defaults_before, cleaned)
     return cleaned
+
+
+def _provider_fingerprint(provider: dict[str, Any]) -> tuple[str, str]:
+    return (str(provider.get("base_url") or "").strip().rstrip("/").lower(), str(provider.get("model") or "").strip())
+
+
+def _clear_changed_provider_keys(paths: V8Paths, old_providers: list[dict[str, Any]], new_providers: list[dict[str, Any]]) -> None:
+    """Base URL/模型发生变化时清除原 key 的本地密钥绑定，避免把旧供应商密钥套用到新供应商。"""
+    old_by_key = {str(p.get("key") or "").strip(): _provider_fingerprint(p) for p in old_providers if str(p.get("key") or "").strip()}
+    new_by_key = {str(p.get("key") or "").strip(): _provider_fingerprint(p) for p in new_providers if str(p.get("key") or "").strip()}
+    key_path = paths.config_dir / "llm.key"
+    existing: dict[str, Any] = {}
+    if key_path.is_file():
+        try:
+            loaded = json.loads(key_path.read_text(encoding="utf-8"))
+            if isinstance(loaded, dict):
+                existing = loaded
+        except (OSError, ValueError):
+            existing = {}
+    cleared = False
+    for key, old_fp in old_by_key.items():
+        new_fp = new_by_key.get(key)
+        if new_fp is not None and new_fp != old_fp:
+            existing[key] = ""
+            cleared = True
+    if cleared:
+        key_path.parent.mkdir(parents=True, exist_ok=True)
+        key_path.write_text(json.dumps(existing, ensure_ascii=False, indent=2), encoding="utf-8")
 
 
 def reset_provider_configs(paths: V8Paths) -> list[dict[str, Any]]:
     """删除本机自定义模型清单，恢复内置默认云端模型列表。"""
     path = _custom_provider_file(paths)
+    old_providers = load_llm_defaults(paths)
     try:
         path.unlink(missing_ok=True)
     except OSError as exc:
         raise ValueError(f"无法删除本机模型配置文件：{exc}") from exc
-    return load_llm_defaults(paths)
+    new_providers = load_llm_defaults(paths)
+    _clear_changed_provider_keys(paths, old_providers, new_providers)
+    return new_providers
 
 
 def save_api_keys(paths: V8Paths, updates: dict[str, str] | None = None, clear: list[str] | None = None) -> None:

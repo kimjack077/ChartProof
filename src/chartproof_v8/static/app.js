@@ -10,7 +10,7 @@
   const DOC_TYPES = [
     ["TW", "电子体温单"], ["DC", "待产记录"], ["TZ", "生命体征记录单"], ["BZ", "危重护理记录单"],
     ["XT", "血糖记录单"], ["FM", "分娩记录"], ["CY", "催产引产记录"], ["XSE", "出生记录"],
-    ["HC", "手术安全核查记录"], ["CC", "产程记录"], ["YZ", "医嘱单"], ["HL", "护理记录单"],
+    ["HC", "分娩安全核查记录"], ["CC", "产程记录"], ["YZ", "医嘱单"], ["HL", "护理记录单"],
   ];
   const DOC_NAMES = Object.fromEntries(DOC_TYPES);
   const SEV_CLASS = { "高": "sev-high", "中": "sev-mid", "低": "sev-low" };
@@ -52,6 +52,7 @@
     settings: null,
     aiBaselineSeq: 0,
     busyCancellable: false,
+    stopBatch: false,
   };
   let aiLiveTimer = null;
   let modalCloseCallback = null;
@@ -164,6 +165,18 @@
     });
     return opts.join("");
   }
+  function caseAuditBadge(c) {
+    const pending = c.findings_pending || 0;
+    if (pending) return badge(`待确认 ${pending}`, "badge-warn");
+    if (c.last_audit_status === "no_text") return badge("无有效文字层，未审", "badge-warn");
+    if (c.last_audit_status === "failed") return badge("上次审核失败", "badge-danger");
+    if (c.last_audit_status === "cancelled") return badge("上次审核已取消", "badge-muted");
+    if (!c.last_audit_at) return badge("尚未审核", "badge-muted");
+    return badge("无待确认", "badge-ok");
+  }
+  function isCrossFinding(f) {
+    return String(f.category || "") === "跨文书矛盾" || !f.document_id;
+  }
 
   async function api(path, options) {
     const res = await fetch(path, options || {});
@@ -262,8 +275,12 @@
       if (!busyEl.classList.contains("hidden")) {
         if (snap.progress && snap.progress.message) busyText.textContent = snap.progress.message;
         const cancelBtn = document.getElementById("busyCancel");
+        const cancelAllBtn = document.getElementById("busyCancelAll");
         if (cancelBtn && state.busyCancellable) {
           cancelBtn.classList.toggle("hidden", !(snap.progress && snap.progress.cancellable));
+        }
+        if (cancelAllBtn && state.busyCancellable) {
+          cancelAllBtn.classList.toggle("hidden", !(snap.progress && snap.progress.cancellable && snap.progress.batch_total));
         }
         renderAiLive(snap);
       }
@@ -279,15 +296,29 @@
   async function withBusy(text, fn, opts) {
     const options = opts || {};
     state.busyCancellable = !!options.cancellable;
+    state.stopBatch = false;
     const cancelBtn = document.getElementById("busyCancel");
+    const cancelAllBtn = document.getElementById("busyCancelAll");
     if (cancelBtn) {
       // 仅在服务端进入可取消的审核阶段（progress.cancellable=true）后显示，导入解析阶段不显示
       cancelBtn.classList.add("hidden");
       cancelBtn.disabled = false;
+      cancelBtn.textContent = options.batch ? "跳过当前病例" : "取消审核";
       cancelBtn.onclick = async () => {
         if (!state.busyCancellable) return;
         cancelBtn.disabled = true;
-        busyText.textContent = "正在取消审核…";
+        busyText.textContent = options.batch ? "正在跳过当前病例…" : "正在取消审核…";
+        try { await apiJson("/api/audit/cancel", "POST", {}); } catch (e) { /* ignore */ }
+      };
+    }
+    if (cancelAllBtn) {
+      cancelAllBtn.classList.add("hidden");
+      cancelAllBtn.disabled = false;
+      cancelAllBtn.onclick = async () => {
+        if (!state.busyCancellable) return;
+        state.stopBatch = true;
+        cancelAllBtn.disabled = true;
+        busyText.textContent = "正在停止全部剩余审核…";
         try { await apiJson("/api/audit/cancel", "POST", {}); } catch (e) { /* ignore */ }
       };
     }
@@ -298,6 +329,7 @@
       state.aiBaselineSeq = live.seq || 0;
       if (live.progress && live.progress.message) busyText.textContent = live.progress.message;
       if (cancelBtn && state.busyCancellable) cancelBtn.classList.toggle("hidden", !(live.progress && live.progress.cancellable));
+      if (cancelAllBtn && state.busyCancellable) cancelAllBtn.classList.toggle("hidden", !(live.progress && live.progress.cancellable && live.progress.batch_total));
       renderAiLive(live);
     } catch (e) { state.aiBaselineSeq = 0; }
     startAiLivePolling();
@@ -310,6 +342,11 @@
         cancelBtn.classList.add("hidden");
         cancelBtn.onclick = null;
       }
+      if (cancelAllBtn) {
+        cancelAllBtn.classList.add("hidden");
+        cancelAllBtn.onclick = null;
+      }
+      state.stopBatch = false;
       const box = document.getElementById("aiLiveBox");
       if (box) box.classList.add("hidden");
       hideBusy();
@@ -398,7 +435,7 @@
     const docs = data.documents || [];
     const findings = data.findings || [];
     const docFilterOk = state.docFindingFilter === "all"
-      || (state.docFindingFilter === "cross" && findings.some((f) => !f.document_id))
+      || (state.docFindingFilter === "cross" && findings.some((f) => isCrossFinding(f)))
       || docs.some((d) => Number(d.id) === Number(state.docFindingFilter));
     if (!docFilterOk) state.docFindingFilter = "all";
     if (!state.selectedDocId || !docs.some((d) => d.id === state.selectedDocId)) {
@@ -457,7 +494,7 @@
           <div class="case-meta">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · 科室 ${esc(c.department || "—")} · 入院 ${esc(fmtDate(c.admission_date))} · ${c.documents || 0} 份文书 · 最后审核 ${esc(fmtTimeShort(c.last_audit_at))}</div>
           <div class="case-stats">
             ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
-            ${badge(`待确认 ${pending}`, pending ? "badge-warn" : "badge-ok")}
+            ${caseAuditBadge(c)}
             ${badge(`已确认 ${c.findings_accepted || 0}`, "badge-info")}
             ${badge(`已忽略 ${c.findings_dismissed || 0}`, "badge-muted")}
           </div>
@@ -477,7 +514,7 @@
           <span class="pcase-name">${esc(c.patient_name || "（未填姓名）")}</span>
           <span class="pcase-code mono">${esc(c.case_code || "")}</span>
           <span class="spacer"></span>
-          ${badge(pending ? `${pending} 待确认` : "无待确认", pending ? "badge-warn" : "badge-ok")}
+          ${caseAuditBadge(c)}
         </div>
         <div class="pcase-info">
           <div><span class="k">住院号</span><span class="v">${esc(c.inpatient_no || "—")}</span></div>
@@ -489,7 +526,7 @@
         </div>
         <div class="pcase-stats">
           ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
-          ${badge(`待确认 ${pending}`, pending ? "badge-warn" : "badge-ok")}
+          ${badge(`待确认 ${pending}`, pending ? "badge-warn" : "badge-muted")}
           ${badge(`已确认 ${c.findings_accepted || 0}`, "badge-info")}
           ${badge(`已忽略 ${c.findings_dismissed || 0}`, "badge-muted")}
         </div>
@@ -714,10 +751,13 @@
       }
     }
     // 普通证据：包含匹配（放宽到 3 个字符，覆盖 35.8 这类小数）
+    // 反向包含要求被匹配的文本块占证据足够比例，避免长证据命中“第1页”这类页脚短词
     const quote = normalize(raw);
     blocks.forEach((b, idx) => {
       const lineNorm = normalize(b.text);
-      if (quote && lineNorm && lineNorm.length >= 3 && (lineNorm.includes(quote) || quote.includes(lineNorm))) hits.add(idx);
+      if (!quote || !lineNorm || lineNorm.length < 3) return;
+      const reverseOk = quote.includes(lineNorm) && lineNorm.length >= Math.max(6, quote.length * 0.35);
+      if (lineNorm.includes(quote) || reverseOk) hits.add(idx);
     });
     return hits;
   }
@@ -787,14 +827,16 @@
     const sev = f.severity || "低";
     const cls = [SEV_CLASS[sev] || "sev-low", f.status !== "pending" ? "closed" : "", active ? "active" : ""].filter(Boolean).join(" ");
     const statusBadge = f.status === "accepted" ? "badge-ok" : f.status === "dismissed" ? "badge-muted" : "badge-warn";
-    const isCross = !f.document_id;
-    const docName = isCross ? "跨文书（综合多份文书）" : (f.document_title || "未命名文书");
+    const isCross = isCrossFinding(f);
+    const relatedTitles = (f.related_docs || []).map((d) => d.title).filter(Boolean);
+    const crossName = relatedTitles.length ? `跨文书（${relatedTitles.slice(0, 3).join(" × ")}）` : "跨文书（综合多份文书）";
+    const docName = isCross ? crossName : (f.document_title || "未命名文书");
     return `
       <div class="item-card ${cls}" data-action="locate-finding" data-id="${f.id}" data-finding-id="${f.id}">
         <div class="item-head">
           ${badge(sev, SEV_BADGE[sev] || "badge-muted")}
           ${badge(f.category || "其他", "badge-muted")}
-          ${f.evidence_verified ? badge("证据已核验", "badge-ok") : badge("待人工确认", "badge-warn")}
+          ${f.evidence_verified ? badge("证据已匹配原文", "badge-ok") : badge("证据未匹配", "badge-warn")}
           <span class="spacer"></span>
           ${badge(FINDING_STATUS[f.status] || f.status, statusBadge)}
         </div>
@@ -802,7 +844,7 @@
         <div class="finding-doc${isCross ? " cross" : ""}" data-finding-doc>
           <span class="fd-label">所属文书</span>
           <span class="fd-name">${esc(docName)}</span>
-          ${f.page_index ? `<span class="fd-page">第 ${f.page_index} 页</span>` : ""}
+          ${!isCross && f.page_index ? `<span class="fd-page">第 ${f.page_index} 页</span>` : ""}
         </div>
         <div class="item-text">${esc(f.reason || "")}</div>
         ${f.evidence ? `<div class="item-quote">${esc(f.evidence)}</div>` : ""}
@@ -819,8 +861,8 @@
 
   function matchesDocFilter(f, filter) {
     if (!filter || filter === "all") return true;
-    if (filter === "cross") return !f.document_id;
-    return Number(f.document_id) === Number(filter);
+    if (filter === "cross") return isCrossFinding(f);
+    return !isCrossFinding(f) && Number(f.document_id) === Number(filter);
   }
 
   function docFindings(docId) {
@@ -842,7 +884,8 @@
     const scopeLabel = last && last.document_id ? `聚焦文书《${esc(last.document_title || "已删除文书")}》` : "全量审核";
     const coverage = last && last.pages_total ? ` ｜ 纳入 ${last.pages_included || 0}/${last.pages_total} 页` : "";
     return last && last.status === "ok"
-      ? `最近审核：${scopeLabel}${coverage} ｜ 模型 ${esc(last.model || "—")} ｜ 当前问题 ${findings.length} 条 ｜ tokens ${last.total_tokens || 0} ｜ 使用技能 ${(last.skills_json || []).length} 个 ｜ 知识条款 ${(last.kb_ids_json || []).length} 条`
+      ? `最近审核：${scopeLabel}${coverage} ｜ 本次发现 ${last.findings_count || 0} 条 ｜ 当前累计问题 ${findings.length} 条 ｜ 模型 ${esc(last.model || "—")} ｜ tokens ${last.total_tokens || 0} ｜ 使用技能 ${(last.skills_json || []).length} 个 ｜ 知识条款 ${(last.kb_ids_json || []).length} 条`
+      : last && last.status === "no_text" ? `最近审核未执行：无有效文字层（MVP 暂不 OCR），未生成质控结论，请勿视为审核通过。`
       : last && last.status === "failed" ? `最近审核失败：${esc(last.error_message || "未知错误")}`
       : last && last.status === "cancelled" ? "最近审核已取消：本次未写入问题，可重新点击“全量智能审核”或“审核此文书”。"
       : "尚未审核：点击右上角“全量智能审核”或文书上的“审核此文书”，将按文书技能包 + 本地知识库检索后交给大模型分析。";
@@ -854,7 +897,7 @@
     const findings = data.findings || [];
     const docFilter = state.docFindingFilter || "all";
     const docScoped = findings.filter((f) => matchesDocFilter(f, docFilter));
-    const crossCount = findings.filter((f) => !f.document_id).length;
+    const crossCount = findings.filter((f) => isCrossFinding(f)).length;
     const options = [
       `<option value="all" ${docFilter === "all" ? "selected" : ""}>全部文书（${findings.length} 条）</option>`,
       ...docs.map((d) => `<option value="${d.id}" ${Number(docFilter) === Number(d.id) ? "selected" : ""}>${esc(d.title || "未命名文书")}（${docFindings(d.id).length} 条）</option>`),
@@ -938,7 +981,7 @@
             <div class="row" style="gap:6px;">
               <button class="btn btn-ghost btn-sm" data-action="back-cases">← 病例列表</button>
               <h1>${esc(c.case_code)}　${esc(c.patient_name || "（未填姓名）")}</h1>
-              ${pending ? badge(`${pending} 条待确认`, "badge-warn") : badge("无待确认问题", "badge-ok")}
+              ${pending ? badge(`${pending} 条待确认`, "badge-warn") : caseAuditBadge({ ...c, findings_pending: 0 })}
             </div>
             <div class="muted xs" style="margin-top:3px;">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · 科室 ${esc(c.department || "—")} · 入院日期 ${esc(c.admission_date || "—")}　<span class="linklike" data-action="edit-case-info">识别有误？编辑患者信息</span></div>
           </div>
@@ -967,7 +1010,7 @@
         </div>
         ${previewHTML()}
         <div class="panel">
-          <div class="panel-head"><span>问题清单 <span class="count" id="findingsCountLabel">${findingsCountText()}</span></span><span class="muted xs">定位不跳页</span></div>
+          <div class="panel-head"><span>问题清单 <span class="count" id="findingsCountLabel">${findingsCountText()}</span></span><span class="muted xs">点击问题定位原文 · 列表保持筛选</span></div>
           <div class="findings-header" id="findingsHeader">${findingsHeaderHTML()}</div>
           <div class="right-body" id="findingsList">${findingsListHTML()}</div>
         </div>
@@ -1093,9 +1136,21 @@
     if (!f) return;
     state.highlightFindingId = f.id;
     let viewChanged = false;
-    if (f.document_id && f.page_index) {
-      viewChanged = Number(f.document_id) !== Number(state.selectedDocId) || Number(f.page_index) !== Number(state.pageIndex);
-      if (viewChanged) await loadPageDetail(f.document_id, f.page_index);
+    let targetDocId = f.document_id;
+    let targetPage = f.page_index;
+    if (!targetDocId && Array.isArray(f.related_docs) && f.related_docs.length) {
+      // 跨文书问题：跳到第一条关联证据所在文书与页码
+      const hit = f.related_docs.find((d) => d && d.document_id);
+      if (hit) {
+        targetDocId = hit.document_id;
+        targetPage = hit.page || 1;
+      }
+    }
+    if (targetDocId && targetPage) {
+      viewChanged = Number(targetDocId) !== Number(state.selectedDocId) || Number(targetPage) !== Number(state.pageIndex);
+      if (viewChanged) await loadPageDetail(targetDocId, targetPage);
+    } else if (isCrossFinding(f)) {
+      toast("该跨文书问题未定位到具体文书页码，请对照证据人工核对");
     }
     updatePreviewPanel(!viewChanged);
     document.querySelectorAll("#findingsList .item-card").forEach((el) => {
@@ -1174,31 +1229,40 @@
         const auditErrors = [];
         let skipped = 0;
         let cancelled = false;
+        let skippedCurrent = 0;
         const newCases = (data.cases || []).filter((entry) => entry.created_case);
         let audited = 0;
         for (const entry of data.cases || []) {
           // 归并到已有病例时不自动全量审核，避免消耗大量 tokens，由用户在病例页选择审核哪份文书
           if (!entry.created_case) { skipped += 1; continue; }
+          if (state.stopBatch) break;
           audited += 1;
-          busyText.textContent = `正在智能审核第 ${audited}/${newCases.length} 个新病例：${entry.case.case_code || ""} ${entry.case.patient_name || ""}（模型可能耗时 1-2 分钟，可点击“取消审核”）…`;
+          busyText.textContent = `正在智能审核第 ${audited}/${newCases.length} 个新病例：${entry.case.case_code || ""} ${entry.case.patient_name || ""}（模型可能耗时 1-2 分钟；“跳过当前病例”将继续审核其余病例，“停止全部”终止队列）…`;
           try {
             const auditedRes = await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", { batch_index: audited, batch_total: newCases.length });
             if (auditedRes && auditedRes.cancelled) {
               cancelled = true;
-              auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：审核已取消`);
-              break;
+              skippedCurrent += 1;
+              auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${state.stopBatch ? "已停止全部剩余审核" : "已跳过当前病例，继续审核其余病例"}`);
+              if (state.stopBatch) break;
+              continue;
+            }
+            if (auditedRes && auditedRes.result && auditedRes.result.no_text) {
+              auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${auditedRes.result.message || "无有效文字层，未进行有效审核"}`);
             }
           } catch (err) {
             if (String(err.message || "").includes("审核已取消")) {
               cancelled = true;
-              auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：审核已取消`);
-              break;
+              skippedCurrent += 1;
+              auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${state.stopBatch ? "已停止全部剩余审核" : "已跳过当前病例，继续审核其余病例"}`);
+              if (state.stopBatch) break;
+              continue;
             }
             auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${err.message}`);
           }
         }
-        return { data, auditErrors, skipped, cancelled };
-      }, { cancellable: true });
+        return { data, auditErrors, skipped, cancelled, skippedCurrent };
+      }, { cancellable: true, batch: true });
       const data = res.data;
       const errs = data.errors || [];
       const warnings = data.warnings || [];
@@ -1212,7 +1276,7 @@
         const bits = [`已导入 ${docCount} 份 PDF，自动建立/归并 ${data.cases.length} 个病例`];
         if (duplicates.length) bits.push(`跳过重复 ${duplicates.length} 份`);
         if (res.skipped) bits.push("归并到已有病例的文书未自动审核，请选择“审核此文书”或“全量智能审核”");
-        if (res.cancelled) bits.push("本次审核已取消");
+        if (res.cancelled) bits.push(res.skippedCurrent > 1 ? "已停止剩余病例审核" : "已取消/跳过部分病例审核");
         if (data.cases.length === 1) {
           const firstNew = (data.cases[0].documents || [])[0];
           state.selectedDocId = firstNew ? firstNew.id : null;
@@ -1385,14 +1449,28 @@
         return;
       }
       const r = res.result || {};
+      if (r.no_text) {
+        const msg = r.message || "无有效文字层（MVP 暂不 OCR），未进行有效审核";
+        toast(msg, "err");
+        state.lastAuditBanner = `审核未执行：${msg}（没有任何文字页被纳入审核，请勿视为审核通过）`;
+        if (stillOnCase()) {
+          await loadCaseData(caseId);
+          if (stillOnCase()) renderCasePage();
+        }
+        return;
+      }
       const newCount = r.new_findings_count != null ? r.new_findings_count : (r.findings_count || 0);
       const matchedCount = r.matched_findings_count || 0;
+      const removedCount = r.removed_findings_count || 0;
+      const runCount = r.run_findings_count != null ? r.run_findings_count : newCount;
+      const totalCount = r.findings_count || 0;
       const usage = r.usage || {};
       const coverage = r.pages_total ? ` ｜ 纳入 ${r.pages_included || 0}/${r.pages_total} 页` : "";
       const scopeText = doc ? `《${docTitle}》审核完成` : "全量审核完成";
-      toast(`${scopeText}：本次新增 ${newCount} 条${matchedCount ? `、命中已有 ${matchedCount} 条` : ""}，当前共 ${r.findings_count || 0} 条问题${coverage}，消耗 tokens ${usage.total_tokens || 0}`);
+      const changedText = `${doc ? `本次该文书发现 ${runCount} 条` : `本次发现 ${runCount} 条`}（新增 ${newCount}${matchedCount ? ` / 命中已有 ${matchedCount}` : ""}${removedCount ? ` / 清理已消失 ${removedCount}` : ""}）`;
+      toast(`${scopeText}：${changedText}，当前病例累计 ${totalCount} 条问题${coverage}，消耗 tokens ${usage.total_tokens || 0}`);
       if (stillOnCase()) {
-        state.lastAuditBanner = `${scopeText} ｜ 模型 ${r.model || "—"}${coverage} ｜ 新增 ${newCount} 条${matchedCount ? ` / 命中已有 ${matchedCount} 条` : ""} / 当前共 ${r.findings_count || 0} 条问题 ｜ tokens ${usage.total_tokens || 0}`;
+        state.lastAuditBanner = `${scopeText} ｜ 模型 ${r.model || "—"}${coverage} ｜ ${changedText} ｜ 当前病例累计 ${totalCount} 条问题 ｜ tokens ${usage.total_tokens || 0}`;
         state.highlightFindingId = null;
         state.findingFilter = "all";
         state.docFindingFilter = doc ? doc.id : "all";
@@ -1615,7 +1693,7 @@
           try {
             const res = await apiJson(`/api/feedback/${fb.id}/apply`, "POST", { draft });
             closeModal();
-            toast(`已保存${res.result.target === "skill" ? "技能包" : "知识库条目"} ${res.result.id} v${res.result.version}`);
+            toast(`已保存${res.result.target === "skill" ? "技能包" : "知识库条目"} ${res.result.id} v${res.result.version}${res.result.warning ? "；" + res.result.warning : ""}`);
             state.skills = [];
             await loadFeedback();
             renderFeedback();
@@ -1689,9 +1767,21 @@
         </div>
         <div class="row" style="margin:8px 0;"><label class="checkbox"><input type="checkbox" id="skEnabled" ${skill.enabled !== false ? "checked" : ""}> 启用此技能（停用后审核不加载）</label><span class="muted xs mono">${esc(skill.id || "新建后自动分配 ID")}</span></div>
         <div class="field"><label>技能正文（Markdown：怎么查 / 检查重点 / 可以忽略 / 需要重点检查 / 输出要求）</label><textarea class="textarea" id="skBody" rows="16">${esc(skill.body || "")}</textarea></div>
-        <div class="row" style="margin-top:10px;"><button class="btn btn-primary" id="skSave">保存（生成新版本）</button></div>
+        <div class="row" style="margin-top:10px;"><button class="btn btn-primary" id="skSave">保存（生成新版本）</button>${entryId && !skill.builtin ? `<button class="btn btn-danger btn-sm" id="skDelete">删除此技能</button>` : ""}${entryId && skill.builtin ? `<span class="muted xs">内置技能不可删除，可取消启用后停用</span>` : ""}</div>
         ${entryId ? `<details style="margin-top:12px;" ${focusHistory ? "open" : ""}><summary style="cursor:pointer;font-weight:700;">历史版本（${versions.length}）</summary><div id="skVersions">${renderVersions()}</div></details>` : ""}`,
       onMount: (mask) => {
+        const delBtn = mask.querySelector("#skDelete");
+        if (delBtn) delBtn.addEventListener("click", async () => {
+          const ok = await confirmDialog("删除技能", `确定删除自定义技能 <b>${esc(skill.name || entryId)}</b>？删除后不可恢复。`, "删除", true);
+          if (!ok) return;
+          try {
+            await apiJson(`/api/skills/${encodeURIComponent(entryId)}`, "DELETE");
+            closeModal();
+            toast("技能已删除");
+            await loadSkills();
+            if (state.view === "skills") renderSkills();
+          } catch (err) { toast(err.message, "err"); }
+        });
         mask.querySelector("#skSave").addEventListener("click", async () => {
           const body = {
             name: mask.querySelector("#skName").value.trim() || "审核技能",
@@ -1733,7 +1823,7 @@
     const rows = items.map((e) => `
       <tr>
         <td class="mono xs">${esc(e.id)}</td>
-        <td><b>${esc(e.title || e.name)}</b><div class="muted xs">${esc((e.body || "").slice(0, 100))}</div></td>
+        <td><b>${esc(e.title || e.name)}</b><div class="muted xs">${esc((e.body || "").slice(0, 100))}</div>${(e.tags || []).length ? `<div class="muted xs">标签：${(e.tags || []).map((t) => esc(t)).join("、")}</div>` : ""}</td>
         <td class="xs">${esc(e.category || "")}</td>
         <td class="xs">${(e.doc_types || []).map((c) => c === "*" ? "通用" : esc(c)).join(", ")}</td>
         <td>${badge(`v${e.version}`, "badge-muted")} ${e.enabled ? badge("启用", "badge-ok") : badge("停用", "badge-muted")}</td>
@@ -1747,7 +1837,7 @@
       </div>
       <div class="card" style="margin-bottom:12px;">
         <div class="row">
-          <input class="input" id="kbKeyword" style="max-width:300px;" placeholder="按 ID / 标题 / 内容搜索…" value="${esc(state.kbKeyword)}">
+          <input class="input" id="kbKeyword" style="max-width:340px;" placeholder="按 ID / 标题 / 内容 / 标签搜索…" value="${esc(state.kbKeyword)}">
           <select class="select inline-input" id="kbDocType">${["", "TW", "DC", "TZ", "BZ", "XT", "FM", "CY", "XSE", "HC", "CC", "YZ", "HL"].map((c) => `<option value="${c}" ${state.kbDocType === c ? "selected" : ""}>${c ? esc(docTypeName(c)) : "全部文书类型"}</option>`).join("")}</select>
           <button class="btn btn-primary btn-sm" data-action="kb-search">搜索</button>
           <button class="btn btn-sm" data-action="kb-reset">重置</button>
@@ -1791,9 +1881,21 @@
         </div>
         <div class="row" style="margin:8px 0;"><label class="checkbox"><input type="checkbox" id="kbEnabled" ${entry.enabled !== false ? "checked" : ""}> 启用此条目（停用后不参与 RAG 检索）</label><span class="muted xs mono">${esc(entry.id || "新建后自动分配 ID")}</span></div>
         <div class="field"><label>正文（Markdown）</label><textarea class="textarea" id="kbBody" rows="14">${esc(entry.body || "")}</textarea></div>
-        <div class="row" style="margin-top:10px;"><button class="btn btn-primary" id="kbSave">保存（生成新版本）</button></div>
+        <div class="row" style="margin-top:10px;"><button class="btn btn-primary" id="kbSave">保存（生成新版本）</button>${entryId && !entry.builtin ? `<button class="btn btn-danger btn-sm" id="kbDelete">删除此知识条目</button>` : ""}${entryId && entry.builtin ? `<span class="muted xs">内置知识条目不可删除，可取消启用后停用</span>` : ""}</div>
         ${entryId ? `<details style="margin-top:12px;" ${focusHistory ? "open" : ""}><summary style="cursor:pointer;font-weight:700;">历史版本（${versions.length}）</summary><div id="kbVersions">${renderVersions()}</div></details>` : ""}`,
       onMount: (mask) => {
+        const delBtn = mask.querySelector("#kbDelete");
+        if (delBtn) delBtn.addEventListener("click", async () => {
+          const ok = await confirmDialog("删除知识条目", `确定删除知识条目 <b>${esc(entry.title || entryId)}</b>？删除后不可恢复。`, "删除", true);
+          if (!ok) return;
+          try {
+            await apiJson(`/api/kb/${encodeURIComponent(entryId)}`, "DELETE");
+            closeModal();
+            toast("知识条目已删除");
+            await loadKb();
+            if (state.view === "kb") renderKb();
+          } catch (err) { toast(err.message, "err"); }
+        });
         mask.querySelector("#kbSave").addEventListener("click", async () => {
           const body = {
             title: mask.querySelector("#kbTitle").value.trim() || "知识条目",

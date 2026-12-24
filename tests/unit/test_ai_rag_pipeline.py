@@ -95,9 +95,10 @@ def test_build_case_digest_detects_conflicts_and_metrics():
     ]
     digest = build_case_digest(docs)
     assert digest.metrics["gpal_conflict"] is True
-    assert digest.metrics["bz_shift_summary_count"] == 0
+    # 交班小结字面计数与床号变化不再作为机器自动缺失指标输出（易误报）
+    assert "bz_shift_summary_count" not in digest.metrics
+    assert "bed_changes_by_doc" not in digest.metrics
     assert digest.metrics["typo_counts"]["BZ:辅料"] == 1
-    assert digest.metrics["bed_changes_by_doc"]["BZ"] == ["待01", "待09"]
     assert len(digest.metrics["narrow_pulse_pressure_bp"]) == 1
     assert "缩宫素催产" in digest.detected_events
 
@@ -269,7 +270,7 @@ def test_same_type_document_matching_evidence_and_rule_ref():
         DocPacket("HL", "护理记录单", [(1, "床号：02 G3P1A0L1 2026-12-20 09:00 胎心145")], doc_id=102),
     ])
     assert digest.metrics["gpal_conflict"] is True
-    assert digest.metrics["bed_changes_by_doc"] == {}
+    assert "bed_changes_by_doc" not in digest.metrics
     assert digest.doc_page_texts[("HL#101", 1)] != digest.doc_page_texts[("HL#102", 1)]
 
 

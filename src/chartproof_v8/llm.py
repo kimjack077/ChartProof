@@ -184,9 +184,8 @@ class LlmClient:
                     now = time.monotonic()
                     if now > deadline:
                         raise LlmError(f"模型响应超时（超过 {timeout} 秒未收到新输出，已接收 {len(''.join(parts))} 字）")
-                    # 空闲超时：只要模型还在持续流式输出就重置计时，不能因为总时长超过 timeout 而中断
-                    deadline = now + max(1, int(timeout))
                     line = raw_line.decode("utf-8", "ignore").strip()
+                    # SSE 心跳(: keepalive)、空行与纯 usage 尾包不算模型新输出，不得重置空闲超时
                     if not line or line.startswith(":"):
                         continue
                     if line.startswith("data:"):
@@ -206,6 +205,11 @@ class LlmClient:
                         raise LlmError(f"接口返回错误：{json.dumps(obj.get('error'), ensure_ascii=False)[:240]}")
                     if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
                         usage = obj["usage"]
+                        try:
+                            self._stream_usage.update(usage)
+                        except Exception:  # noqa: BLE001
+                            pass
+                    got_output = False
                     for choice in (obj.get("choices") or []) if isinstance(obj, dict) else []:
                         if choice.get("finish_reason"):
                             finish = choice.get("finish_reason")
@@ -219,6 +223,7 @@ class LlmClient:
                                 reasoning_started = True
                                 _emit("【深度思考】\n")
                             _emit(reasoning_piece)
+                            got_output = True
                         piece = delta.get("content")
                         if piece is None and not reasoning:
                             piece = (choice.get("message") or {}).get("content")
@@ -229,6 +234,10 @@ class LlmClient:
                                 _emit("\n\n【正式输出】\n")
                             parts.append(text_piece)
                             _emit(text_piece)
+                            got_output = True
+                    if got_output:
+                        # 空闲超时：只有收到真实模型 token 才重置计时，不能因心跳保活而永不超时
+                        deadline = now + max(1, int(timeout))
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -254,7 +263,7 @@ class LlmClient:
         return text, {"usage": usage, "finish_reason": finish}
 
     def _post_messages(self, provider: dict[str, Any], messages: list[dict[str, Any]], *, timeout: int, max_tokens: int, on_delta, cancel_event: Any = None, on_reset=None) -> tuple[str, dict[str, Any]]:
-        base_payload: dict[str, Any] = {"model": provider["model"], "messages": messages, "max_tokens": max_tokens, "temperature": 0.2}
+        base_payload: dict[str, Any] = {"model": provider["model"], "messages": messages, "max_tokens": max_tokens, "temperature": 0.0}
         effort = str(provider.get("reasoning_effort") or "").strip()
         if effort.lower() in ("default", "auto"):
             effort = ""
@@ -297,6 +306,21 @@ class LlmClient:
                     raise
                 msg = str(exc)
                 msg_low = msg.lower()
+                if not tried_non_stream and any(k in msg for k in ("模型响应超时", "流式中途中断", "流式连接中断")):
+                    # 流式超时/中途僵死：先降级一次非流式请求，仍失败再换 provider
+                    _raise_if_cancelled(cancel_event)
+                    tried_non_stream = True
+                    if on_reset:
+                        on_reset()
+                    non_stream_base = dict(base_payload)
+                    try:
+                        return _read_non_stream(non_stream_base, exc)
+                    except LlmError as non_stream_exc:
+                        ns_msg = str(non_stream_exc).lower()
+                        if "reasoning_effort" in non_stream_base and "reasoning_effort" in ns_msg and "400" in ns_msg:
+                            non_stream_base.pop("reasoning_effort", None)
+                            return _read_non_stream(non_stream_base, non_stream_exc)
+                        raise
                 if "400" not in msg:
                     raise
 
@@ -371,6 +395,7 @@ class LlmClient:
         LIVE.begin(call_id, call_type=call_type, label=label or CALL_TYPE_LABELS.get(call_type, call_type), case_id=case_id)
         errors: list[str] = []
         retried = False
+        self._stream_usage = {}
         try:
             for round_idx in range(2):
                 _raise_if_cancelled(cancel_event)
@@ -378,6 +403,7 @@ class LlmClient:
                 for idx, provider in enumerate(providers):
                     _raise_if_cancelled(cancel_event)
                     reset_text = round_idx > 0 or idx > 0
+                    self._stream_usage = {}
                     LIVE.provider(call_id, provider["name"], provider["model"], reset_text=reset_text)
 
                     def emit(chunk: str) -> None:
@@ -466,9 +492,19 @@ class LlmClient:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             cancelled = isinstance(exc, LlmCancelled)
             status = "cancelled" if cancelled else "failed"
+            partial_usage = getattr(self, "_stream_usage", None) or {}
+            nums_exc = extract_usage_numbers(partial_usage)
             error_text = "审核已取消" if cancelled else str(exc)
             try:
-                self.store.finish_llm_call(call_id, status=status, error=error_text, duration_ms=elapsed_ms)
+                self.store.finish_llm_call(
+                    call_id,
+                    status=status,
+                    error=error_text,
+                    duration_ms=elapsed_ms,
+                    prompt_tokens=nums_exc["prompt_tokens"],
+                    completion_tokens=nums_exc["completion_tokens"],
+                    total_tokens=nums_exc["total_tokens"],
+                )
             finally:
                 LIVE.finish(call_id, status=status, error=error_text)
             raise

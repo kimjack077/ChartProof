@@ -14,20 +14,20 @@ import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
-# 事件触发关键词 → 标准标签映射（便于在无向量模型时也能高精度召回）
+# 事件触发关键词 → 标准标签映射（改为较精确的临床事件短语，去掉“评分/签名/静滴/颜色/规范”等泛化单词单独触发）
 EVENT_TAG_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "体温异常": ("体温≥37.5", "体温≥39", "发热", "降温", "复测", "35℃以下", "不升"),
-    "疼痛评估": ("分娩镇痛", "无痛", "镇痛", "疼痛", "止痛", "复评", "评分"),
-    "缩宫素催产": ("缩宫素", "催产素", "静滴", "滴数", "调速", "停滴", "催产", "引产"),
+    "体温异常": ("体温≥37.5", "体温≥39", "发热", "降温", "复测", "35℃以下", "体温不升"),
+    "疼痛评估": ("分娩镇痛", "无痛", "镇痛", "疼痛", "止痛", "复评"),
+    "缩宫素催产": ("缩宫素", "催产素", "催产", "引产", "调速", "停滴", "滴速"),
     "胎心异常": ("胎心", "NST", "减速", "心动过速", "反应欠佳", "吸氧"),
-    "危重护理": ("病重", "病危", "危重", "一级护理", "腕带", "交班", "小结"),
-    "出入量": ("出入量", "入量", "出量", "饮水", "饮食", "尿量", "大便", "颜色", "性状"),
+    "危重护理": ("病重", "病危", "危重", "一级护理", "腕带", "交班", "接班"),
+    "出入量": ("出入量", "入量", "出量", "尿量", "大便", "呕吐"),
     "血压监护": ("血压", "心电监护", "持续监护", "高血压", "脉压", "mmHg"),
     "产程破膜": ("破膜", "羊水", "宫口", "先露", "宫缩", "阴检"),
     "风险评估": ("跌倒", "压疮", "压力性损伤", "VTE", "非计划拔管", "自理能力"),
     "血糖": ("血糖", "空腹", "餐后", "胰岛素", "mmol/L"),
-    "安全核查": ("安全核查", "三方确认", "清点", "签名"),
-    "书写规范": ("错字", "修改", "空项", "复制粘贴", "规范", "医学词汇", "术语", "辅料", "敷料"),
+    "安全核查": ("安全核查", "三方确认", "清点", "分娩安全核查"),
+    "书写规范": ("错别字", "复制粘贴", "医学词汇", "术语", "辅料", "敷料", "空项"),
 }
 
 CATEGORY_TO_DOC_TYPES: dict[str, list[str]] = {
@@ -337,23 +337,33 @@ class KbRagService:
         unrestricted = not raw_doc_types or "*" in raw_doc_types
         tag_set = set(event_tags or []) | set(detect_event_tags(query_text))
         q_tokens = set(_tokenize_zh(query_text))
+        chunk_tokens = {c.chunk_id: set(_tokenize_zh(f"{c.category} {c.text} {' '.join(c.tags)}")) for c in self._chunks}
+        df: dict[str, int] = {}
+        for tokens in chunk_tokens.values():
+            for tok in tokens:
+                df[tok] = df.get(tok, 0) + 1
 
         fts_scores: dict[str, float] = {}
         if self._fts_ready and self._fts_conn is not None and query_text:
-            # 用与索引一致的分词器提取 token，避免 unicode61 下整段中文短语无法命中
-            terms: list[str] = []
-            seen_terms: set[str] = set()
+            # 用与索引一致的分词器提取 token；按临床关键词 + IDF/词频重要性排序，不再按 Unicode 字典序截前 80 词
+            import math
+            from collections import Counter as _Counter
+
             raw_q_tokens = _tokenize_zh(query_text)
-            ordered_terms = sorted(
-                {t for t in raw_q_tokens if len(t) >= 2},
-                key=lambda t: (-(3 if len(t) == 3 and re.fullmatch(r"[\u4e00-\u9fff]+", t) else (2 if len(t) > 3 else 1)), -len(t), t),
-            )
-            for term in ordered_terms:
-                if term not in seen_terms:
-                    seen_terms.add(term)
-                    terms.append(term)
-                if len(terms) >= 80:
-                    break
+            qtf = _Counter(raw_q_tokens)
+            clinical_terms = {kw.lower() for kws in EVENT_TAG_KEYWORDS.values() for kw in kws}
+            n_chunks = max(1, len(self._chunks))
+
+            def _term_weight(t: str) -> float:
+                idf = math.log((n_chunks + 1) / (df.get(t, 0) + 1))
+                freq_boost = min(2.0, math.log1p(qtf.get(t, 0)))
+                length_boost = 2.0 if len(t) == 3 and re.fullmatch(r"[\u4e00-\u9fff]+", t) else 1.0
+                return (4.0 if t in clinical_terms else 0.0) + idf * freq_boost * 1.5 + length_boost
+
+            candidates = [t for t in set(raw_q_tokens) if len(t) >= 2 and df.get(t, 0) > 0]
+            priority = sorted([t for t in candidates if t in clinical_terms], key=lambda t: (-_term_weight(t), -len(t), t))
+            rest = sorted([t for t in candidates if t not in clinical_terms], key=lambda t: (-_term_weight(t), -len(t), t))
+            terms = (priority + rest)[:80]
             if terms:
                 fts_query = " OR ".join(f'"{t}"' for t in terms)
                 try:
@@ -369,24 +379,26 @@ class KbRagService:
         scored: list[tuple[float, KbChunk]] = []
         for chunk in self._chunks:
             score = 0.0
-            # 文书类型命中（专科专属条款权重高于“其他/总原则/通配 *”通用条款；请求传 * 时不加类型分）
+            # 文书类型命中：专科条款加分，不属于当前文书类型的专科条款降权（不再只给 0 分），通配条款低权重
             chunk_doc_types = {d.upper() for d in chunk.doc_types if d}
+            specific_types = chunk_doc_types - {"*"}
             if not unrestricted and doc_set:
-                if chunk_doc_types & doc_set:
-                    score += 4.0 if len(chunk_doc_types - {"*"}) <= 3 else 2.0
+                if specific_types & doc_set:
+                    score += 3.5
                 elif "*" in chunk_doc_types:
-                    score += 1.5
+                    score += 1.0
+                elif specific_types:
+                    score -= 2.5
             # 事件标签命中（高权重）
             overlap_tags = tag_set & set(chunk.tags)
             if overlap_tags:
-                score += 4.0 * len(overlap_tags)
+                score += 3.5 * len(overlap_tags)
             # FTS5 全文检索加分
             if chunk.chunk_id in fts_scores:
                 score += fts_scores[chunk.chunk_id]
             # 关键词重合度
             if q_tokens:
-                c_tokens = set(_tokenize_zh(f"{chunk.category} {chunk.text}"))
-                overlap_tok = len(q_tokens & c_tokens)
+                overlap_tok = len(q_tokens & chunk_tokens.get(chunk.chunk_id, set()))
                 if overlap_tok:
                     score += min(6.0, overlap_tok * 0.45)
             if score > 0:

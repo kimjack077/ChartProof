@@ -539,6 +539,68 @@ def _norm_label(value: Any) -> str:
     return re.sub(r"\s+", "", str(value if value is not None else ""))
 
 
+_FORM_VALUE_WORDS = {
+    "女", "男", "产科", "产房", "低危", "中危", "高危", "无", "有", "是", "否", "未破", "已破", "清",
+    "不详", "正常", "已自解小便", "舒适体位", "自主体位", "半卧位", "平卧位", "单胎", "多胎", "初产妇", "经产妇",
+}
+_FORM_LABEL_SUFFIXES = (
+    "时间", "日期", "体重", "评分", "评估", "名称", "方式", "位置", "记录", "措施", "次数", "量", "号",
+    "年龄", "性别", "姓名", "科室", "科别", "床号", "体温", "脉搏", "呼吸", "血压", "显示", "开始", "结束",
+    "疼痛", "胎次", "孕产次", "预产期", "胎位", "诊断", "确认", "心率", "血氧", "神志", "程度", "颜色", "性状",
+    "级别", "反应", "结论", "结果", "效果", "情况", "长度", "重量", "形状", "附着", "绕颈", "窒息", "术", "式",
+)
+_FORM_LABEL_EXACT = {
+    "姓名", "性别", "年龄", "科室", "科别", "床号", "住院号", "病案号", "日期", "时间", "备注", "诊断", "签名",
+    "体温", "脉搏", "呼吸", "血压", "血糖", "体重", "身高", "胎位", "胎心", "宫缩", "先露", "神志", "评分",
+}
+
+
+def _looks_like_form_label(text: str) -> bool:
+    t = str(text or "").strip()
+    if not t or len(t) > 12 or t in _FORM_VALUE_WORDS:
+        return False
+    if not re.fullmatch(r"[\u4e00-\u9fffA-Za-z()（）%℃/0-9.]+", t):
+        return False
+    if re.search(r"\d", t):
+        # 允许“无痛后30min”“产后2h疼痛”这类带数字的字段标签，不把日期/数值当标签
+        return bool(re.fullmatch(r"[\u4e00-\u9fff]{2,6}\d{1,3}(?:min|h|小时|分钟|分|天)[\u4e00-\u9fff]{0,4}", t))
+    base = re.sub(r"[\(（][^\)）]{1,8}[\)）]$", "", t)
+    if base != t:
+        return base in _FORM_LABEL_EXACT or base.endswith(_FORM_LABEL_SUFFIXES)
+    if t in _FORM_LABEL_EXACT or t.endswith(_FORM_LABEL_SUFFIXES):
+        return True
+    return False
+
+
+def _format_form_row(parts: Sequence[str]) -> str:
+    """把同一视觉行的表单片段按“标签：值”配对输出，保留空值占位，避免值/标签分离。"""
+    clean = [str(p or "").strip() for p in parts if str(p or "").strip()]
+    if not clean:
+        return ""
+    if len(clean) == 1:
+        return clean[0]
+    out: list[str] = []
+    i = 0
+    while i < len(clean):
+        cur = clean[i]
+        if _looks_like_form_label(cur):
+            if i + 1 >= len(clean):
+                out.append(f"{cur}：（空）")
+                i += 1
+                continue
+            nxt = clean[i + 1]
+            if _looks_like_form_label(nxt):
+                out.append(f"{cur}：（空）")
+                i += 1
+                continue
+            out.append(f"{cur}：{nxt}")
+            i += 2
+            continue
+        out.append(cur)
+        i += 1
+    return "  ".join(out)
+
+
 def table_rows_to_markdown(rows: Sequence[Sequence[Any]]) -> str:
     """把 pdfplumber 的表格行列表转成 GFM Markdown 表格。
 
@@ -617,7 +679,8 @@ def table_rows_to_markdown(rows: Sequence[Sequence[Any]]) -> str:
 
     caption_lines: list[str] = []
     for r in raw_rows[:header_start]:
-        label = " ".join(_markdown_cell(c) for c in r[:width] if _markdown_cell(c))
+        cells = [_markdown_cell(c) for c in r[:width] if _markdown_cell(c)]
+        label = _format_form_row(cells)
         if label:
             caption_lines.append(label)
 
@@ -665,8 +728,8 @@ def table_rows_to_markdown(rows: Sequence[Sequence[Any]]) -> str:
     data_rows = [[row[j] if j < len(row) else "" for j in keep_cols] for row in data_rows]
     width = len(keep_cols)
     lines = list(caption_lines)
-    if empty_labels:
-        lines.append("本页全空列：" + "、".join(empty_labels))
+    # 注意：整页全空的列直接不输出，不能把解析器合成的“全空列”提示句写进原文文本层，
+    # 否则会被证据核验当成真实原文命中，也会把“本页未发生此类事件”误判成记录缺失。
     # 紧凑管道表格（单元格两侧不加空格），可显著减少 13~14 列稀疏 HIS 表格的字符量
     lines.append("|" + "|".join(headers) + "|")
     lines.append("|" + "|".join("---" for _ in range(width)) + "|")
@@ -796,10 +859,28 @@ def pages_to_markdown(path: str | Path, lines_by_page: Sequence[Sequence[TextLin
                     cy = by0 + ((y1 + y2) / 2) * bh
                     if not any(tx0 - 2 <= cx <= tx1 + 2 and ty0 - 2 <= cy <= ty1 + 2 for (tx0, ty0, tx1, ty1), _ in tables):
                         free.append(line)
-                items: list[tuple[float, int, str]] = []
+                # 按视觉行聚类（同一行标签/值的基线常相差 0.5~1pt，不能按精确 y 排序，否则会把值排到标签前面），
+                # 行内再按 x 从左到右排列并配对成“标签：值”。
+                free_items: list[tuple[float, float, str, int]] = []
                 for seq, line in enumerate(free):
-                    items.append((by0 + line.bbox[1] * bh, line.index if line.index else seq, line.text))
+                    x1, y1, x2, y2 = line.bbox
+                    abs_x = bx0 + x1 * bw
+                    abs_y = by0 + ((y1 + y2) / 2) * bh
+                    free_items.append((abs_y, abs_x, line.text, seq))
+                free_items.sort(key=lambda it: (it[0], it[1], it[3]))
+                clusters: list[list[tuple[float, float, str, int]]] = []
+                for it in free_items:
+                    if clusters and abs(it[0] - clusters[-1][0][0]) <= 3.0:
+                        clusters[-1].append(it)
+                    else:
+                        clusters.append([it])
+                items: list[tuple[float, int, str]] = []
                 offset = len(free) + 1000
+                for cidx, cluster in enumerate(clusters):
+                    cluster_sorted = sorted(cluster, key=lambda it: (it[1], it[3]))
+                    row_text = _format_form_row([it[2] for it in cluster_sorted])
+                    if row_text:
+                        items.append((min(it[0] for it in cluster), offset + cidx, row_text))
                 for k, (tbox, md) in enumerate(tables):
                     items.append((tbox[1], offset + k, md))
                 items.sort(key=lambda item: (item[0], item[1]))
