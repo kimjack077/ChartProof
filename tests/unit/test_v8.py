@@ -1199,8 +1199,8 @@ def test_v8_web_auto_import_endpoint(tmp_path):
         _make_pdf(p2, [["产程记录", "姓名：自动患者乙 病案号：B9002 床号：15 入院日期：2026-12-20", "2026-12-20 08:00 宫口2cm 未破 胎心142"]])
         parts = []
         for p in (p1, p2):
-            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{p.name}\"\r\nContent-Type: application/pdf\r\n\r\n".encode("utf-8") + p.read_bytes() + b"\r\n")
-        body = b"".join(parts) + f"--{boundary}--\r\n".encode("utf-8")
+            parts.append(f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{p.name}\"\r\nContent-Type: application/pdf\r\n\r\n".encode() + p.read_bytes() + b"\r\n")
+        body = b"".join(parts) + f"--{boundary}--\r\n".encode()
         req = urllib.request.Request(base + "/api/import", data=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"}, method="POST")
         with urllib.request.urlopen(req, timeout=60) as resp:
             payload = json.loads(resp.read().decode("utf-8"))
@@ -1243,9 +1243,9 @@ def test_v8_case_document_upload_separates_other_patient(tmp_path):
         pdf = tmp_path / filename
         _make_pdf(pdf, pages)
         body = (
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{filename}\"\r\nContent-Type: application/pdf\r\n\r\n".encode("utf-8")
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{filename}\"\r\nContent-Type: application/pdf\r\n\r\n".encode()
             + pdf.read_bytes()
-            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            + f"\r\n--{boundary}--\r\n".encode()
         )
         return http(f"/api/cases/{case_id}/documents", "POST", raw=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
 
@@ -1579,9 +1579,9 @@ def test_v8_web_api_end_to_end_with_fake_llm(tmp_path):
         _make_pdf(pdf, [["产程记录", "姓名：网页测试患者 病案号：W8-001", "2026-12-20 18:30 宫口容指 胎心145 25S/4-5min 未破"]])
         boundary = "----V8TestBoundary123"
         body = (
-            f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"产程记录.pdf\"\r\nContent-Type: application/pdf\r\n\r\n".encode("utf-8")
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"产程记录.pdf\"\r\nContent-Type: application/pdf\r\n\r\n".encode()
             + pdf.read_bytes()
-            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+            + f"\r\n--{boundary}--\r\n".encode()
         )
         status, upload = http(f"/api/cases/{case_id}/documents", "POST", raw=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
         assert status == 200 and upload["ok"] and upload["documents"][0]["doc_type"] == "CC"
@@ -1638,3 +1638,198 @@ def test_v8_web_api_end_to_end_with_fake_llm(tmp_path):
         server.server_close()
         thread.join(timeout=5)
         app.close()
+
+
+def test_v8_audit_bed_masking_and_same_code_attribution(tmp_path):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "床位隐私患者", "inpatient_no": "ZY9988", "bed_no": "产01", "admission_date": "2026-12-20"})
+        d1 = store.add_document(
+            case["id"], title="护理记录单", doc_type="HL", original_name="a.pdf", stored_path="a.pdf",
+            page_count=1, parse_note="解析增强版",
+            pages=[{"page_index": 1, "text": "姓名：床位隐私患者 床号：产01 2026-12-20 10:00 甲文书独有记录胎心140", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        d2 = store.add_document(
+            case["id"], title="护理记录单", doc_type="HL", original_name="b.pdf", stored_path="b.pdf",
+            page_count=1, parse_note="解析增强版",
+            pages=[{"page_index": 1, "text": "姓名：床位隐私患者 床号：产01 2026-12-20 11:00 乙文书独有记录血压110/98", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        fake = FakeClient({
+            "findings": [
+                {"severity": "高", "category": "临床逻辑", "title": "乙的问题", "document_title": f"HL#{d2}", "page": 1, "evidence": "乙文书独有记录血压110/98", "reason": "r", "rule_ref": "QS-999、skill-HC"},
+                {"severity": "中", "category": "术语规范", "title": "甲的问题", "document_title": "[HL] 护理记录单", "page": 1, "evidence": "甲文书独有记录胎心140", "reason": "r", "rule_ref": "skill-HL"},
+            ]
+        })
+        res = run_audit(paths, store, fake, case["id"])
+        prompt = fake.prompts[0]
+        assert "产01" not in prompt and "床位隐私患者" not in prompt and "ZY9988" not in prompt
+        assert "床号：【患者1床号】" in prompt
+        assert f"[HL#{d1}]" in prompt and f"[HL#{d2}]" in prompt
+        assert "如 QS-51" not in prompt and "如 skill-BZ" not in prompt
+
+        stored = {f["title"]: f for f in store.list_findings(case["id"])}
+        assert res["findings_count"] == 2
+        assert stored["乙的问题"]["document_id"] == d2 and stored["乙的问题"]["evidence_verified"] == 1
+        assert stored["甲的问题"]["document_id"] == d1 and stored["甲的问题"]["evidence_verified"] == 1
+        assert "QS-999" not in stored["乙的问题"]["rule_ref"] and "skill-HC" not in stored["乙的问题"]["rule_ref"]
+        assert "skill-HL" in stored["甲的问题"]["rule_ref"]
+    finally:
+        store.close()
+
+
+def test_v8_audit_recalls_late_risk_kb_and_hides_numeric_bed(tmp_path):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "风险测试患者", "bed_no": "08", "admission_date": "2026-12-20"})
+        lines = [f"2026-12-20 {i % 24:02d}:{i % 60:02d} 常规巡视记录第{i}次，患者卧床休息，无特殊不适。" for i in range(160)]
+        lines.append("2026-12-20 20:00 患者发生跌倒，压力性损伤高风险已上报")
+        store.add_document(
+            case["id"], title="待产记录", doc_type="DC", original_name="dc.pdf", stored_path="dc.pdf",
+            page_count=1, parse_note="解析增强版",
+            pages=[{"page_index": 1, "text": "\n".join(lines), "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        fake = FakeClient({"findings": []})
+        res = run_audit(paths, store, fake, case["id"])
+        assert "QS-75" in res["kb_ids"] and "QS-76" in res["kb_ids"]
+        assert "床号：【患者1床号】" in fake.prompts[0]
+        assert "床号：08" not in fake.prompts[0]
+    finally:
+        store.close()
+
+
+def test_v8_llm_nonstream_fallback_variants_and_chaining(tmp_path, monkeypatch):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        client = LlmClient(paths, store)
+        provider = {"key": "p1", "name": "测试", "base_url": "http://x/v1", "model": "m1", "api_key": "k", "reasoning_effort": ""}
+        messages = [{"role": "user", "content": "hi"}]
+
+        for err_msg in (
+            "接口返回 400：stream must be false",
+            "接口返回 400：不支持 stream 模式",
+            "接口返回 400：stream is disabled",
+        ):
+            def fake_stream(url, payload, headers, timeout, on_delta, provider_, max_tokens, cancel_event=None, _m=err_msg):
+                raise LlmError(_m)
+
+            post_bodies = []
+
+            def fake_post(url, payload, headers, timeout, _bodies=post_bodies):
+                _bodies.append(payload)
+                return {"choices": [{"message": {"content": "非流式成功"}, "finish_reason": "stop"}], "usage": {"total_tokens": 5}}
+
+            monkeypatch.setattr(client, "_read_stream", fake_stream)
+            monkeypatch.setattr(client, "_post_json", fake_post)
+            text, _ = client._post_messages(provider, messages, timeout=10, max_tokens=100, on_delta=lambda _s: None)
+            assert text == "非流式成功"
+            assert len(post_bodies) == 1 and "stream" not in post_bodies[0] and "stream_options" not in post_bodies[0]
+
+        stream_seen = []
+        resets = []
+
+        def fail_chain_stream(url, payload, headers, timeout, on_delta, provider_, max_tokens, cancel_event=None):
+            stream_seen.append(dict(payload))
+            if "reasoning_effort" in payload:
+                raise LlmError("接口返回 400：reasoning_effort invalid parameter")
+            if "stream_options" in payload:
+                raise LlmError("接口返回 400：stream_options not supported")
+            raise LlmError("接口返回 400：stream must be false")
+
+        nonstream_seen = []
+
+        def ok_post(url, payload, headers, timeout):
+            nonstream_seen.append(dict(payload))
+            return {"choices": [{"message": {"content": "串联非流式成功"}, "finish_reason": "stop"}], "usage": {}}
+
+        monkeypatch.setattr(client, "_read_stream", fail_chain_stream)
+        monkeypatch.setattr(client, "_post_json", ok_post)
+        text, _ = client._post_messages(
+            {**provider, "reasoning_effort": "low"},
+            messages,
+            timeout=10,
+            max_tokens=100,
+            on_delta=lambda _s: None,
+            on_reset=lambda: resets.append(1),
+        )
+        assert text == "串联非流式成功"
+        assert len(stream_seen) == 3 and len(resets) == 3
+        assert "reasoning_effort" not in stream_seen[-1] and "stream_options" not in stream_seen[-1]
+        assert len(nonstream_seen) == 1
+        assert all(k not in nonstream_seen[0] for k in ("stream", "stream_options", "reasoning_effort"))
+
+        for unrelated in (
+            "接口返回 400：Assertion failed in stream worker",
+            "接口返回 400：invalid api key",
+            "接口返回 400：sse internal error",
+        ):
+            calls = {"post": 0}
+
+            def fail_unrelated(url, payload, headers, timeout, on_delta, provider_, max_tokens, cancel_event=None, _m=unrelated):
+                raise LlmError(_m)
+
+            def count_post(url, payload, headers, timeout, _calls=calls):
+                _calls["post"] += 1
+                return {}
+
+            monkeypatch.setattr(client, "_read_stream", fail_unrelated)
+            monkeypatch.setattr(client, "_post_json", count_post)
+            with pytest.raises(LlmError):
+                client._post_messages(provider, messages, timeout=10, max_tokens=100, on_delta=lambda _s: None)
+            assert calls["post"] == 0
+    finally:
+        store.close()
+
+
+def test_v8_feedback_draft_generalizes_placeholders(tmp_path):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "脱敏草稿患者", "inpatient_no": "M12345", "bed_no": "产01", "admission_date": "2026-12-20"})
+        fb = store.create_feedback({"case_id": case["id"], "doc_type": "DC", "feedback_type": "规则缺失", "content": "脱敏草稿患者在2026-12-20的记录需补充核实", "expected": "补充规则"})
+        fake = FakeClient({
+            "target": "knowledge", "target_id": "", "title": "【患者1姓名】在【D0】的核实规则", "category": "专科经验",
+            "doc_types": ["DC"],
+            "content": "【检查重点】\n【D0】当天【患者1姓名】（住院号【患者1住院号】、床号【患者1床号】）的记录于【D1】复查，病例见【病例编号】。",
+            "summary": "新增【D0】核实要求",
+        })
+        draft = generate_feedback_draft(paths, store, fake, fb["id"])
+        for field in ("title", "content", "summary"):
+            assert "【D" not in draft[field] and "【患者" not in draft[field] and "【病例编号】" not in draft[field]
+            assert "脱敏草稿患者" not in draft[field] and "M12345" not in draft[field]
+        assert "【检查重点】" in draft["content"]
+        assert "相关日期" in draft["summary"] and "患者" in draft["title"]
+        assert "严禁出现任何【…】形式的脱敏占位符" in fake.prompts[0]
+
+        applied = apply_feedback_draft(store, fb["id"], {**draft, "content": draft["content"] + "\n补充【D2】说明"})
+        assert "【D2】" not in applied["entry"]["body"] and "【D0】" not in applied["entry"]["body"]
+    finally:
+        store.close()
+
+
+def test_v8_builtin_skill_upgrade_and_user_edits(tmp_path, monkeypatch):
+    import hashlib
+
+    from chartproof_v8.store import _BUILTIN_SKILL_OFFICIAL_HASHES, DEFAULT_SKILLS
+
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    store.skills.save("skill-TW", meta={"name": "电子体温单审核技能", "doc_types": ["TW"]}, body="官方旧版TW正文")
+    store.skills.save("skill-BZ", meta={"name": "危重护理记录单审核技能", "doc_types": ["BZ"]}, body="用户自己改过的BZ正文")
+    store.close()
+
+    monkeypatch.setitem(_BUILTIN_SKILL_OFFICIAL_HASHES, "skill-TW", hashlib.sha256("官方旧版TW正文".encode()).hexdigest())
+    store2 = V8Store(paths)
+    try:
+        new_tw = next(i["body"] for i in DEFAULT_SKILLS if i["id"] == "skill-TW")
+        upgraded = store2.skills.get("skill-TW")
+        assert upgraded["body"] == new_tw and upgraded["version"] == 3
+        archived = store2.skills.versions("skill-TW")
+        assert any("官方旧版TW正文" in v["content"] for v in archived if not v["is_current"])
+
+        kept_bz = store2.skills.get("skill-BZ")
+        assert kept_bz["body"] == "用户自己改过的BZ正文" and kept_bz["version"] == 2
+    finally:
+        store2.close()

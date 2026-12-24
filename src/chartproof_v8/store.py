@@ -6,13 +6,11 @@ import json
 import re
 import sqlite3
 import threading
-from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from .util import now_iso
-
 from .config import V8Paths
+from .util import now_iso
 
 # ------------------------------------------------------------------ 文书类型与默认技能
 
@@ -361,43 +359,6 @@ class MarkdownCollection:
 
 # ------------------------------------------------------------------ 默认技能内容
 
-DEFAULT_SKILLS: list[dict[str, Any]] = [
-    {
-        "id": "skill-general",
-        "name": "全局审核总则",
-        "doc_types": ["*"],
-        "body": """## 怎么查
-先看整份病例的表头信息（姓名/住院号/床号/孕周/诊断/GPAL）是否前后一致；再按时间顺序通读跨文书时间线，核对关键事件（入院、临产、破膜、分娩、手术、转科、返回病房、出院）的先后与间隔；最后结合各文书专属技能逐类检查记录完整性、临床逻辑与书写规范。
-
-## 检查重点
-1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（如 GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式）。
-2. 记录缺失：应记录而未记录（如危重单每班交班小结、疼痛评分及镇痛后复评、生命体征频次、异常事件处理闭环）。
-3. 临床逻辑：时间倒置、数值明显违背常理（如脉压差过小）、处置与记录不匹配、转科/手术期间记录断档。
-4. 术语与书写规范：错别字（辅料→敷料）、不规范缩写（d/分→滴/分、大夫→医师、二联未写药名）、语句残缺/病句、日期格式不统一。
-
-## 可以忽略
-- 表头中患者姓名、住院号、身份证号等已被脱敏的占位符；
-- 正常排版换行、表格列顺序、页眉页脚、印刷体标题；
-- 不影响含义的标点、空格与常见简写（除非本科室技能明确要求）；
-- 摘要包未覆盖的页面不要臆测为“缺失”，没有依据不要编造问题。
-
-## 需要重点检查
-- 同一事件在两份文书上的时间不一致；
-- 关键评估/复评记录缺失（疼痛、跌倒、压疮、VTE、自理能力等）；
-- 危重/病重患者记录频次与交班小结；
-- 用药名称、剂量、滴速与观察记录的逻辑关系。
-
-## 输出要求
-只输出有原文依据的问题；每个问题必须给出可核对原文证据（逐字引用）、所在文书与页码、原因和修改建议；evidence 必须逐字来自摘要包或原文，不得改写编造。""",
-    },
-    {
-        "id": "skill-general",
-        "name": "全局审核总则",
-        "doc_types": ["*"],
-        "body": "",
-    },
-]
-# 上面占位会被下面真正的 12 类技能替代；保持数据清晰，重置默认技能表
 DEFAULT_SKILLS = [
     {
         "id": "skill-general",
@@ -432,23 +393,22 @@ DEFAULT_SKILLS = [
         "name": "电子体温单审核技能",
         "doc_types": ["TW"],
         "body": """## 怎么查
-核对体温单表头（入院日期、床号、病案号）与各事件时间点；逐日检查体温、脉搏、呼吸、血压、疼痛、体重、身高的记录频次与完整性；检查体温≥37.5℃后的加密测量与恢复正常后的连续测量要求。
+电子体温单（TW）属于图形曲线表。重点核对表头身份信息（姓名、入院日期、床号、病案号）、明确文字说明与各事件时间点；对于文本层中的坐标刻度、图例、符号及单列数字，不做图形还原。
 
 ## 检查重点
-- 入院/转入/分娩/手术/出院/死亡等事件时间与实际、医嘱执行时间是否一致；
-- 每日常规测量频次、15:00 常规时点、发热后每 4 小时测量及正常后连测 3 次；
-- 疼痛评分、血压测量频次（≤2 次记录体温单，≥3 次记录生命体征单）、体重/身高；
-- 体温单与危重单/待产记录/生命体征记录单的数值、时间是否一致。
+- 表头身份信息（入院日期、床号、病案号）与明确文字说明是否准确、与其他文书一致；
+- 入院/转入/分娩/手术/出院/死亡等明确标注的事件时间与实际、医嘱执行时间是否一致；
+- 体重栏写“卧床”等未给出具体数值的明确文字情况（仅作提示）。
 
 ## 可以忽略
 - 体温曲线为图形，不做图形还原；
-- 页眉页脚、印刷体医院名称、图例；
-- 已脱敏的姓名/住院号占位符。
+- 文本层中的坐标刻度、图例、●/✘/▲ 符号及单列数字（如住院天数、大便次数、尿量、疼痛强度刻度、血压刻度）不构成完整逐日记录，不得据此报告住院天数、大便次数、血压/疼痛评分频次或缺失类问题；
+- 页眉页脚、印刷体医院名称、图例及已脱敏的姓名/住院号占位符。
 
 ## 需要重点检查
-- 缺测、漏测（尤其夜间/转科/分娩前后）；
-- 体温单与危重单的血压、脉搏、体温矛盾；
-- 事件时间与记录时间明显不符。""",
+- 表头身份信息与日期错误；
+- 明确文字事件时间与危重单/待产记录/医嘱执行时间矛盾；
+- 仅在有明确文本依据时报告，禁止凭图形缺失推测漏测。""",
     },
     {
         "id": "skill-DC",
@@ -686,13 +646,45 @@ DEFAULT_SKILLS = [
 ]
 
 
+# 官方发布过的内置技能正文哈希：仅当本地正文未被用户修改过（仍等于官方版本）时自动升级内置技能
+_BUILTIN_SKILL_OFFICIAL_HASHES: dict[str, str] = {
+    "skill-general": "24ff70c4de3e14fdb5416096853a54fd0bf8b1cd14ed10e7ca3b3660d402b3dc",
+    "skill-TW": "db92d25ad7a029c68d773b78d0903b1b9c68b1f4309e70dbe996e4e0c1384b52",
+    "skill-DC": "4f8fcb824f31938b9f0675d0d87f731f72a69bf01488a32ac4b681e411bc6b3e",
+    "skill-TZ": "c072c8a5d15d705a7f18a52cc8bb72f45cd8ae1261bad4afaa18df66b93e2bb5",
+    "skill-BZ": "3ebc851855bcc512ae4a18581094ce07a60fac27f39967af0434190e674f76b5",
+    "skill-XT": "a1664d4ebd860c968785a34fe54cd206efcbc109d0eb142d1a595b356cf61b7c",
+    "skill-FM": "87aba7d4b0b886230548dad0fa730de5fd1128ba6dcb18778b56718213b15255",
+    "skill-CY": "d6107dacdbe0cd027ab08601c4a95583a5a84123257366fa019e8a9c22b2e498",
+    "skill-XSE": "e03bacb885c7a7552aa0b8d3deb11ac2071061f7bcea94f80a86d75ce9c05613",
+    "skill-HC": "970187992ce7110bd04084534466249e2557a2cd8081b515577dc24881559702",
+    "skill-CC": "8938e77665a4d1a986c67663a51965b21daa98865a12bff1d2abfe128bcebde1",
+    "skill-YZ": "cb6c45810896d715bd275ceb314b48291f7d24155d84563363057a046e5ecaee",
+    "skill-HL": "6f70f54f55f85679d95af36e8ac36d0af909c5172c86616558989e41766d8cd1",
+}
+
+
 def _write_skill_files(paths: V8Paths, collection: MarkdownCollection) -> int:
+    import hashlib
+
     count = 0
     for item in DEFAULT_SKILLS:
-        if collection.get(item["id"]) is not None:
+        existing = collection.get(item["id"])
+        if existing is None:
+            collection.save(item["id"], meta={"name": item["name"], "doc_types": item["doc_types"], "enabled": True}, body=item["body"])
+            count += 1
             continue
-        collection.save(item["id"], meta={"name": item["name"], "doc_types": item["doc_types"], "enabled": True}, body=item["body"])
-        count += 1
+        cur_hash = hashlib.sha256(existing["body"].encode("utf-8")).hexdigest()
+        new_hash = hashlib.sha256(item["body"].encode("utf-8")).hexdigest()
+        official_hash = _BUILTIN_SKILL_OFFICIAL_HASHES.get(item["id"])
+        # 未经用户改动的旧官方正文自动升级并归档旧版本；用户自行修改过的正文保持原样
+        if cur_hash != new_hash and official_hash and cur_hash == official_hash:
+            collection.save(
+                item["id"],
+                meta={"name": item["name"], "doc_types": item["doc_types"], "enabled": bool(existing.get("enabled", True))},
+                body=item["body"],
+            )
+            count += 1
     return count
 
 
@@ -1121,11 +1113,15 @@ class V8Store:
     def delete_document(self, document_id: int) -> None:
         with self._lock:
             doc = self.conn.execute("SELECT id, case_id, stored_path FROM document WHERE id = ?", (document_id,)).fetchone()
-            if doc is not None:
-                # 删除文书后，与该文书相关的审核问题（含跨文书问题）一并清除，避免残留“点不到”的旧问题
-                self.conn.execute("DELETE FROM finding WHERE case_id = ? AND (document_id = ? OR document_id IS NULL)", (int(doc["case_id"]), document_id))
             self.conn.execute("DELETE FROM document_page WHERE document_id = ?", (document_id,))
             self.conn.execute("DELETE FROM document WHERE id = ?", (document_id,))
+            if doc is not None:
+                case_id = int(doc["case_id"])
+                # 跨文书结论可能依赖任一被删文书；缺少逐条文书依赖关系时一并清理，避免残留已失效跨文书问题
+                self.conn.execute(
+                    "DELETE FROM finding WHERE case_id = ? AND (document_id = ? OR document_id IS NULL)",
+                    (case_id, document_id),
+                )
             self.conn.commit()
             stored_path = str(doc["stored_path"] or "") if doc is not None else ""
         self._remove_document_files(document_id, stored_path)
@@ -1212,7 +1208,7 @@ class V8Store:
                     (
                         case_id,
                         run_id,
-                        f.get("severity") or "提示",
+                        f.get("severity") or "低",
                         f.get("category") or "其他",
                         f.get("title") or "",
                         f.get("document_id"),
@@ -1280,7 +1276,7 @@ class V8Store:
             existing = self._rows("SELECT * FROM finding WHERE case_id = ? ORDER BY id", (case_id,))
             used: set[int] = set()
             for f in findings:
-                severity = f.get("severity") or "提示"
+                severity = f.get("severity") or "低"
                 category = f.get("category") or "其他"
                 title = f.get("title") or ""
                 doc_id = f.get("document_id")

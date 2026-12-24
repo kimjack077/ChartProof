@@ -6,15 +6,15 @@ import hashlib
 import json
 import re
 import uuid
+from collections import Counter
 from pathlib import Path
 from typing import Any
-
-from .util import now_iso, safe_filename
 
 from .config import V8Paths
 from .llm import LlmCancelled, LlmClient, LlmError
 from .log import log_error, log_info, log_warning
-from .store import DOC_TYPE_NAMES, V8Store, guess_doc_type
+from .store import V8Store, guess_doc_type
+from .util import now_iso, safe_filename
 
 ALLOWED_CATEGORIES = ("跨文书矛盾", "记录缺失", "临床逻辑", "时间错误", "术语规范", "其他")
 ALLOWED_SEVERITIES = ("高", "中", "低")
@@ -605,11 +605,53 @@ def retrieve_kb(store: V8Store, query_text: str, doc_codes: list[str], event_tag
             )
         )
     kb = KbRagService()
-    kb.upsert_chunks(chunks)
-    hits = kb.retrieve(query_text=query_text, doc_types=doc_codes, event_tags=event_tags, top_k=top_k)
-    if not hits:
-        hits = chunks[:top_k]
-    return hits
+    try:
+        kb.upsert_chunks(chunks)
+        hits = kb.retrieve(query_text=query_text, doc_types=doc_codes, event_tags=event_tags, top_k=top_k)
+        if not hits:
+            wanted = {str(c).strip().upper() for c in doc_codes if str(c or "").strip() and str(c).strip().upper() != "*"}
+            if wanted:
+                def _rank(chunk: Any) -> int:
+                    types = {str(d).strip().upper() for d in (chunk.doc_types or []) if str(d or "").strip()}
+                    if (types - {"*"}) & wanted:
+                        return 0
+                    if "*" in types:
+                        return 1
+                    return 2
+
+                ordered = sorted(chunks, key=_rank)
+                preferred = [c for c in ordered if _rank(c) < 2] or ordered
+            else:
+                preferred = list(chunks)
+            hits = preferred[:top_k]
+        return hits
+    finally:
+        kb.close()
+
+
+def _build_kb_query(digest: Any, packets: list[Any]) -> tuple[str, list[str]]:
+    """在本地基于完整文书构建检索词：包含全部事件标签、各文书首尾中采样及高风险关键词上下文，避免后段事件丢失。"""
+    from .kb_rag import detect_event_tags
+
+    full_text = "\n".join(str(text or "") for p in packets for _, text in p.pages if text)
+    all_tags = sorted(set(digest.detected_events) | set(detect_event_tags(full_text)))
+    parts: list[str] = [str(digest.header_summary or ""), " ".join(all_tags)]
+    parts.extend(str(s) for s in (digest.key_event_snippets or [])[:40])
+    for packet in packets:
+        joined = "\n".join(str(text) for _, text in packet.pages if text)
+        if not joined:
+            continue
+        if len(joined) <= 2500:
+            parts.append(joined)
+        else:
+            mid = len(joined) // 2
+            parts.extend([joined[:1200], joined[max(0, mid - 600): mid + 600], joined[-1200:]])
+            for kw in ("跌倒", "压力性损伤", "压疮", "坠床", "非计划拔管", "VTE", "窒息", "大出血"):
+                pos = joined.find(kw)
+                if pos >= 0:
+                    parts.append(joined[max(0, pos - 120): pos + 200])
+    query = "\n".join(x for x in parts if x)
+    return query[:30000], all_tags
 
 
 def _select_skills(store: V8Store, doc_codes: list[str]) -> list[dict[str, Any]]:
@@ -653,7 +695,10 @@ def _build_audit_prompt(
         if focus
         else ""
     )
-    doc_lines = "\n".join(f"- [{d.get('doc_type') or 'UNK'}] {d.get('title')}（{d.get('page_count') or 0} 页）" for d in docs)
+    doc_lines = "\n".join(
+        f"- [{d.get('prompt_tag') or d.get('doc_type') or 'UNK'}] {d.get('title')}（{d.get('page_count') or 0} 页）"
+        for d in docs
+    )
     skill_block = "\n\n".join(f"### {s['name']}（{s['id']} v{s['version']}）\n{s['body']}" for s in skills) or "（无匹配技能，按通用护理质控原则审核）"
     kb_block = "\n".join(c.to_prompt_line() for c in kb_chunks) or "（本次未检索到相关知识条目，请依据技能与专业常识审核）"
     focus_rule = (
@@ -693,21 +738,21 @@ def _build_audit_prompt(
 ## 二、审核技能（请严格遵循其中的检查重点、可忽略项与重点检查项）
 {skill_block}
 
-## 三、本地知识库条款（RAG 检索；引用时请在 rule_ref 填写条目 ID，如 QS-51）
+## 三、本地知识库条款（RAG 检索；rule_ref 只能引用下方方括号内实际给出的条目 ID）
 {kb_block}
 
 ## 四、患者跨文书摘要包（已脱敏；日期可能平移为【D0】【D1】…等占位符，请按相对日期理解）
-摘要包中同时包含：带列名的跨文书时间线（每行格式为“列名=值”）、以及按文书逐页整理的 Markdown 原文（含表格上下的页眉字段、备注、诊断等页面文字；表格每行对应原 PDF 的同一行，列名与数值一一对应；请优先按表格列名对应关系理解数据）。
+摘要包中同时包含：带列名的跨文书时间线（每行格式为“列名=值”）、以及按文书逐页整理的 Markdown 原文（含表格上下的页眉字段、备注、诊断等页面文字；表格每行对应原 PDF 的同一行，列名与数值一一对应；请优先按表格列名对应关系理解数据）。同类型有多份文书时，方括号标签带 #编号 后缀（如 HL#12），用于区分具体文书。
 {masked_digest}
 
 ## 五、输出要求
 只输出以下结构的严格 JSON（不要 Markdown 代码块、不要解释）：
-{{"findings":[{{"severity":"高|中|低","category":"跨文书矛盾|记录缺失|临床逻辑|时间错误|术语规范|其他","title":"简短问题标题","document_title":"对应文书标题（需与文书清单一致）或“跨文书”","page":1,"evidence":"逐字引用摘要包/原文中的证据","reason":"为什么是问题","suggestion":"回 HIS 修改或核实建议","rule_ref":"引用的知识条目 ID 或技能名，可为空"}}]}}
+{{"findings":[{{"severity":"高|中|低","category":"跨文书矛盾|记录缺失|临床逻辑|时间错误|术语规范|其他","title":"简短问题标题","document_title":"对应文书标题或方括号标签（同类型多份时保留 #编号，需与文书清单/摘要一致）或“跨文书”","page":1,"evidence":"逐字引用摘要包/原文中的证据","reason":"为什么是问题","suggestion":"回 HIS 修改或核实建议","rule_ref":"仅限第二、三节实际列出的技能或知识条目 ID，无依据则留空"}}]}}
 
 要求：
 1. 只报告确实存在、临床质控需要核实或修改的问题，最多 50 条，按严重程度从高到低排序；
 2. evidence 必须逐字来自上面的摘要包或对应文书，不得改写、编造；
-3. 若引用了本地知识库条款，rule_ref 写对应条目 ID（如 QS-51）；技能条款可写技能 ID（如 skill-BZ）；
+3. rule_ref 只能填写上方第二节技能（如方括号/标题后列出的 skill- 开头 ID）或第三节知识条目方括号中**实际列出**的 ID，原样照抄，严禁编造未列出的编号；没有明确引用依据时必须留空字符串 ""。document_title 在同类型多份文书时请带上对应 #编号 标签或确保 evidence 能唯一定位该文书；
 {focus_rule}{missing_no}. 判断某信息“未记录/缺失/未见”前，必须核对该文书全部字段与全部列，不得只看备注列就判定缺失：①逐列核对表格中独立的剂量、滴数/滴速、血压、胎位、检查者/签名、备注等列（例如“遵医嘱静滴缩宫素”所在行的剂量列、滴数列已有数值时，不得判为“未记录剂量、滴速”）；②核对页首/页眉与其他字段（出生时间、性别、病案号、清宫术过程与效果、镇痛效果等常记录在开头或备注中）；③核对前后相邻时间行的复查与转归（处理后下一行已记录胎心恢复、NST 反应型或效果评价时，不得判为“无复查/无处理闭环”，确需提示时只指出具体哪次异常后缺少处理或评价）；④分娩记录已写“分娩镇痛：椎管内麻醉”时不得称“未记录给药/镇痛方式”（只可指出具体药物、疼痛评分或效果评价缺失）；备注已记述清宫术过程与清出组织量、产后观察记录已列阴道出血量时，不得称“清宫/出血量缺失”；⑤含大量“是/否”勾选项的核查类表单（如安全核查记录）的勾选痕迹与手写签名通常不体现在文字层，原文已出现“医师/助产士”等签名栏角色或“是/否”选项文字时，不得直接判定“未勾选/未签名/核查结果缺失”，确需提示只能列为低严重级别并注明“需人工核对原图”。只有全文所有相关位置均无该信息时才可报告，并在 reason 中写明已核对的列/位置；
 {thorough_no}. evidence 必须逐字引用摘要包或原文中包含关键数值/字段的片段（表格行请带列名或整行关键字段），不得改写或编造；evidence 无法在原文核实的条目不要输出；
 {dedupe_no}. 同一问题只输出一条：同一缺失项、同一异常事件或同一句话的不同表述必须合并（例如“无疼痛评分”与“缺复评记录”合并为一条），保留信息最全的表述，禁止换一种说法重复列出；
@@ -719,43 +764,103 @@ def _build_audit_prompt(
     return system, prompt
 
 
-def _verify_evidence(evidence: str, doc_code: str | None, page: int | None, masked_pages: dict[tuple[str, int], str], masked_digest_norm: str, doc_codes_by_title: dict[str, str]) -> bool:
+def _verify_evidence(
+    evidence: str,
+    document_id: Any,
+    page: int | None,
+    masked_pages: dict[tuple[Any, int], str],
+    masked_digest_norm: str,
+) -> bool:
     q = _strip_punct_ws(evidence)
     if not q:
         return False
-    if doc_code:
-        candidates = [
-            text
-            for (code, pno), text in masked_pages.items()
-            if str(code).upper() == str(doc_code).upper() and (page is None or pno == page)
-        ]
-        if not candidates and page is not None:
-            candidates = [text for (code, pno), text in masked_pages.items() if str(code).upper() == str(doc_code).upper()]
-        if any(q in _strip_punct_ws(t) for t in candidates):
-            return True
-    if q in masked_digest_norm:
-        return True
-    return any(q in _strip_punct_ws(text) for text in masked_pages.values())
+    if document_id is not None:
+        exact = [t for (did, pno), t in masked_pages.items() if did == document_id and page is not None and pno == page]
+        all_doc = [t for (did, _pno), t in masked_pages.items() if did == document_id]
+        candidates = exact or all_doc
+        return any(q in _strip_punct_ws(t) for t in candidates)
+    return q in masked_digest_norm or any(q in _strip_punct_ws(text) for text in masked_pages.values())
 
 
-def _match_document(doc_title: str, docs: list[dict[str, Any]]) -> dict[str, Any] | None:
-    title = str(doc_title or "").strip()
-    if not title:
+_CODE_TAG_RE = re.compile(r"[\[【(（]\s*([A-Za-z]{2,5})\s*[\]】)）]")
+_HASH_ID_RE = re.compile(r"#(\d+)")
+
+
+def _match_document(
+    doc_title: str,
+    docs: list[dict[str, Any]],
+    *,
+    evidence: str = "",
+    page: int | None = None,
+    masked_pages: dict[tuple[Any, int], str] | None = None,
+) -> dict[str, Any] | None:
+    raw = str(doc_title or "").strip()
+    if not raw or not docs:
         return None
-    low = title.lower()
-    for d in docs:
-        dt = str(d.get("title") or "")
-        if dt and (dt == title or dt in title or title in dt):
-            return d
-    for d in docs:
+    # 0. 摘要标签中的显式 #doc_id（如 HL#102）优先精确归到对应文书
+    id_m = _HASH_ID_RE.search(raw)
+    if id_m:
+        wanted_id = int(id_m.group(1))
+        for d in docs:
+            if d.get("id") is not None and int(d["id"]) == wanted_id:
+                return d
+
+    known_codes = {str(d.get("doc_type") or "").upper() for d in docs if d.get("doc_type")}
+    code_hint = ""
+    tag_m = _CODE_TAG_RE.search(raw)
+    if tag_m:
+        code_hint = tag_m.group(1).upper()
+    elif raw.upper() in known_codes:
+        code_hint = raw.upper()
+
+    clean_title = _CODE_TAG_RE.sub("", raw)
+    clean_title = _HASH_ID_RE.sub("", clean_title)
+    clean_title = re.sub(rf"^\s*({'|'.join(sorted(known_codes, key=len, reverse=True))})\s*[-—:：]\s*", "", clean_title, flags=re.I) if known_codes else clean_title
+    clean_title = re.sub(r"^[\s\-—:：_]+|[\s\-—:：_]+$", "", clean_title)
+    clean_low = clean_title.lower()
+    raw_low = raw.lower()
+
+    ranked: list[tuple[float, int, dict[str, Any]]] = []
+    for idx, d in enumerate(docs):
+        dt = str(d.get("title") or "").strip()
+        dt_low = dt.lower()
         code = str(d.get("doc_type") or "").upper()
-        if code and (title.upper() == code or f"[{code}]" in title.upper()):
-            return d
-    for d in docs:
-        dt = str(d.get("title") or "")
-        if dt and (dt.lower() in low or low in dt.lower()):
-            return d
-    return None
+        score = 0.0
+        if clean_title:
+            if dt_low and dt_low == clean_low:
+                score = 120.0
+            elif dt_low and dt in clean_title:
+                score = 70.0 + len(dt)
+            elif dt_low and clean_low in dt_low:
+                score = 50.0 + len(clean_title)
+        if code_hint:
+            if code != code_hint:
+                continue
+            score += 25.0
+            if score <= 25.0 and clean_title:
+                score = 10.0  # 有代码但标题不完全吻合时，留待证据在候选内消歧
+        elif code and (raw_low == code.lower() or f"[{code.lower()}]" in raw_low):
+            score = max(score, 30.0)
+        if score > 0:
+            ranked.append((score, idx, d))
+
+    ranked.sort(key=lambda item: (-item[0], item[1]))
+    candidates = [d for _, _, d in ranked]
+
+    # 同一标题/多个候选时用证据实际出现的文书消歧，避免同名文书永远落到第一份
+    q = _strip_punct_ws(evidence)
+    if len(q) >= 4 and masked_pages:
+        evidence_matched: list[dict[str, Any]] = []
+        for d in candidates:
+            did = d.get("id")
+            exact = [t for (k, pno), t in masked_pages.items() if k == did and page is not None and pno == page]
+            all_pages = [t for (k, _pno), t in masked_pages.items() if k == did]
+            pool = exact or all_pages
+            if any(q in _strip_punct_ws(t) for t in pool):
+                evidence_matched.append(d)
+        if evidence_matched:
+            return evidence_matched[0]
+    return candidates[0] if candidates else None
 
 
 _RETRACT_TEXT_RE = re.compile(
@@ -779,7 +884,49 @@ def _is_retracted_finding(title: str, reason: str, suggestion: str) -> bool:
     return False
 
 
-def _parse_findings(answer: str, *, docs: list[dict[str, Any]], masked_digest: str, masked_pages: dict[tuple[str, int], str], session: Any, scope_doc: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+_RULE_ID_SEARCH_RE = re.compile(r"(?:QS-\d+|KB-[A-Z0-9][A-Z0-9_-]*|STD-[A-Z0-9][A-Z0-9_-]*|skill-[A-Za-z0-9][A-Za-z0-9_-]*)", re.IGNORECASE)
+
+
+def _filter_rule_ref(rule_ref: str, valid_rule_refs: set[str] | None) -> str:
+    ref = str(rule_ref or "").strip()
+    if not ref or valid_rule_refs is None:
+        return ref
+    valid_low = {str(r).strip().lower(): str(r).strip() for r in valid_rule_refs if str(r).strip()}
+    kept: list[str] = []
+
+    def add_unique(val: str) -> None:
+        if val and val not in kept:
+            kept.append(val)
+
+    # 只按明确枚举分隔符切分，保留标准号中的 / 与普通说明文字中的空格
+    for part in re.split(r"[,，;；、\n]+", ref):
+        seg = part.strip().strip("`'\"").strip()
+        if not seg:
+            continue
+        matches = list(_RULE_ID_SEARCH_RE.finditer(seg))
+        if not matches:
+            # 完全不含条目 ID 形态的通用说明（如标准名称）原样保留
+            add_unique(seg)
+            continue
+        # 段内出现条目 ID 形态时只保留校验通过的 ID；带方括号/说明包装的虚构 ID 同样剔除
+        for m in matches:
+            raw_id = m.group(0)
+            canon = valid_low.get(raw_id.lower()) or valid_low.get(re.sub(r"-v\d+$", "", raw_id, flags=re.I).lower())
+            if canon:
+                add_unique(canon)
+    return "、".join(kept)
+
+
+def _parse_findings(
+    answer: str,
+    *,
+    docs: list[dict[str, Any]],
+    masked_digest: str,
+    masked_pages: dict[tuple[Any, int], str],
+    session: Any,
+    scope_doc: dict[str, Any] | None = None,
+    valid_rule_refs: set[str] | None = None,
+) -> list[dict[str, Any]]:
     data = _json_from_answer(answer)
     raw = data.get("findings") if isinstance(data, dict) else None
     if not isinstance(raw, list):
@@ -798,29 +945,29 @@ def _parse_findings(answer: str, *, docs: list[dict[str, Any]], masked_digest: s
         severity = _normalize_severity(item.get("severity"))
         category = _normalize_category(item.get("category"))
         doc_title_raw = str(item.get("document_title") or item.get("document") or "").strip()
-        doc = _match_document(doc_title_raw, docs)
-        if doc is None and scope_doc is not None:
-            # 单文书聚焦审核时所有问题都归属被审核的那份文书
-            doc = scope_doc
         page: int | None = None
         try:
             if item.get("page") not in (None, ""):
                 page = int(item.get("page"))
         except (TypeError, ValueError):
             page = None
+        doc = _match_document(doc_title_raw, docs, evidence=evidence, page=page, masked_pages=masked_pages)
+        if doc is None and scope_doc is not None:
+            # 单文书聚焦审核时所有问题都归属被审核的那份文书
+            doc = scope_doc
         if doc is not None:
             if page is not None and not (1 <= page <= int(doc.get("page_count") or 1)):
                 page = 1
             if page is None:
                 page = 1
-        verified = _verify_evidence(evidence, doc.get("doc_type") if doc else None, page, masked_pages, digest_norm, {})
+        verified = _verify_evidence(evidence, doc.get("id") if doc else None, page, masked_pages, digest_norm)
         suggestion = str(item.get("suggestion") or "").strip()
         rule_ref = str(item.get("rule_ref") or item.get("kb_ref") or item.get("skill_ref") or "").strip()
         title = session.restore(title)
         evidence = session.restore(evidence)
         reason = session.restore(reason)
         suggestion = session.restore(suggestion)
-        rule_ref = session.restore(rule_ref)
+        rule_ref = _filter_rule_ref(session.restore(rule_ref), valid_rule_refs)
         if _is_retracted_finding(title, reason, suggestion):
             # 模型已核实“此条不成立/予以撤回/无需修改”，不能仍写入问题清单
             continue
@@ -943,9 +1090,9 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         doc_codes.append(code)
         pages = _document_pages_for_audit(paths, store, doc)
         pages_total += max(int(doc.get("page_count") or 0), len(pages))
-        packets.append(DocPacket(doc_code=code, title=str(doc.get("title") or code), pages=pages))
+        packets.append(DocPacket(doc_code=code, title=str(doc.get("title") or code), pages=pages, doc_id=doc.get("id")))
     pages_included = sum(1 for packet in packets for _, text in packet.pages if str(text or "").strip())
-    digest = build_case_digest(packets)
+    digest = build_case_digest(packets, admission_date=case.get("admission_date"))
     settings = client.settings
     mask_on = bool(settings.get("mask", True))
     shift_dates = bool(settings.get("shift_dates", True))
@@ -960,18 +1107,29 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     # 当前云端模型支持 1M 上下文：全量/聚焦审核都纳入完整时间线与全部页面原文，不再截断表格页
     raw_digest = digest.to_prompt_text(max_timeline_lines=0, max_snippets=0, max_table_chars=0)
     masked_digest = session.mask(raw_digest)
-    masked_pages = {key: session.mask(text) for key, text in digest.doc_page_texts.items()}
+    masked_pages: dict[tuple[int, int], str] = {}
+    for doc, packet in zip(docs, packets, strict=True):
+        did = int(doc["id"])
+        for pno, text in packet.pages:
+            masked_pages[(did, int(pno))] = session.mask(text)
 
     skills = _select_skills(store, doc_codes)
-    kb_chunks = retrieve_kb(store, raw_digest, doc_codes, list(digest.detected_events), top_k=12)
+    # 知识库检索只在本机进行；检索词覆盖全部文书与全部事件标签，避免长病例后段风险事件丢失
+    kb_query, kb_event_tags = _build_kb_query(digest, packets)
+    kb_chunks = retrieve_kb(store, kb_query, doc_codes, kb_event_tags, top_k=12)
     masked_case = {
         **case,
         "patient_name": session.mask(str(case.get("patient_name") or "")),
         "inpatient_no": session.mask(str(case.get("inpatient_no") or "")),
-        "bed_no": session.mask(str(case.get("bed_no") or "")),
+        "bed_no": session.mask_bed_value(case.get("bed_no")),
         "admission_date": session.mask(str(case.get("admission_date") or "")),
     }
-    masked_docs = [{**d, "title": session.mask(str(d.get("title") or ""))} for d in docs]
+    code_counts = Counter(str(d.get("doc_type") or "UNK").upper() for d in docs)
+    masked_docs: list[dict[str, Any]] = []
+    for d in docs:
+        code = str(d.get("doc_type") or "UNK").upper()
+        prompt_tag = code if code_counts[code] == 1 else f"{code}#{d.get('id')}"
+        masked_docs.append({**d, "title": session.mask(str(d.get("title") or "")), "prompt_tag": prompt_tag})
     masked_scope = masked_docs[0] if scope_doc is not None else None
     system, prompt = _build_audit_prompt(masked_case, masked_docs, skills, kb_chunks, masked_digest, scope_doc=masked_scope)
 
@@ -989,8 +1147,13 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             max_tokens=int(settings.get("max_tokens") or 32768),
             cancel_event=cancel_event,
         )
+        valid_rule_refs = (
+            {str(c.chunk_id) for c in kb_chunks if getattr(c, "chunk_id", None)}
+            | {str(s["id"]) for s in skills if s.get("id")}
+            | {str(s["name"]) for s in skills if s.get("name")}
+        )
         try:
-            findings = _parse_findings(answer["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc)
+            findings = _parse_findings(answer["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs)
         except ValueError:
             retry_prompt = prompt + "\n\n注意：上一次输出无法解析为合法 JSON。本次只允许输出一个 JSON 对象，以 {\"findings\": 开头，不要代码块或解释。"
             retry = client.complete(
@@ -1002,7 +1165,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
                 max_tokens=int(settings.get("max_tokens") or 32768),
                 cancel_event=cancel_event,
             )
-            findings = _parse_findings(retry["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc)
+            findings = _parse_findings(retry["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs)
             answer = retry
         purged = _purge_retracted_findings(store, case_id, int(scope_doc["id"]) if scope_doc is not None else None)
         merged = store.merge_findings(case_id, run_id, findings)
@@ -1056,6 +1219,45 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
 
 # ------------------------------------------------------------------ 反馈纠偏草稿
 
+_DATE_TOKEN_RE = re.compile(r"^【D-?\d+(?:_\d+)?】$", re.I)
+_PLACEHOLDER_BRACKET_RE = re.compile(r"【([^】\n]{1,40})】")
+
+
+def _placeholder_replacement(token: str) -> str | None:
+    inner = token[1:-1] if token.startswith("【") and token.endswith("】") else token
+    if _DATE_TOKEN_RE.match(token) or re.fullmatch(r"D-?\d+(?:_\d+)?", inner, re.I):
+        return "相关日期"
+    if any(k in inner for k in ("住院号", "病案号", "身份证号", "身份证", "手机号", "联系电话")):
+        if "身份证" in inner:
+            return "证件号码"
+        if "手机号" in inner or "电话" in inner:
+            return "联系电话"
+        return "住院号"
+    if "床号" in inner:
+        return "床位号"
+    if "病例编号" in inner or "病案编号" in inner:
+        return "病例"
+    if "姓名" in inner or inner.startswith(("患者", "医护", "医师", "护士")) or inner.endswith("姓名"):
+        return "医护人员" if any(k in inner for k in ("医护", "医师", "护士")) else "患者"
+    return None
+
+
+def _generalize_feedback_text(value: Any, session: Any = None) -> str:
+    """把反馈草稿中的脱敏占位符泛化为通用医学表述，避免把个案标识或占位符写入共享规则库。"""
+    text = str(value or "")
+    for token in sorted(list(getattr(session, "reverse", {}).keys() or []), key=len, reverse=True):
+        if token and token in text:
+            rep = _placeholder_replacement(token) or "相关信息"
+            text = text.replace(token, rep)
+
+    def repl_bracket(match: re.Match[str]) -> str:
+        raw = match.group(0)
+        rep = _placeholder_replacement(raw)
+        return rep if rep is not None else raw
+
+    return _PLACEHOLDER_BRACKET_RE.sub(repl_bracket, text)
+
+
 def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, feedback_id: int) -> dict[str, Any]:
     fb = store.get_feedback(feedback_id)
     if fb is None:
@@ -1096,8 +1298,15 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
     masked_finding_title = mask_text((finding or {}).get("title"))
     masked_finding_reason = mask_text((finding or {}).get("reason"))
     masked_finding_evidence = mask_text((finding or {}).get("evidence"))
-    query = " ".join([feedback_content, feedback_expected, masked_finding_title, masked_finding_reason, masked_finding_evidence])
-    kb_chunks = retrieve_kb(store, query, [doc_type] if doc_type else ["*"], [], top_k=6)
+    # 本地知识库检索不外发到模型，使用未脱敏原始文本以避免【D0】等占位符降低召回精度
+    raw_query = " ".join([
+        str(fb.get("content") or ""),
+        str(fb.get("expected") or ""),
+        str((finding or {}).get("title") or ""),
+        str((finding or {}).get("reason") or ""),
+        str((finding or {}).get("evidence") or ""),
+    ])
+    kb_chunks = retrieve_kb(store, raw_query, [doc_type] if doc_type else ["*"], [], top_k=6)
     kb_block = "\n".join(c.to_prompt_line() for c in kb_chunks) or "（暂无相关条目）"
     finding_block = "（无关联具体问题）"
     if finding:
@@ -1139,7 +1348,8 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
 要求：
 1. 若反馈是误报/口径问题，优先更新对应文书技能（target=skill）的“可以忽略/检查重点”；若是新增标准/规则/科室经验，新增知识条目（target=knowledge，target_id 留空）；若是对现有条款的补充，target=knowledge 且 target_id 填对应条目 ID；
 2. content 必须是可直接投入使用的完整 Markdown 正文（不是片段）；更新既有条目时要保留原有有效内容并融入反馈；
-3. doc_types 用文书代码（如 BZ、CC、FM、TW），通用填 ["*"]。"""
+3. doc_types 用文书代码（如 BZ、CC、FM、TW），通用填 ["*"]；
+4. 草稿写入后供所有病例长期使用：title、content、summary、tags 中严禁出现任何【…】形式的脱敏占位符（如【D0】【D1】【患者1姓名】【病例编号】等），也不得写入个案真实姓名、住院号、具体日期；请统一改写为“患者”“相关日期”“入院当日”“次日”等通用表述。"""
     answer = client.complete(prompt, system=system, call_type="feedback_draft", case_id=fb.get("case_id"), label=f"反馈纠偏草稿 #{fb['code']}")
     data = _json_from_answer(answer["text"])
     if not isinstance(data, dict):
@@ -1157,7 +1367,7 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
     tags = data.get("tags") or []
     if isinstance(tags, str):
         tags = [x.strip() for x in tags.split(",") if x.strip()]
-    content = str(data.get("content") or "").strip()
+    content = _generalize_feedback_text(data.get("content"), session).strip()
     if not content:
         raise ValueError("模型未返回有效草稿内容")
     target_id = str(data.get("target_id") or "").strip()
@@ -1165,15 +1375,16 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
         matched_skill = _unique_matching_skill(store, doc_types)
         if matched_skill is not None:
             target_id = matched_skill["id"]
+    clean_tags = [_generalize_feedback_text(t, session).strip() for t in tags]
     return {
         "target": target,
         "target_id": target_id,
-        "title": str(data.get("title") or "").strip() or "未命名草稿",
-        "category": str(data.get("category") or "").strip() or "专科经验",
+        "title": _generalize_feedback_text(data.get("title"), session).strip() or "未命名草稿",
+        "category": _generalize_feedback_text(data.get("category"), session).strip() or "专科经验",
         "doc_types": doc_types,
-        "tags": tags,
+        "tags": [t for t in clean_tags if t],
         "content": content,
-        "summary": str(data.get("summary") or "").strip(),
+        "summary": _generalize_feedback_text(data.get("summary"), session).strip(),
         "model": answer.get("model"),
         "call_id": answer.get("call_id"),
         "usage": answer.get("usage"),
@@ -1200,7 +1411,7 @@ def apply_feedback_draft(store: V8Store, feedback_id: int, draft: dict[str, Any]
     if target not in ("skill", "knowledge"):
         target = "knowledge"
     collection = store.skills if target == "skill" else store.knowledge
-    content = str(draft.get("content") or "").strip()
+    content = _generalize_feedback_text(draft.get("content")).strip()
     if not content:
         raise ValueError("草稿内容不能为空")
     doc_types = draft.get("doc_types") or ["*"] if target == "skill" else draft.get("doc_types") or ["*"]
@@ -1215,9 +1426,9 @@ def apply_feedback_draft(store: V8Store, feedback_id: int, draft: dict[str, Any]
     existing = collection.get(target_id) if target_id else None
     meta: dict[str, Any] = {"doc_types": doc_types}
     if target == "skill":
-        meta["name"] = str(draft.get("title") or (existing or {}).get("name") or "审核技能")
+        meta["name"] = _generalize_feedback_text(draft.get("title")).strip() or (existing or {}).get("name") or "审核技能"
     else:
-        meta["title"] = str(draft.get("title") or (existing or {}).get("title") or "知识条目")
+        meta["title"] = _generalize_feedback_text(draft.get("title")).strip() or (existing or {}).get("title") or "知识条目"
         meta["category"] = str(draft.get("category") or (existing or {}).get("category") or "专科经验")
         if draft.get("tags") is not None:
             tags = draft.get("tags")

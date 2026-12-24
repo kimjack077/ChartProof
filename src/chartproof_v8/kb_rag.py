@@ -10,12 +10,13 @@
 from __future__ import annotations
 
 import re
+import sqlite3
 from dataclasses import dataclass, field
 from typing import Any
 
 # 事件触发关键词 → 标准标签映射（便于在无向量模型时也能高精度召回）
 EVENT_TAG_KEYWORDS: dict[str, tuple[str, ...]] = {
-    "体温异常": ("体温≥37.5", "体温≥39", "发热", "降温", "复试", "35℃以下", "不升"),
+    "体温异常": ("体温≥37.5", "体温≥39", "发热", "降温", "复测", "35℃以下", "不升"),
     "疼痛评估": ("分娩镇痛", "无痛", "镇痛", "疼痛", "止痛", "复评", "评分"),
     "缩宫素催产": ("缩宫素", "催产素", "静滴", "滴数", "调速", "停滴", "催产", "引产"),
     "胎心异常": ("胎心", "NST", "减速", "心动过速", "反应欠佳", "吸氧"),
@@ -95,9 +96,51 @@ class KbRagService:
         self.conn = conn
         self._chunks: list[KbChunk] = []
         self._fts_ready = False
+        self._ext_fts_ready = False
+        self._fts_conn: sqlite3.Connection | None = None
+        self._init_local_fts()
         if conn is not None:
             self.ensure_schema(conn)
             self._load_from_db()
+
+    def _init_local_fts(self) -> None:
+        """建立实例自有的内存 FTS5 索引（按中文 2/3-gram 预分词），避免外部 SQLite 连接跨线程与短语匹配问题。"""
+        try:
+            fts_conn = sqlite3.connect(":memory:")
+            fts_conn.execute(
+                "CREATE VIRTUAL TABLE kb_token_fts USING fts5(chunk_id UNINDEXED, tokens, tokenize='unicode61')"
+            )
+            self._fts_conn = fts_conn
+            self._fts_ready = True
+        except Exception:  # noqa: BLE001
+            self._fts_conn = None
+            self._fts_ready = False
+
+    def _rebuild_fts(self) -> None:
+        if not self._fts_ready or self._fts_conn is None:
+            return
+        try:
+            self._fts_conn.execute("DELETE FROM kb_token_fts")
+            self._fts_conn.executemany(
+                "INSERT INTO kb_token_fts (chunk_id, tokens) VALUES (?, ?)",
+                [
+                    (c.chunk_id, " ".join(sorted(set(_tokenize_zh(f"{c.category} {c.text} {' '.join(c.tags)}")))))
+                    for c in self._chunks
+                ],
+            )
+            self._fts_conn.commit()
+        except Exception:  # noqa: BLE001
+            self._fts_ready = False
+
+    def close(self) -> None:
+        """关闭实例自有的内存 FTS 连接；外部传入的 self.conn 由调用方负责关闭。"""
+        if self._fts_conn is not None:
+            try:
+                self._fts_conn.close()
+            except Exception:  # noqa: BLE001
+                pass
+            self._fts_conn = None
+        self._fts_ready = False
 
     def ensure_schema(self, conn: Any) -> None:
         conn.execute(
@@ -123,9 +166,9 @@ class KbRagService:
                 USING fts5(chunk_id UNINDEXED, category, text, tags_csv, tokenize='unicode61')
                 """
             )
-            self._fts_ready = True
+            self._ext_fts_ready = True
         except Exception:  # noqa: BLE001
-            self._fts_ready = False
+            self._ext_fts_ready = False
         conn.commit()
 
     def _load_from_db(self) -> None:
@@ -149,6 +192,7 @@ class KbRagService:
             )
             for r in rows
         ]
+        self._rebuild_fts()
 
     def upsert_chunks(self, chunks: list[KbChunk]) -> int:
         by_id = {c.chunk_id: c for c in self._chunks}
@@ -185,7 +229,7 @@ class KbRagService:
                         c.version,
                     ),
                 )
-                if self._fts_ready:
+                if self._ext_fts_ready:
                     self.conn.execute("DELETE FROM kb_chunk_fts WHERE chunk_id = ?", (c.chunk_id,))
                     self.conn.execute(
                         "INSERT INTO kb_chunk_fts (chunk_id, category, text, tags_csv) VALUES (?, ?, ?, ?)",
@@ -194,6 +238,7 @@ class KbRagService:
         if self.conn is not None:
             self.conn.commit()
         self._chunks = list(by_id.values())
+        self._rebuild_fts()
         return len(chunks)
 
     def load_from_quality_standard_rows(
@@ -284,23 +329,60 @@ class KbRagService:
         event_tags: list[str] | None = None,
         top_k: int = 8,
     ) -> list[KbChunk]:
-        """综合文书类型 + 事件标签 + 关键词重合度检索 Top-K 条款。"""
+        """综合文书类型 + 事件标签 + FTS5 全文检索 + 关键词重合度检索 Top-K 条款。"""
         if not self._chunks:
             return []
-        doc_set = {d.upper() for d in (doc_types or []) if d}
+        raw_doc_types = [str(d).strip().upper() for d in (doc_types or []) if str(d).strip()]
+        doc_set = {d for d in raw_doc_types if d != "*"}
+        unrestricted = not raw_doc_types or "*" in raw_doc_types
         tag_set = set(event_tags or []) | set(detect_event_tags(query_text))
         q_tokens = set(_tokenize_zh(query_text))
+
+        fts_scores: dict[str, float] = {}
+        if self._fts_ready and self._fts_conn is not None and query_text:
+            # 用与索引一致的分词器提取 token，避免 unicode61 下整段中文短语无法命中
+            terms: list[str] = []
+            seen_terms: set[str] = set()
+            raw_q_tokens = _tokenize_zh(query_text)
+            ordered_terms = sorted(
+                {t for t in raw_q_tokens if len(t) >= 2},
+                key=lambda t: (-(3 if len(t) == 3 and re.fullmatch(r"[\u4e00-\u9fff]+", t) else (2 if len(t) > 3 else 1)), -len(t), t),
+            )
+            for term in ordered_terms:
+                if term not in seen_terms:
+                    seen_terms.add(term)
+                    terms.append(term)
+                if len(terms) >= 80:
+                    break
+            if terms:
+                fts_query = " OR ".join(f'"{t}"' for t in terms)
+                try:
+                    fts_rows = self._fts_conn.execute(
+                        "SELECT chunk_id, bm25(kb_token_fts) AS rank FROM kb_token_fts WHERE kb_token_fts MATCH ? ORDER BY rank LIMIT ?",
+                        (fts_query, max(top_k * 3, 30)),
+                    ).fetchall()
+                    for pos, row in enumerate(fts_rows):
+                        fts_scores[str(row[0])] = max(0.5, 3.0 - pos * 0.12)
+                except Exception:  # noqa: BLE001
+                    fts_scores = {}
 
         scored: list[tuple[float, KbChunk]] = []
         for chunk in self._chunks:
             score = 0.0
-            # 文书类型命中（专科专属条款权重高于“其他/总原则”这类通用条款）
-            if doc_set and any(d.upper() in doc_set for d in chunk.doc_types):
-                score += 4.0 if len(chunk.doc_types) <= 3 else 2.0
+            # 文书类型命中（专科专属条款权重高于“其他/总原则/通配 *”通用条款；请求传 * 时不加类型分）
+            chunk_doc_types = {d.upper() for d in chunk.doc_types if d}
+            if not unrestricted and doc_set:
+                if chunk_doc_types & doc_set:
+                    score += 4.0 if len(chunk_doc_types - {"*"}) <= 3 else 2.0
+                elif "*" in chunk_doc_types:
+                    score += 1.5
             # 事件标签命中（高权重）
             overlap_tags = tag_set & set(chunk.tags)
             if overlap_tags:
                 score += 4.0 * len(overlap_tags)
+            # FTS5 全文检索加分
+            if chunk.chunk_id in fts_scores:
+                score += fts_scores[chunk.chunk_id]
             # 关键词重合度
             if q_tokens:
                 c_tokens = set(_tokenize_zh(f"{chunk.category} {chunk.text}"))

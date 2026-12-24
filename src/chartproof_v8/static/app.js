@@ -54,6 +54,7 @@
     busyCancellable: false,
   };
   let aiLiveTimer = null;
+  let modalCloseCallback = null;
   const toastQueue = [];
 
   // ------------------------------------------------------------------ 工具
@@ -177,7 +178,17 @@
   }
 
   // ------------------------------------------------------------------ 弹窗
+  function _runModalCloseCallback() {
+    const cb = modalCloseCallback;
+    modalCloseCallback = null;
+    if (cb) {
+      try { cb(); } catch (e) { /* ignore */ }
+    }
+  }
   function openModal(opts) {
+    // 若新弹窗直接覆盖旧弹窗，先触发旧弹窗关闭回调，避免 confirmDialog 等 Promise 永久悬挂
+    _runModalCloseCallback();
+    modalCloseCallback = typeof opts.onClose === "function" ? opts.onClose : null;
     const wide = opts.wide ? " modal-wide" : "";
     modalRoot.innerHTML = `
       <div class="modal-mask" data-modal-mask>
@@ -194,17 +205,29 @@
     if (opts.onMount) opts.onMount(mask);
   }
   function closeModal() {
+    const cb = modalCloseCallback;
+    modalCloseCallback = null;
     modalRoot.innerHTML = "";
+    if (cb) {
+      try { cb(); } catch (e) { /* ignore */ }
+    }
   }
   function confirmDialog(title, messageHtml, okLabel, danger) {
     return new Promise((resolve) => {
+      let settled = false;
+      const finish = (val) => {
+        if (settled) return;
+        settled = true;
+        resolve(val);
+      };
       openModal({
         title,
         body: `<div class="${danger ? "modal-warn" : "modal-note"}">${messageHtml}</div>`,
         footer: `<button class="btn" id="cfmNo">取消</button><button class="btn ${danger ? "btn-danger" : "btn-primary"}" id="cfmYes">${esc(okLabel || "确定")}</button>`,
+        onClose: () => finish(false),
         onMount: (mask) => {
-          mask.querySelector("#cfmNo").addEventListener("click", () => { closeModal(); resolve(false); });
-          mask.querySelector("#cfmYes").addEventListener("click", () => { closeModal(); resolve(true); });
+          mask.querySelector("#cfmNo").addEventListener("click", () => { finish(false); closeModal(); });
+          mask.querySelector("#cfmYes").addEventListener("click", () => { finish(true); closeModal(); });
         },
       });
     });
@@ -587,7 +610,11 @@
   }
 
   function changeCasePage(page) {
-    const cases = state.cases || [];
+    const allCases = state.cases || [];
+    const kw = (state.caseKeyword || "").trim().toLowerCase();
+    const cases = kw
+      ? allCases.filter((c) => [c.patient_name, c.inpatient_no, c.case_code, c.bed_no, c.department].some((v) => String(v || "").toLowerCase().includes(kw)))
+      : allCases;
     const pageSize = CASE_PAGE_SIZE[state.caseView === "card" ? "card" : "list"];
     const totalPages = Math.max(1, Math.ceil(cases.length / pageSize));
     const target = Math.max(1, Math.min(totalPages, Number(page) || 1));
@@ -1233,11 +1260,12 @@
 
   async function uploadPdfs(files) {
     if (!files || !files.length || !state.caseId) return;
+    const caseId = state.caseId;
     const fd = new FormData();
     Array.from(files).forEach((file) => fd.append("files", file, file.name));
     try {
       const res = await withBusy("正在解析 PDF、识别姓名与病案号并核对患者归属（文字型 PDF 不调用 OCR）…", async () => {
-        const resp = await fetch(`/api/cases/${state.caseId}/documents`, { method: "POST", body: fd });
+        const resp = await fetch(`/api/cases/${caseId}/documents`, { method: "POST", body: fd });
         const data = await resp.json().catch(() => null);
         if (!resp.ok) throw new Error((data && data.error) || `上传失败（${resp.status}）`);
         if (!data) throw new Error("上传失败：服务返回内容为空");
@@ -1247,47 +1275,109 @@
       const reassigned = res.reassigned || [];
       const warnings = res.warnings || [];
       const errors = res.errors || [];
+      const stillOnCase = () => state.view === "case" && Number(state.caseId) === Number(caseId);
       if (attached.length) {
-        state.selectedDocId = attached[0].id;
-        state.pageIndex = 1;
-        state.docFindingFilter = "all";
-      }
-      await loadCaseData(state.caseId);
-      renderCasePage();
-      if (reassigned.length) showOtherPatientDocsModal(reassigned, state.caseData && state.caseData.case);
-      if (attached.length) {
-        toast(`已上传 ${attached.length} 份 PDF${errors.length ? `，${errors.length} 个失败` : ""}，请点击新文书的“审核此文书”或“全量智能审核”更新问题清单`);
+        toast(`已上传 ${attached.length} 份 PDF 到原病例${errors.length ? `，${errors.length} 个失败` : ""}`);
       } else if (reassigned.length) {
         toast(`已识别并分离 ${reassigned.length} 份其他患者的文书，未归入当前病例`);
       }
-      const lines = [];
-      if (errors.length) {
-        lines.push("【上传失败】");
-        errors.forEach((e) => lines.push(`• ${e.name}：${e.error}`));
+      if (stillOnCase()) {
+        if (attached.length) {
+          state.selectedDocId = attached[0].id;
+          state.pageIndex = 1;
+          state.docFindingFilter = "all";
+        }
+        await loadCaseData(caseId);
+        if (stillOnCase()) renderCasePage();
+      }
+
+      // 合并上传成功、失败、重复跳过提醒和其他患者文书去向到一个结果弹窗，避免互相覆盖
+      const sections = [];
+      if (attached.length) {
+        const names = attached.map((d) => esc(d.title || d.original_name || "新文书")).join("、");
+        const promptText = attached.length === 1
+          ? `新文书《${names}》已归入当前病例。是否立即对该文书执行单文书聚焦审核？`
+          : `已成功上传 ${attached.length} 份新文书（${names}）到当前病例。可立即执行全量智能审核。`;
+        sections.push(`<div class="modal-note">${promptText}</div>`);
+      }
+      if (reassigned.length) {
+        const curCase = stillOnCase() && state.caseData ? state.caseData.case : null;
+        const curName = curCase && curCase.patient_name ? esc(curCase.patient_name) : `病例 #${caseId}`;
+        const items = reassigned.map((r) => {
+          const identity = r.identity || {};
+          const c = r.case || {};
+          const doc = r.document || {};
+          const name = identity.patient_name || c.patient_name || "未识别姓名";
+          const no = identity.inpatient_no || c.inpatient_no || "未识别病案号";
+          const action = r.created_case ? "已新建独立病例记录" : "已归入对应患者的已有病例记录";
+          return `<li><strong>${esc(doc.title || doc.original_name || "未命名文书")}</strong>：识别为患者 <strong>${esc(name)}</strong>（病案号 ${esc(no)}），与当前患者${curName}不一致，${action} <strong>${esc(c.case_code || "")}</strong>。</li>`;
+        }).join("");
+        sections.push(`<div class="modal-warn">以下文书未归入当前病例，已单独保存（可在工作台进入对应病例查看）：</div><ul class="modal-list">${items}</ul>`);
       }
       if (warnings.length) {
-        lines.push("【上传提醒】");
-        warnings.forEach((w) => lines.push(`• ${w.name}：${w.message}`));
+        const items = warnings.map((w) => `<li>${esc(w.name || "文件")}：${esc(w.message || w.error || "已跳过")}</li>`).join("");
+        sections.push(`<div class="modal-note"><strong>上传提醒（未重复上传）</strong></div><ul class="modal-list">${items}</ul>`);
       }
-      if (lines.length) showNoticeModal(errors.length ? "上传结果（有失败项）" : "上传提醒", lines, errors.length ? "err" : "note");
+      if (errors.length) {
+        const items = errors.map((e) => `<li>${esc(e.name || "文件")}：${esc(e.error || "上传失败")}</li>`).join("");
+        sections.push(`<div class="modal-warn"><strong>上传失败</strong></div><ul class="modal-list">${items}</ul>`);
+      }
+
+      const title = errors.length
+        ? "上传结果（部分失败）"
+        : (attached.length ? "上传完成，是否立即审核？" : "上传结果提醒");
+      const footer = attached.length
+        ? `<button class="btn" data-action="close-modal">稍后审核</button><button class="btn btn-primary" id="uploadAuditNow">立即审核${attached.length === 1 ? "该文书" : "新上传文书（全量）"}</button>`
+        : `<button class="btn btn-primary" data-action="close-modal">知道了</button>`;
+      openModal({
+        title,
+        wide: sections.length > 1 || reassigned.length > 0,
+        body: sections.join("") || '<div class="modal-note">没有新增文书。</div>',
+        footer,
+        onMount: (mask) => {
+          const btn = mask.querySelector("#uploadAuditNow");
+          if (btn) {
+            btn.addEventListener("click", async () => {
+              closeModal();
+              await runCaseAudit(attached.length === 1 ? attached[0].id : null, caseId);
+            });
+          }
+        },
+      });
     } catch (err) {
       toast(err.message, "err");
       showErrorModal("上传失败", err.message);
     }
   }
 
-  async function runCaseAudit(documentId) {
-    if (!state.caseId) return;
+  async function runCaseAudit(documentId, targetCaseId) {
+    const caseId = Number(targetCaseId || state.caseId);
+    if (!caseId) return;
     const docId = documentId ? Number(documentId) : null;
-    const doc = docId ? ((state.caseData && state.caseData.documents) || []).find((d) => Number(d.id) === docId) : null;
-    if (docId && !doc) { toast("文书不存在，请刷新页面后重试", "err"); return; }
+    const stillOnCase = () => state.view === "case" && Number(state.caseId) === caseId;
+    let doc = null;
+    if (docId) {
+      if (stillOnCase() && state.caseData) {
+        doc = (state.caseData.documents || []).find((d) => Number(d.id) === docId) || null;
+      }
+      if (!doc) {
+        try {
+          const detail = await api(`/api/cases/${caseId}`);
+          doc = (detail.documents || []).find((d) => Number(d.id) === docId) || null;
+        } catch (err) {
+          toast(err.message || "病例信息加载失败", "err");
+          return;
+        }
+      }
+      if (!doc) { toast("文书不存在，请刷新页面后重试", "err"); return; }
+    }
     const docTitle = doc ? (doc.title || "未命名文书") : "";
     try {
       const res = await withBusy(
         doc
           ? `正在聚焦审核《${docTitle}》并调用大模型（实时输出见下方）…`
           : "正在组装全量病例摘要、技能包与知识库条款并调用大模型（实时输出见下方）…",
-        () => apiJson(`/api/cases/${state.caseId}/audit`, "POST", doc ? { document_id: doc.id } : {}),
+        () => apiJson(`/api/cases/${caseId}/audit`, "POST", doc ? { document_id: doc.id } : {}),
         { cancellable: true }
       );
       if (res && res.cancelled) {
@@ -1300,15 +1390,19 @@
       const usage = r.usage || {};
       const coverage = r.pages_total ? ` ｜ 纳入 ${r.pages_included || 0}/${r.pages_total} 页` : "";
       const scopeText = doc ? `《${docTitle}》审核完成` : "全量审核完成";
-      state.lastAuditBanner = `${scopeText} ｜ 模型 ${r.model || "—"}${coverage} ｜ 新增 ${newCount} 条${matchedCount ? ` / 命中已有 ${matchedCount} 条` : ""} / 当前共 ${r.findings_count || 0} 条问题 ｜ tokens ${usage.total_tokens || 0}`;
       toast(`${scopeText}：本次新增 ${newCount} 条${matchedCount ? `、命中已有 ${matchedCount} 条` : ""}，当前共 ${r.findings_count || 0} 条问题${coverage}，消耗 tokens ${usage.total_tokens || 0}`);
-      state.highlightFindingId = null;
-      state.findingFilter = "all";
-      state.docFindingFilter = doc ? doc.id : "all";
-      if (doc) state.selectedDocId = doc.id;
-      state.pageIndex = 1;
-      await loadCaseData(state.caseId);
-      renderCasePage();
+      if (stillOnCase()) {
+        state.lastAuditBanner = `${scopeText} ｜ 模型 ${r.model || "—"}${coverage} ｜ 新增 ${newCount} 条${matchedCount ? ` / 命中已有 ${matchedCount} 条` : ""} / 当前共 ${r.findings_count || 0} 条问题 ｜ tokens ${usage.total_tokens || 0}`;
+        state.highlightFindingId = null;
+        state.findingFilter = "all";
+        state.docFindingFilter = doc ? doc.id : "all";
+        if (doc) state.selectedDocId = doc.id;
+        state.pageIndex = 1;
+        await loadCaseData(caseId);
+        if (stillOnCase()) renderCasePage();
+      } else {
+        try { await loadOverview(); } catch (e) { /* ignore */ }
+      }
     } catch (err) {
       if (String(err.message || "").includes("审核已取消")) {
         toast("已取消本次审核");
@@ -1806,7 +1900,7 @@
         <div class="muted xs" style="margin-top:6px;">当前配置来源：${esc(sourceText)}　·　本机模型配置文件：<span class="mono">${esc(s.provider_config_path || "")}</span></div>
       </div>
       <div class="card" style="margin-bottom:12px;">
-        <div class="card-title">大模型设置 ${badge(statusLabel, statusBadgeCls)}</div>
+        <div class="card-title">大模型设置 <span id="llmStatusBadgeWrap">${badge(statusLabel, statusBadgeCls)}</span></div>
         <div class="kv" style="margin-bottom:10px;">
           <div class="k">可用模型</div><div class="v">${providerSummary}</div>
           <div class="k">数据目录</div><div class="v mono xs">${esc(s.data_dir || "")}</div>
@@ -1843,6 +1937,13 @@
         <div class="card-title">最近运行日志 <span class="muted xs mono">${esc((state.logsData && state.logsData.path) || "")}</span></div>
         <pre class="code-box">${esc(((state.logsData && state.logsData.lines) || []).join("\n") || "暂无日志")}</pre>
       </div>`;
+    state.llmProvidersDirty = false;
+    const providerListEl = document.getElementById("providerConfigList");
+    if (providerListEl) {
+      const markDirty = () => { state.llmProvidersDirty = true; };
+      providerListEl.addEventListener("input", markDirty);
+      providerListEl.addEventListener("change", markDirty);
+    }
   }
 
   async function showLlmCallDetail(id) {
@@ -1879,9 +1980,19 @@
         max_tokens: parseInt((document.getElementById("setLlmMaxTokens") || {}).value, 10) || 32768,
       });
       toast("设置已保存");
-      await loadOverview();
-      await loadLlmPage();
-      renderLlmPage();
+      // 只局部刷新状态徽标与顶栏，不重绘上方模型列表，避免丢弃未保存的模型修改
+      try {
+        await loadOverview();
+        await loadLlmPage();
+      } catch (e) { /* 忽略刷新失败，不影响保存结果 */ }
+      const s = state.settings || {};
+      const cfg = s.settings || {};
+      const provs = s.all_provider_configs || [];
+      const hasAnyKey = provs.some((p) => p.has_key) || (s.providers || []).length > 0;
+      const label = !cfg.llm_enabled ? "大模型辅助未开启" : (hasAnyKey ? (s.status || "大模型已开启") : "未配置可用 API Key");
+      const cls = hasAnyKey && cfg.llm_enabled ? "badge-purple" : (cfg.llm_enabled ? "badge-warn" : "badge-ok");
+      const wrap = document.getElementById("llmStatusBadgeWrap");
+      if (wrap) wrap.innerHTML = badge(label, cls);
     } catch (err) { toast(err.message, "err"); }
   }
 
@@ -1919,6 +2030,7 @@
     const empty = list.querySelector(".empty-hint");
     if (empty) empty.remove();
     list.appendChild(row);
+    state.llmProvidersDirty = true;
     const first = row.querySelector(".provider-name");
     if (first) first.focus();
   }
@@ -1927,29 +2039,60 @@
     try {
       const payload = collectProviderConfigs();
       await apiJson("/api/llm/providers", "PUT", payload);
-      if (!silent) toast("模型与 API Key 已保存");
-      await loadOverview();
-      await loadLlmPage();
-      renderLlmPage();
-      return true;
     } catch (err) {
       toast(err.message, "err");
       return false;
     }
+    state.llmProvidersDirty = false;
+    if (!silent) toast("模型与 API Key 已保存");
+    // 刷新概览/缓存失败不影响已保存成功的事实；静默保存（测试前自动保存）绝不重绘页面吞掉用户输入
+    try {
+      await loadOverview();
+      await loadLlmPage();
+    } catch (e) { /* ignore refresh error */ }
+    if (!silent && !state.llmProvidersDirty) {
+      renderLlmPage();
+    }
+    return true;
   }
 
   async function clearProviderKey(key) {
     try {
       await apiJson("/api/llm/providers", "PUT", { clear_keys: [key] });
       toast("已清除该模型的 API Key");
-      await loadOverview();
-      await loadLlmPage();
-      renderLlmPage();
+      // 仅局部更新对应行的密钥状态，保留其他行尚未保存的修改
+      const safeKey = String(key || "").replace(/["\\]/g, "");
+      const row = document.querySelector(`[data-provider-row][data-key="${safeKey}"]`);
+      if (row) {
+        const headBadges = row.querySelectorAll(".provider-head .badge");
+        if (headBadges.length > 1) {
+          headBadges[1].className = "badge badge-warn";
+          headBadges[1].textContent = "未填密钥";
+        }
+        const keyInput = row.querySelector(".provider-api-key");
+        if (keyInput) {
+          keyInput.value = "";
+          keyInput.placeholder = "请输入 API Key";
+          const label = keyInput.closest(".field") && keyInput.closest(".field").querySelector("label");
+          if (label) label.textContent = "API Key （未配置，填写后即可调用）";
+        }
+        const clearBtn = row.querySelector('[data-action="provider-clear-key"]');
+        if (clearBtn) {
+          const wrapper = clearBtn.parentElement;
+          if (wrapper) wrapper.remove();
+          else clearBtn.remove();
+        }
+      }
+      if (state.settings && Array.isArray(state.settings.all_provider_configs)) {
+        const item = state.settings.all_provider_configs.find((p) => p.key === key);
+        if (item) item.has_key = false;
+      }
+      try { await loadOverview(); } catch (e) { /* ignore */ }
     } catch (err) { toast(err.message, "err"); }
   }
 
   async function resetLlmProviders() {
-    const ok = await confirmDialog("恢复默认云端模型", "将删除本机自定义模型清单，恢复内置的云端默认模型列表（已保存的 API Key 不会删除）。确定继续吗？", "恢复默认", false);
+    const ok = await confirmDialog("恢复默认云端模型", "将删除本机自定义模型清单，恢复内置的云端默认模型列表（已保存的 API Key 不会删除）；页面上尚未保存的模型修改也会一并重置。确定继续吗？", "恢复默认", false);
     if (!ok) return;
     try {
       await apiJson("/api/llm/providers", "PUT", { reset_providers: true });
@@ -1962,9 +2105,9 @@
 
   async function testLlm() {
     try {
-      // 如果用户在模型配置区填了新 API Key 但尚未点保存，测试连接前先自动保存，避免测到旧配置
+      // 如果用户在模型配置区填了新 API Key 或修改了 Base URL / 模型 ID / 推理强度但尚未点保存，测试连接前先自动保存，避免测到旧配置
       const pendingKey = Array.from(document.querySelectorAll("#providerConfigList .provider-api-key")).some((el) => el.value.trim());
-      if (pendingKey) {
+      if (pendingKey || state.llmProvidersDirty) {
         const saved = await saveLlmProviders(true);
         if (!saved) return;
       }
@@ -2078,6 +2221,7 @@
         const row = el.closest("[data-provider-row]");
         if (row) {
           row.remove();
+          state.llmProvidersDirty = true;
           const list = document.getElementById("providerConfigList");
           if (list && !list.querySelector("[data-provider-row]")) {
             list.innerHTML = '<div class="empty-hint">还没有模型配置，请点击下方“新增自定义模型”。</div>';

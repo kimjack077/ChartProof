@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 
 from chartproof_v8.deidentify import Deidentifier
@@ -171,3 +172,188 @@ def test_ai_live_hub_streaming_state_and_usage_numbers():
     assert snap["active"] == []
     assert snap["recent"][0]["status"] == "ok" and snap["recent"][0]["usage"]["total_tokens"] == 14
     assert AI_LIVE is not hub  # 模块级仓库独立存在，避免测试互相污染
+
+
+def test_deidentifier_bed_context_formats_and_structured_value():
+    s = Deidentifier(enabled=True, shift_dates=False).create_session(identities=[{"bed_no": "01"}])
+    raw = "床号：01 床号=01 床号 01 01床 床号01，心率101 01月 2026-01-01 101/70"
+    masked = s.mask(raw)
+    assert "心率101" in masked and "01月" in masked and "2026-01-01" in masked and "101/70" in masked
+    assert "【患者1床号】" in masked
+    assert s.restore(masked) == raw
+    assert s.restore(s.mask_bed_value("01")) == "01"
+
+    s_chan = Deidentifier(enabled=True, shift_dates=False).create_session(identities=[{"bed_no": "产01"}])
+    raw_chan = "产01 床号产01 床号=产01 床号：产01 床号 产01"
+    masked_chan = s_chan.mask(raw_chan)
+    assert "产01" not in masked_chan
+    assert s_chan.restore(masked_chan) == raw_chan
+    assert s_chan.restore(s_chan.mask_bed_value("产01")) == "产01"
+
+    s_digit = Deidentifier(enabled=True, shift_dates=False).create_session(identities=[{"bed_no": "8"}])
+    raw_digit = "床号：8 8床，体温38.5 心率118 第8页"
+    masked_digit = s_digit.mask(raw_digit)
+    assert "体温38.5" in masked_digit and "心率118" in masked_digit and "第8页" in masked_digit
+    assert s_digit.restore(masked_digit) == raw_digit
+
+    s_suffix = Deidentifier(enabled=True, shift_dates=False).create_session(identities=[{"bed_no": "12床"}])
+    m12 = s_suffix.mask("床号：12床")
+    assert "12床" not in m12 and s_suffix.restore(m12) == "床号：12床"
+    assert s_suffix.restore(s_suffix.mask_bed_value("12床")) == "12"
+
+
+def test_timeline_cross_year_and_admission_year_anchor():
+    from chartproof_v8.timeline import _infer_year_from_texts, _page_records
+
+    assert _infer_year_from_texts(["2027-99-99", "2027-99-99", "2026-01-01"]) == 2026
+
+    digest = build_case_digest(
+        [DocPacket(doc_code="DC", title="待产记录", pages=[(1, "2025-12-31 23:50 吸氧\n01-01 00:10 停止吸氧")])]
+    )
+    joined = digest.timeline_lines
+    idx_o2 = next(i for i, ln in enumerate(joined) if "吸氧" in ln)
+    idx_stop = next(i for i, ln in enumerate(joined) if "停止吸氧" in ln)
+    assert idx_o2 < idx_stop
+    assert "2025-12-31 23:50" in joined[idx_o2]
+    assert "2026-01-01 00:10" in joined[idx_stop]
+
+    ts_keys = [ts for ts, _ in _page_records("11-28 08:00 入院胎心140\n12-01 08:00 复查胎心138", default_year=2025)]
+    assert ts_keys == ["2025-11-28 08:00", "2025-12-01 08:00"]
+    digest2 = build_case_digest(
+        [DocPacket(doc_code="DC", title="待产记录", pages=[(1, "11-28 08:00 入院胎心140\n12-01 08:00 复查胎心138")])],
+        admission_date="2025-11-28",
+    )
+    assert any("2025-11-28 08:00" in ln for ln in digest2.timeline_lines)
+    assert any("2025-12-01 08:00" in ln for ln in digest2.timeline_lines)
+
+
+def test_same_type_document_matching_evidence_and_rule_ref():
+    from chartproof_v8.audit import _filter_rule_ref, _match_document, _parse_findings
+
+    docs = [
+        {"id": 101, "title": "护理记录甲", "doc_type": "HL", "page_count": 1},
+        {"id": 102, "title": "护理记录乙", "doc_type": "HL", "page_count": 1},
+    ]
+    assert _match_document("[HL] 护理记录乙", docs)["id"] == 102
+    assert _match_document("[HL] 护理记录甲", docs)["id"] == 101
+
+    same_title_docs = [
+        {"id": 101, "title": "护理记录单", "doc_type": "HL", "page_count": 1},
+        {"id": 102, "title": "护理记录单", "doc_type": "HL", "page_count": 1},
+    ]
+    masked_pages = {(101, 1): "甲文书独有证据胎心140", (102, 1): "乙文书独有证据血压110/98"}
+    answer = {
+        "findings": [
+            {"severity": "中", "category": "临床逻辑", "title": "乙文书问题", "document_title": "[HL] 护理记录单", "page": 1, "evidence": "乙文书独有证据血压110/98", "reason": "r"},
+            {"severity": "中", "category": "临床逻辑", "title": "跨归属伪造核验", "document_title": "HL#101", "page": 1, "evidence": "乙文书独有证据血压110/98", "reason": "r"},
+            {"severity": "低", "category": "其他", "title": "规则过滤", "document_title": "跨文书", "page": None, "evidence": "甲文书独有证据胎心140", "reason": "r", "rule_ref": "[QS-999]、QS-51、《护理分级》WS/T 431-2023"},
+        ]
+    }
+    session = Deidentifier(enabled=False).create_session()
+    parsed = _parse_findings(
+        json.dumps(answer, ensure_ascii=False),
+        docs=same_title_docs,
+        masked_digest="甲文书独有证据胎心140 乙文书独有证据血压110/98",
+        masked_pages=masked_pages,
+        session=session,
+        valid_rule_refs={"QS-51", "skill-HL"},
+    )
+    assert parsed[0]["document_id"] == 102 and parsed[0]["evidence_verified"] is True
+    assert parsed[1]["document_id"] == 101 and parsed[1]["evidence_verified"] is False
+    assert parsed[2]["rule_ref"] == "QS-51、《护理分级》WS/T 431-2023"
+    assert _filter_rule_ref("QS-999（虚构）", {"QS-51"}) == ""
+    assert _filter_rule_ref("skill-BZ v1", {"skill-BZ"}) == "skill-BZ"
+
+    digest = build_case_digest([
+        DocPacket("HL", "护理记录单", [(1, "床号：01 G2P1A0L1 2026-12-20 08:00 胎心140")], doc_id=101),
+        DocPacket("HL", "护理记录单", [(1, "床号：02 G3P1A0L1 2026-12-20 09:00 胎心145")], doc_id=102),
+    ])
+    assert digest.metrics["gpal_conflict"] is True
+    assert digest.metrics["bed_changes_by_doc"] == {}
+    assert digest.doc_page_texts[("HL#101", 1)] != digest.doc_page_texts[("HL#102", 1)]
+
+
+def test_kb_fts5_in_retrieve_kb_and_wildcard_and_sync(tmp_path, monkeypatch):
+    import sqlite3
+
+    from chartproof_v8 import kb_rag
+    from chartproof_v8.audit import retrieve_kb
+    from chartproof_v8.config import V8Paths
+    from chartproof_v8.store import V8Store
+
+    kb = KbRagService()
+    try:
+        assert kb._fts_ready is True
+        kb.upsert_chunks([
+            KbChunk(chunk_id="TW-SPEC", source_name="体温单", category="体温单", text="表格栏目逐项核对填写", doc_types=["TW"]),
+            KbChunk(chunk_id="GEN-WILD", source_name="通用", category="通用", text="表格栏目核对", doc_types=["*"]),
+        ])
+        hits = kb.retrieve(query_text="表格栏目逐项核对填写要求", doc_types=["*"], event_tags=[], top_k=2)
+        assert hits and hits[0].chunk_id == "TW-SPEC"
+
+        kb.upsert_chunks([
+            KbChunk(chunk_id="TW-SPEC", source_name="体温单", category="体温单", text="斑马消毒流程全新条款", doc_types=["TW"]),
+        ])
+        updated_hits = kb.retrieve(query_text="斑马消毒流程", doc_types=["*"], top_k=1)
+        assert updated_hits and "斑马消毒流程" in updated_hits[0].text
+
+        conn = sqlite3.connect(":memory:")
+        try:
+            kb_db = KbRagService(conn)
+            kb_db.upsert_chunks([
+                KbChunk(chunk_id="DB-1", source_name="测试", category="通用", text="初始条款内容", doc_types=["HL"]),
+            ])
+            kb_db.upsert_chunks([
+                KbChunk(chunk_id="DB-1", source_name="测试", category="通用", text="修订后的心电监护报警处理时限", doc_types=["HL"]),
+            ])
+            assert kb_db.retrieve(query_text="心电监护报警处理时限", doc_types=["HL"], top_k=1)[0].chunk_id == "DB-1"
+            conn.execute("UPDATE kb_chunk SET enabled = 0 WHERE chunk_id = 'DB-1'")
+            conn.commit()
+            kb_db2 = KbRagService(conn)
+            try:
+                assert kb_db2.retrieve(query_text="心电监护报警处理时限", doc_types=["HL"], top_k=5) == []
+            finally:
+                kb_db2.close()
+            kb_db.close()
+        finally:
+            conn.close()  # 外部 conn 由测试自己关闭，不受 kb.close() 影响
+    finally:
+        kb.close()
+
+    # 验证业务入口 retrieve_kb() 实际执行了内存 FTS5 MATCH 查询
+    fts_sql: list[str] = []
+    real_cls = kb_rag.KbRagService
+
+    class _FtsConnSpy:
+        def __init__(self, real):
+            self._real = real
+
+        def execute(self, sql, *args, **kwargs):
+            fts_sql.append(str(sql))
+            return self._real.execute(sql, *args, **kwargs)
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    class _SpyKb(real_cls):
+        def __init__(self, conn=None):
+            super().__init__(conn)
+            if self._fts_conn is not None:
+                self._fts_conn = _FtsConnSpy(self._fts_conn)
+
+    monkeypatch.setattr(kb_rag, "KbRagService", _SpyKb)
+    store = V8Store(V8Paths(data_dir=tmp_path / "kbstore"))
+    try:
+        monkeypatch.setattr(
+            store.knowledge,
+            "list",
+            lambda enabled_only=True: [
+                {"id": "KB-T1", "title": "执行时限", "category": "通用", "body": "护士执行医嘱后应立即记录具体时分", "doc_types": ["HL"], "version": 1},
+                {"id": "KB-T2", "title": "无关条款", "category": "通用", "body": "膳食营养搭配参考建议", "doc_types": ["*"], "version": 1},
+            ],
+        )
+        hits = retrieve_kb(store, "执行医嘱具体时分核对", ["*"], [], top_k=2)
+        assert hits and hits[0].chunk_id == "KB-T1"
+        assert any("kb_token_fts" in sql and "MATCH" in sql for sql in fts_sql)
+    finally:
+        store.close()

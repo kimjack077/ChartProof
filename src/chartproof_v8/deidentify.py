@@ -33,6 +33,12 @@ class MaskSession:
     _counters: dict[str, int] = field(default_factory=dict)
     # 姓名逐字间允许空白的变体（HIS 打印文本常见“唐 晓 岚”）
     _spaced_patterns: list[tuple[re.Pattern[str], str]] = field(default_factory=list)
+    # 上下文脱敏规则（如纯数字床号仅在“床号”或“XX床”语境下替换，避免误伤日期与生命体征）
+    _context_patterns: list[tuple[re.Pattern[str], Any]] = field(default_factory=list)
+    _bed_tokens_by_base: dict[str, str] = field(default_factory=dict)
+    # 同一相对日期出现多种写法时，记录 (delta, raw) -> token，还原时保持原格式
+    _date_raw_to_token: dict[tuple[int, str], str] = field(default_factory=dict)
+    _date_delta_counts: dict[int, int] = field(default_factory=dict)
     changed: bool = False
 
     def _register(self, raw: str, category: str) -> str:
@@ -58,12 +64,19 @@ class MaskSession:
             self.base_date = cur
         delta = (cur - self.base_date).days
         raw = match.group(0)
-        # 使用带括号的独立占位符，避免还原时把“维生素D3”等医学写法误当作日期 D3
-        label = f"【D{delta}】"
+        key = (delta, raw)
+        existing_label = self._date_raw_to_token.get(key)
+        if existing_label:
+            self.changed = True
+            return existing_label
+        variant_idx = self._date_delta_counts.get(delta, 0) + 1
+        self._date_delta_counts[delta] = variant_idx
+        # 同一天首次出现的写法用【D{delta}】，不同写法用【D{delta}_{n}】，还原时精确保留原文格式（利于证据高亮）
+        label = f"【D{delta}】" if variant_idx == 1 else f"【D{delta}_{variant_idx}】"
+        self._date_raw_to_token[key] = label
         self.forward.setdefault(raw, label)
-        # 按 (原始写法, 占位符) 双向映射，还原时保留原始日期写法（如 2026年11月29日）
-        if label not in self.reverse:
-            self.reverse[label] = raw
+        self.reverse[label] = raw
+        if variant_idx == 1:
             self._counters["日期"] = self._counters.get("日期", 0) + 1
         self.changed = True
         return label
@@ -86,6 +99,10 @@ class MaskSession:
                 if raw != token:
                     out = out.replace(raw, token)
 
+        # 1.5 上下文脱敏（如短数字床号，仅在“床号：XX”或“XX床”语境下脱敏）
+        for pattern, repl in self._context_patterns:
+            out = pattern.sub(repl, out)
+
         # 2. 身份证号与手机号一律遮蔽
         out = _ID_CARD_RE.sub(lambda m: self._register(m.group(0), "身份证号"), out)
         out = _PHONE_RE.sub(lambda m: self._register(m.group(0), "手机号"), out)
@@ -106,6 +123,15 @@ class MaskSession:
             if current and not re.search(r"\s", current) and re.sub(r"\s+", "", current) == re.sub(r"\s+", "", raw_text):
                 self.reverse[token] = raw_text
         return token
+
+    def mask_bed_value(self, value: Any) -> str:
+        """脱敏结构化病例表头中的裸床号（不带“床号：”上下文）。"""
+        raw = str(value or "").strip()
+        if not self.enabled or not raw:
+            return raw
+        base = raw[:-1].strip() if raw.endswith("床") else raw
+        token = self._bed_tokens_by_base.get(base) or self._bed_tokens_by_base.get(raw)
+        return token if token is not None else raw
 
     def restore(self, text: str) -> str:
         """把占位符/日期占位符还原为真实文本（用于本机展示给质控人员）。"""
@@ -172,6 +198,31 @@ class Deidentifier:
                 ("bed_no", f"患者{idx}床号"),
             ):
                 val = str(ident.get(field_name) or "").strip()
+                # 床号常为短数字（如 01、02、12），全局子串替换会误伤日期与生命体征：
+                # 带文字前缀的床号（产01/待09 等）保留完整实体脱敏；纯数字床号仅按语境脱敏。
+                if field_name == "bed_no":
+                    if not val:
+                        continue
+                    base = val[:-1].strip() if val.endswith("床") else val
+                    if not base:
+                        continue
+                    token = f"【{label}】"
+                    session.reverse[token] = base
+                    session._bed_tokens_by_base[base] = token
+                    session._counters["患者床号"] = max(session._counters.get("患者床号", 0), idx)
+                    esc_base = re.escape(base)
+                    if not base.isdigit() and len(base) >= 2:
+                        session.forward[base] = token
+                    else:
+                        label_pat = re.compile(rf"(床\s*号\s*[:：=]?\s*)({esc_base})(\s*床)?(?![0-9A-Za-z])")
+                        session._context_patterns.append(
+                            (label_pat, lambda m, tok=token: f"{m.group(1)}{tok}{m.group(3) or ''}")
+                        )
+                        suffix_pat = re.compile(rf"(?<![0-9A-Za-z]){esc_base}(\s*床)(?![0-9A-Za-z])")
+                        session._context_patterns.append(
+                            (suffix_pat, lambda m, tok=token: f"{tok}{m.group(1)}")
+                        )
+                    continue
                 if not val or len(val) < 2:
                     continue
                 token = f"【{label}】"
@@ -188,7 +239,7 @@ class Deidentifier:
                 if "住院号" in label:
                     session.forward[f"{val}_1"] = f"【{label}】_1"
                     session.reverse[f"【{label}】_1"] = f"{val}_1"
-                category = "患者姓名" if "姓名" in label else ("患者住院号" if "住院号" in label else "患者床号")
+                category = "患者姓名" if "姓名" in label else "患者住院号"
                 session._counters[category] = max(session._counters.get(category, 0), idx)
 
         # 登记医护人员姓名

@@ -26,7 +26,8 @@ _LEAD_TIME_RE = re.compile(r"^\s*(\d{1,2})[:：](\d{2})(?!\d)")
 # 日期列被窄列拆成两行的 HIS 版面：'2026.1' + '1.28' → 2026-11-28
 _SPLIT_DATE_HEAD_RE = re.compile(r"^\s*(20\d{2})\.(\d)\s*$")
 _SPLIT_DATE_TAIL_RE = re.compile(r"^\s*(\d)\.(\d{1,2})\s*$")
-_DOC_TAG_RE = re.compile(r"\|\s*([A-Za-z0-9_]+)\s*P\d+\]")
+_DOC_TAG_RE = re.compile(r"\|\s*([A-Za-z0-9_#]+)\s*P\d+\]")
+_FULL_DATE_ANY_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)")
 _HEADER_NOISE = (
     "姓名：", "姓名:", "年龄:", "胎次:", "孕次:", "产次:", "预产期:", "病案号", "住院号:", "山东大学",
     "时间 血压", "日期 时间", "先露", "位置 韧度", "第1页", "第2页", "第3页",
@@ -60,6 +61,7 @@ class DocPacket:
     doc_code: str
     title: str
     pages: list[tuple[int, str]]  # [(page_no, text), ...]
+    doc_id: int | str | None = None
 
 
 @dataclass
@@ -293,7 +295,86 @@ def _markdown_tables(page_text: str) -> list[tuple[list[str], list[list[str]]]]:
     return tables
 
 
-def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: int = 2026) -> str:
+def _default_year() -> int:
+    return date_cls.today().year
+
+
+def _infer_year_from_texts(texts: list[str], fallback: int | None = None) -> int:
+    """统计真实合法的完整日期年份（过滤 99 月等伪日期），用于兜底锚点。"""
+    counts: Counter[int] = Counter()
+    for t in texts:
+        for m in _FULL_DATE_ANY_RE.finditer(str(t or "")):
+            y, mo, d = int(m.group(1)), int(m.group(2)), int(m.group(3))
+            if _valid_date(y, mo, d):
+                counts[y] += 1
+    if counts:
+        return counts.most_common(1)[0][0]
+    return int(fallback) if fallback else _default_year()
+
+
+def _resolve_yearless_years(
+    items: list[tuple[int, int, int]],
+    full_marks: list[tuple[int, tuple[int, int, int]]],
+    anchor_year: int,
+) -> dict[int, int]:
+    """为无年份 (月, 日) 记录按相邻完整日期与前后顺序推断年份，支持跨年/跨月回绕。"""
+    full_by_pos = {pos: d for pos, d in full_marks}
+    items_by_pos: dict[int, list[tuple[int, int]]] = {}
+    for pos, mo, d in items:
+        items_by_pos.setdefault(pos, []).append((mo, d))
+    positions = sorted(set(full_by_pos) | set(items_by_pos))
+    full_positions = sorted(full_by_pos)
+    prev_date: tuple[int, int, int] | None = None
+    result: dict[int, int] = {}
+    for pos in positions:
+        if pos in full_by_pos and pos not in items_by_pos:
+            prev_date = full_by_pos[pos]
+            continue
+        next_dates = [full_by_pos[p] for p in full_positions if p > pos]
+        next_date = next_dates[0] if next_dates else None
+        for mo, d in items_by_pos.get(pos, []):
+            cand_years = {int(anchor_year) + off for off in range(-2, 3)}
+            if prev_date is not None:
+                cand_years.update((prev_date[0] - 1, prev_date[0], prev_date[0] + 1))
+            if next_date is not None:
+                cand_years.update((next_date[0] - 1, next_date[0], next_date[0] + 1))
+            best_date: tuple[int, int, int] | None = None
+            best_key: tuple[float, ...] | None = None
+            for y in cand_years:
+                yd = _valid_date(y, mo, d)
+                if not yd:
+                    continue
+                cd = date_cls(*yd)
+                if prev_date is not None and next_date is not None:
+                    lo = date_cls(*prev_date).toordinal()
+                    hi = date_cls(*next_date).toordinal()
+                    co = cd.toordinal()
+                    if lo <= co <= hi:
+                        key = (0.0, float(max(0, co - lo)), float(abs(y - anchor_year)))
+                    else:
+                        outside = max(lo - co, co - hi, 0)
+                        key = (1.0, float(outside), float(abs(y - anchor_year)))
+                elif prev_date is not None:
+                    delta = (cd - date_cls(*prev_date)).days
+                    key = (0.0, float(abs(delta)) + (0.0 if delta >= 0 else 0.5), float(abs(y - anchor_year)))
+                elif next_date is not None:
+                    delta = (cd - date_cls(*next_date)).days
+                    key = (0.0, float(abs(delta)) + (0.0 if delta <= 0 else 0.5), float(abs(y - anchor_year)))
+                else:
+                    key = (0.0, float(abs(y - anchor_year)), float(y))
+                if best_key is None or key < best_key:
+                    best_key = key
+                    best_date = yd
+            if best_date is not None:
+                result[pos] = best_date[0]
+                prev_date = best_date
+        if pos in full_by_pos:
+            prev_date = full_by_pos[pos]
+    return result
+
+
+def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: int | None = None) -> str:
+    default_year = int(default_year) if default_year else _default_year()
     def cell(idx: int) -> str:
         return row[idx].strip() if idx < len(row) else ""
 
@@ -329,14 +410,32 @@ def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: in
     return ""
 
 
-def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], default_year: int = 2026) -> list[str]:
+def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], default_year: int | None = None) -> list[str]:
     """把 Markdown 表格的每行还原为“时间戳 + 列名=值”，避免只有数值而丢失列名。"""
     date_idx = next((i for i, h in enumerate(headers) if "日期" in h), None)
     time_idx = next((i for i, h in enumerate(headers) if "时间" in h and "日期" not in h), None)
     skip_idx = {i for i in (date_idx, time_idx) if i is not None}
+    base_year = int(default_year) if default_year else _default_year()
+    full_marks: list[tuple[int, tuple[int, int, int]]] = []
+    yearless_items: list[tuple[int, int, int]] = []
+    if date_idx is not None:
+        for r_idx, row in enumerate(rows):
+            date_cell = re.sub(r"\s+", "", row[date_idx] if r_idx < len(rows) and date_idx < len(row) else "")
+            if not date_cell:
+                continue
+            fm = _FULL_DATE_ANY_RE.search(date_cell)
+            if fm:
+                yd = _valid_date(int(fm.group(1)), int(fm.group(2)), int(fm.group(3)))
+                if yd:
+                    full_marks.append((r_idx, yd))
+                continue
+            ym = re.search(r"(?<!\d)(\d{1,2})[-/.](\d{1,2})(?!\d)", date_cell)
+            if ym:
+                yearless_items.append((r_idx, int(ym.group(1)), int(ym.group(2))))
+    row_years = _resolve_yearless_years(yearless_items, full_marks, base_year)
     out: list[str] = []
-    for row in rows:
-        ts = _markdown_row_timestamp(headers, row, default_year)
+    for row_idx, row in enumerate(rows):
+        ts = _markdown_row_timestamp(headers, row, row_years.get(row_idx, base_year))
         if not ts:
             continue
         parts: list[str] = []
@@ -396,7 +495,7 @@ def _clip_markdown_table(entry: tuple[str, str, int, str], max_chars: int) -> st
     return "\n".join(kept)
 
 
-def _page_records(page_text: str, default_year: int = 2026) -> list[tuple[str, str]]:
+def _page_records(page_text: str, default_year: int | None = None) -> list[tuple[str, str]]:
     """把页面文本还原为 (时间戳, 记录正文)；Markdown 表格行按列名还原为“列名=值”。"""
     tables = _markdown_tables(page_text or "")
     if not tables:
@@ -412,8 +511,9 @@ def _page_records(page_text: str, default_year: int = 2026) -> list[tuple[str, s
     return records
 
 
-def _parse_plain_page_records(page_text: str, default_year: int = 2026) -> list[tuple[str, str]]:
+def _parse_plain_page_records(page_text: str, default_year: int | None = None) -> list[tuple[str, str]]:
     """把纯文本 PDF 文本还原为 (时间戳, 记录正文) 列表，兼容 HIS 表格按列拆行/日期列折行的版面。"""
+    default_year = int(default_year) if default_year else _default_year()
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in (page_text or "").splitlines() if ln.strip()]
     if not lines:
         return []
@@ -435,14 +535,29 @@ def _parse_plain_page_records(page_text: str, default_year: int = 2026) -> list[
                     skip.add(j)
                 break
 
-    # 默认日期：本页第一个完整日期，减少缺日期页的丢失
+    # 默认日期：本页第一个完整日期，减少缺日期页的丢失；无年份日期按相邻完整日期顺序解析（支持跨年）
     current_date: tuple[int, int, int] | None = None
-    for ln in lines:
-        m0 = _TS_FULL_RE.search(ln)
-        if m0:
-            current_date = _valid_date(int(m0.group(1)), int(m0.group(2)), int(m0.group(3)))
-            if current_date:
-                break
+    full_marks: list[tuple[int, tuple[int, int, int]]] = []
+    for i, ln in enumerate(lines):
+        md_full = None
+        if i in resolved:
+            md_full = resolved[i]
+        else:
+            m0 = _FULL_DATE_ANY_RE.search(ln)
+            if m0:
+                md_full = _valid_date(int(m0.group(1)), int(m0.group(2)), int(m0.group(3)))
+        if md_full:
+            full_marks.append((i, md_full))
+            if current_date is None:
+                current_date = md_full
+    yearless_items: list[tuple[int, int, int]] = []
+    for i, ln in enumerate(lines):
+        if _FULL_DATE_ANY_RE.search(ln):
+            continue
+        ym = _LEAD_MD_DT_RE.match(ln) or _LEAD_MD_ONLY_RE.match(ln) or _TS_MD_RE.search(ln)
+        if ym:
+            yearless_items.append((i, int(ym.group(1)), int(ym.group(2))))
+    line_years = _resolve_yearless_years(yearless_items, full_marks, default_year)
 
     records: list[tuple[str, str]] = []
     pending: list[str] = []
@@ -492,14 +607,14 @@ def _parse_plain_page_records(page_text: str, default_year: int = 2026) -> list[
             continue
         mmd = _LEAD_MD_DT_RE.match(ln)
         if mmd:
-            md = _valid_date(default_year, int(mmd.group(1)), int(mmd.group(2)))
+            md = _valid_date(line_years.get(i, default_year), int(mmd.group(1)), int(mmd.group(2)))
             if md:
                 current_date = md
                 start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(mmd.group(3)):02d}:{int(mmd.group(4)):02d}", ln[mmd.end():].strip())
                 continue
         mdo = _LEAD_MD_ONLY_RE.match(ln)
         if mdo:
-            md = _valid_date(default_year, int(mdo.group(1)), int(mdo.group(2)))
+            md = _valid_date(line_years.get(i, default_year), int(mdo.group(1)), int(mdo.group(2)))
             if md:
                 current_date = md
                 if current_ts:
@@ -523,7 +638,7 @@ def _parse_plain_page_records(page_text: str, default_year: int = 2026) -> list[
         mmd2 = _TS_MD_RE.search(ln)
         if mmd2:
             mo, d, hh, mm = mmd2.groups()
-            md = _valid_date(default_year, int(mo), int(d))
+            md = _valid_date(line_years.get(i, default_year), int(mo), int(d))
             if md:
                 current_date = md
                 start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}", ln)
@@ -567,9 +682,10 @@ def _balanced_timeline(lines: list[str], max_lines: int) -> list[str]:
     return [lines[i] for i in sorted(selected)]
 
 
-def _parse_timeline_events(doc_code: str, page_no: int, text: str, default_year: str = "2026") -> list[tuple[str, str]]:
+def _parse_timeline_events(doc_code: str, page_no: int, text: str, default_year: int | str | None = None) -> list[tuple[str, str]]:
+    resolved_year = int(default_year) if default_year else _default_year()
     events: list[tuple[str, str]] = []
-    for ts_key, body in _page_records(text, default_year=int(default_year)):
+    for ts_key, body in _page_records(text, default_year=resolved_year):
         # 仅保留含临床观察、用药、事件或异常指标的行，避免把空白常规行塞爆上下文
         is_key = any(
             kw in body
@@ -585,7 +701,7 @@ def _parse_timeline_events(doc_code: str, page_no: int, text: str, default_year:
     return events
 
 
-def build_case_digest(docs: list[DocPacket]) -> CaseDigest:
+def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) -> CaseDigest:
     """将同一患者的全部文书拼装为 CaseDigest（表头对比 + 时间线 + 确定性指标）。"""
     header_rows: list[str] = []
     all_events: list[tuple[str, str]] = []
@@ -604,41 +720,58 @@ def build_case_digest(docs: list[DocPacket]) -> CaseDigest:
     bed_values_by_doc: dict[str, set[str]] = {}
     gpal_values_by_doc: dict[str, str] = {}
     seen_doc_ts: dict[tuple[str, str], int] = {}
+    anchor_year: int | None = None
+    adm_m = re.match(r"^\s*((?:19|20)\d{2})", str(admission_date or ""))
+    if adm_m:
+        anchor_year = int(adm_m.group(1))
+    case_default_year = anchor_year or _infer_year_from_texts([text for d in docs for _, text in d.pages])
 
-    for doc in docs:
+    code_counts = Counter(d.doc_code for d in docs if d.pages)
+    base_labels: dict[int, str] = {}
+    for idx, d in enumerate(docs):
+        base_labels[idx] = d.doc_code if code_counts[d.doc_code] == 1 else f"{d.doc_code}({d.title})"
+    label_counts = Counter(base_labels.values())
+
+    for doc_idx, doc in enumerate(docs):
         if not doc.pages:
             continue
+        unique_tag = str(doc.doc_id) if doc.doc_id is not None else str(doc_idx)
+        doc_key = f"{doc.doc_code}#{unique_tag}"
+        # line_code 保持单份代码文书原样；同代码多份文书追加 #doc_id/序号，在摘要与标题匹配中均可区分
+        line_code = doc.doc_code if code_counts[doc.doc_code] == 1 else f"{doc.doc_code}#{unique_tag}"
+        base_label = base_labels[doc_idx]
+        doc_label = f"{base_label}#{unique_tag}" if label_counts[base_label] > 1 else base_label
         # 表头摘要
         first_page_text = doc.pages[0][1]
         h = _extract_header_fields(doc.doc_code, doc.title, first_page_text)
         row_parts = [f"{k}={v}" for k, v in h.items() if k not in ("doc_code", "title")]
         header_rows.append(
-            f"- [{doc.doc_code}] {doc.title}（{len(doc.pages)}页）："
+            f"- [{line_code}] {doc.title}（{len(doc.pages)}页）："
             + ("；".join(row_parts) if row_parts else "自动表头摘要未提取到字段（不代表文书缺少这些信息，请以文书原文为准）")
         )
         if "GPAL" in h:
-            gpal_values_by_doc[doc.doc_code] = h["GPAL"]
+            gpal_values_by_doc[doc_label] = h["GPAL"]
 
         # 分娩记录关键时间锚点注入时间线
         for label in ("宫缩规律时间", "破膜时间", "宫口开全时间", "胎儿娩出时间", "胎盘娩出时间"):
             if label in h:
-                all_events.append((h[label], f"[{h[label]} | {doc.doc_code} P1] 事件={label}"))
+                all_events.append((h[label], f"[{h[label]} | {line_code} P1] 事件={label}"))
 
         full_doc_text_parts: list[str] = []
         for page_no, page_text in doc.pages:
-            doc_page_texts[(doc.doc_code, page_no)] = page_text
+            doc_page_texts[(line_code, int(page_no))] = page_text
             full_doc_text_parts.append(page_text)
             # 整页 Markdown 原文（含表格上下的页眉字段、备注、诊断等页面文字）都要交给模型核对，
             # 只放表格块会让“出生时间/羊水情况/复苏方法”等非表格字段在摘要包中丢失。
             if str(page_text or "").strip():
-                markdown_tables.append((doc.doc_code, doc.title, int(page_no), str(page_text).strip()))
+                markdown_tables.append((line_code, doc.title, int(page_no), str(page_text).strip()))
 
             # 床号跨页变化检查
             for bm in _BED_RE.findall(page_text):
-                bed_values_by_doc.setdefault(doc.doc_code, set()).add(bm)
+                bed_values_by_doc.setdefault(doc_label, set()).add(bm)
 
             # 时间线事件抽取
-            all_events.extend(_parse_timeline_events(doc.doc_code, page_no, page_text))
+            all_events.extend(_parse_timeline_events(line_code, page_no, page_text, default_year=case_default_year))
 
             # 统计错别字 / 不规范缩写
             for bad in _TYPO_MAP:
@@ -650,15 +783,15 @@ def build_case_digest(docs: list[DocPacket]) -> CaseDigest:
             for sbp_s, dbp_s in _BP_RE.findall(page_text):
                 sbp, dbp = int(sbp_s), int(dbp_s)
                 if 70 <= sbp <= 260 and 30 <= dbp <= 160 and (sbp - dbp) < 20:
-                    narrow_bp_events.append(f"{doc.doc_code} P{page_no}: {sbp}/{dbp} (脉压={sbp-dbp})")
+                    narrow_bp_events.append(f"{line_code} P{page_no}: {sbp}/{dbp} (脉压={sbp-dbp})")
 
             # 重复时间戳检测（生命体征记录单等）
             for m in _TS_FULL_RE.finditer(page_text):
                 ts = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d} {int(m.group(4)):02d}:{int(m.group(5)):02d}"
-                key = (doc.doc_code, ts)
+                key = (doc_key, ts)
                 seen_doc_ts[key] = seen_doc_ts.get(key, 0) + 1
                 if seen_doc_ts[key] == 2:
-                    dup_ts_rows.append(f"{doc.doc_code}: {ts}")
+                    dup_ts_rows.append(f"{doc_label}: {ts}")
 
         full_text = "\n".join(full_doc_text_parts)
         if doc.doc_code == "BZ":

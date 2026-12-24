@@ -110,8 +110,9 @@ class AiLiveHub:
             item["usage"] = extract_usage_numbers(usage) if usage is not None else None
             item["error"] = error or item.get("error") or ""
             if text is not None:
-                item["text"] = text[:20000]
-            item["text"] = item["text"][:4000]
+                item["text"] = text[:4000]
+            else:
+                item["text"] = item["text"][:4000]
             self._seq += 1
             item["seq"] = self._seq
             self._recent.appendleft(item)

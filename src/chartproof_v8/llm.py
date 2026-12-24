@@ -10,12 +10,11 @@ import urllib.parse
 import urllib.request
 from typing import Any
 
-from .live import AiLiveHub, extract_usage_numbers
-from .util import now_iso
-
 from .config import V8Paths, build_providers, load_settings, save_settings
+from .live import AiLiveHub, extract_usage_numbers
 from .log import log_error, log_info, log_warning
 from .store import V8Store
+from .util import now_iso
 
 LIVE = AiLiveHub()
 
@@ -54,6 +53,26 @@ def _is_retryable_error(message: str) -> bool:
 def _raise_if_cancelled(cancel_event: Any) -> None:
     if cancel_event is not None and cancel_event.is_set():
         raise LlmCancelled("审核已取消")
+
+
+_STREAM_UNSUPPORTED_PATTERNS = (
+    re.compile(r"\bstream(?:ing)?\b.{0,40}?(?:must\s+be\s+false|not\s+support|unsupported|not\s+allowed|is\s+disabled|\bdisabled\b|not\s+available|unavailable|only\s+non[- ]?stream)"),
+    re.compile(r"(?:not\s+support|do\s+not\s+support|does\s+not\s+support|unsupported|only\s+support\s+non[- ]?stream).{0,40}?\bstream(?:ing)?\b"),
+    re.compile(r"(?:unknown|invalid|extra|unrecognized)[^\n。]{0,30}?\bstream\b"),
+)
+_STREAM_UNSUPPORTED_CN = ("不支持", "未开启", "未启用", "已禁用", "被禁用", "不可用", "必须关闭", "只能为非流式", "仅支持非流式", "必须为 false", "须为 false")
+
+
+def _is_stream_unsupported_message(message: str) -> bool:
+    """严格识别“接口不支持 stream 参数”的 400 报错，避免把流式内部异常（如 Assertion）误判为非流式降级。"""
+    compact = re.sub(r"\s+", " ", str(message or "").lower())
+    if not compact:
+        return False
+    if any(p.search(compact) for p in _STREAM_UNSUPPORTED_PATTERNS):
+        return True
+    if ("stream" in compact or "流式" in compact) and any(k in compact for k in _STREAM_UNSUPPORTED_CN):
+        return True
+    return False
 
 
 def _open_url(request: urllib.request.Request, timeout: float) -> Any:
@@ -247,43 +266,79 @@ class LlmClient:
         if provider.get("api_key"):
             headers["Authorization"] = f"Bearer {provider['api_key']}"
         stream_payload = {**base_payload, "stream": True, "stream_options": {"include_usage": True}}
-        try:
-            return self._read_stream(url, stream_payload, headers, timeout, on_delta, provider, max_tokens, cancel_event)
-        except LlmError as exc:
-            if isinstance(exc, LlmCancelled):
-                raise
-            msg = str(exc)
-            if "reasoning_effort" in stream_payload and "400" in msg and "reasoning_effort" in msg.lower():
-                _raise_if_cancelled(cancel_event)
-                stream_payload.pop("reasoning_effort", None)
-                base_payload.pop("reasoning_effort", None)
-                if on_reset:
-                    on_reset()
+
+        def _read_non_stream(payload: dict[str, Any], cause: LlmError) -> tuple[str, dict[str, Any]]:
+            non_stream_payload = {k: v for k, v in payload.items() if k not in ("stream", "stream_options")}
+            body = self._post_json(url, non_stream_payload, headers, timeout)
+            choices = body.get("choices") or []
+            if not choices:
+                raise LlmError("返回里没有回答内容") from cause
+            choice = choices[0]
+            text = str((choice.get("message") or {}).get("content") or "").strip()
+            self._validate_text(text, choice.get("finish_reason"), provider["model"], max_tokens)
+            if text:
+                try:
+                    on_delta(text)
+                except Exception:  # noqa: BLE001
+                    pass
+            return text, {"usage": body.get("usage") or {}, "finish_reason": choice.get("finish_reason")}
+
+        removed_effort = "reasoning_effort" not in stream_payload
+        removed_stream_options = "stream_options" not in stream_payload
+        tried_non_stream = False
+
+        # 状态机循环：reasoning_effort、stream_options 与流式开关的不兼容可依次叠加降级，最多 6 次避免死循环
+        for _attempt in range(6):
+            _raise_if_cancelled(cancel_event)
+            try:
                 return self._read_stream(url, stream_payload, headers, timeout, on_delta, provider, max_tokens, cancel_event)
-            if "400" in msg and "stream_options" in msg.lower():
-                _raise_if_cancelled(cancel_event)
-                stream_payload = {k: v for k, v in stream_payload.items() if k != "stream_options"}
-                if on_reset:
-                    on_reset()
-                return self._read_stream(url, stream_payload, headers, timeout, on_delta, provider, max_tokens, cancel_event)
-            if "400" in msg and "stream" in msg.lower():
-                _raise_if_cancelled(cancel_event)
-                if on_reset:
-                    on_reset()
-                body = self._post_json(url, base_payload, headers, timeout)
-                choices = body.get("choices") or []
-                if not choices:
-                    raise LlmError("返回里没有回答内容")
-                choice = choices[0]
-                text = str((choice.get("message") or {}).get("content") or "").strip()
-                self._validate_text(text, choice.get("finish_reason"), provider["model"], max_tokens)
-                if text:
+            except LlmError as exc:
+                if isinstance(exc, LlmCancelled):
+                    raise
+                msg = str(exc)
+                msg_low = msg.lower()
+                if "400" not in msg:
+                    raise
+
+                if not removed_effort and "reasoning_effort" in stream_payload:
+                    effort_mentioned = "reasoning_effort" in msg_low or ("reasoning" in msg_low and "effort" in msg_low)
+                    effort_rejected = any(k in msg_low for k in ("not support", "unsupported", "不支持", "invalid", "unknown", "unrecognized", "extra", "not allowed", "must be"))
+                    if effort_mentioned and effort_rejected:
+                        _raise_if_cancelled(cancel_event)
+                        stream_payload.pop("reasoning_effort", None)
+                        base_payload.pop("reasoning_effort", None)
+                        removed_effort = True
+                        if on_reset:
+                            on_reset()
+                        continue
+
+                if not removed_stream_options and "stream_options" in stream_payload:
+                    opts_mentioned = "stream_options" in msg_low or "stream options" in msg_low
+                    opts_rejected = any(k in msg_low for k in ("not support", "unsupported", "不支持", "invalid", "unknown", "unrecognized", "extra", "not allowed", "parameter", "field"))
+                    if opts_mentioned and opts_rejected:
+                        _raise_if_cancelled(cancel_event)
+                        stream_payload = {k: v for k, v in stream_payload.items() if k != "stream_options"}
+                        removed_stream_options = True
+                        if on_reset:
+                            on_reset()
+                        continue
+
+                if not tried_non_stream and _is_stream_unsupported_message(msg):
+                    _raise_if_cancelled(cancel_event)
+                    tried_non_stream = True
+                    if on_reset:
+                        on_reset()
+                    non_stream_base = dict(base_payload)
                     try:
-                        on_delta(text)
-                    except Exception:  # noqa: BLE001
-                        pass
-                return text, {"usage": body.get("usage") or {}, "finish_reason": choice.get("finish_reason")}
-            raise
+                        return _read_non_stream(non_stream_base, exc)
+                    except LlmError as non_stream_exc:
+                        ns_msg = str(non_stream_exc).lower()
+                        if "reasoning_effort" in non_stream_base and "reasoning_effort" in ns_msg and "400" in ns_msg:
+                            non_stream_base.pop("reasoning_effort", None)
+                            return _read_non_stream(non_stream_base, non_stream_exc)
+                        raise
+                raise
+        raise LlmError("模型接口参数兼容性降级次数超限")
 
     # ------------------------------------------------------------------ 对外调用
     def complete(
@@ -333,8 +388,8 @@ class LlmClient:
                             except Exception:  # noqa: BLE001
                                 pass
 
-                    def reset_emit() -> None:
-                        LIVE.provider(call_id, provider["name"], provider["model"], reset_text=True)
+                    def reset_emit(p: dict[str, Any] = provider) -> None:
+                        LIVE.provider(call_id, p["name"], p["model"], reset_text=True)
 
                     try:
                         text, usage = self._post_messages(
