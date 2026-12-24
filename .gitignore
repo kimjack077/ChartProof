@@ -19,12 +19,6 @@ data/
 文档/
 .screenshots/
 
-# 打包产物
-build/
-dist/
-packaging/output/
-
-# 本机配置与密钥（真实接口密钥不得入库；模板见 llm_defaults.example.json）
-src/chartproof/llm_defaults.json
+# 本机配置与密钥（真实接口密钥不得入库）
 selftest*.json
 *.log

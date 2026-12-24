@@ -5,7 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ChartProof V8 · 护理文书智能审核</title>
   <link rel="icon" href="/assets/logo.png">
-  <link rel="stylesheet" href="/static/app.css?v=8l">
+  <link rel="stylesheet" href="/static/app.css?v=8m">
 </head>
 <body>
   <header class="topbar">
@@ -43,13 +43,13 @@
   <div id="modalRoot"></div>
   <div id="busy" class="busy hidden">
     <div class="busy-card">
-      <div class="busy-main"><div class="spinner"></div><div id="busyText">处理中…</div></div>
+      <div class="busy-main"><div class="spinner"></div><div id="busyText" style="flex:1;">处理中…</div><button id="busyCancel" class="btn btn-sm hidden" type="button">取消审核</button></div>
       <div id="aiLiveBox" class="ai-live hidden">
         <div id="aiLiveMeta" class="ai-live-meta"></div>
         <pre id="aiLiveText" class="ai-live-text"></pre>
       </div>
     </div>
   </div>
-  <script src="/static/app.js?v=8l"></script>
+  <script src="/static/app.js?v=8m"></script>
 </body>
 </html>

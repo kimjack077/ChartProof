@@ -6,7 +6,8 @@
       "key": "primary",
       "name": "SenseNova（商汤）",
       "base_url": "https://token.sensenova.cn/v1",
-      "model": "deepseek-flash"
+      "model": "deepseek-flash",
+      "reasoning_effort": "none"
     },
     {
       "key": "fallback",

@@ -3,14 +3,15 @@
 from __future__ import annotations
 
 import json
+import re
 import time
 import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any
 
-from chartproof.services.ai import AiLiveHub, extract_usage_numbers
-from chartproof.util import now_iso
+from .live import AiLiveHub, extract_usage_numbers
+from .util import now_iso
 
 from .config import V8Paths, build_providers, load_settings, save_settings
 from .log import log_error, log_info, log_warning
@@ -29,7 +30,30 @@ class LlmError(RuntimeError):
     """大模型调用失败。"""
 
 
+class LlmCancelled(LlmError):
+    """用户主动取消了本次审核。"""
+
+
 _LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+_NON_RETRYABLE_HTTP_RE = re.compile(r"接口返回\s*(?:400|401|403|404|405|422)\b")
+
+
+def _is_retryable_error(message: str) -> bool:
+    """判断模型失败是否值得整轮重试：401/403/404/400 等配置类错误直接切换，不重复空等。"""
+    text = str(message or "")
+    if "取消" in text:
+        return False
+    if _NON_RETRYABLE_HTTP_RE.search(text):
+        return False
+    lowered = text.lower()
+    if "模型不存在" in text or "model not found" in lowered or "does not exist" in lowered:
+        return False
+    return True
+
+
+def _raise_if_cancelled(cancel_event: Any) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise LlmCancelled("审核已取消")
 
 
 def _open_url(request: urllib.request.Request, timeout: float) -> Any:
@@ -66,6 +90,11 @@ class LlmClient:
                 allowed["timeout"] = max(10, min(600, int(changes.get("timeout") or 120)))
             except (TypeError, ValueError) as exc:
                 raise ValueError("超时时间必须是数字") from exc
+        if "max_tokens" in changes:
+            try:
+                allowed["max_tokens"] = max(1024, min(131072, int(changes.get("max_tokens") or 32768)))
+            except (TypeError, ValueError) as exc:
+                raise ValueError("输出 token 上限必须是数字") from exc
         if "mask" in changes:
             allowed["mask"] = bool(changes.get("mask"))
         if "shift_dates" in changes:
@@ -112,7 +141,7 @@ class LlmClient:
         if not text:
             raise LlmError(f"模型返回了空内容（模型={model}）")
 
-    def _read_stream(self, url: str, payload_obj: dict[str, Any], headers: dict[str, str], timeout: int, on_delta, provider: dict[str, Any], max_tokens: int) -> tuple[str, dict[str, Any]]:
+    def _read_stream(self, url: str, payload_obj: dict[str, Any], headers: dict[str, str], timeout: int, on_delta, provider: dict[str, Any], max_tokens: int, cancel_event: Any = None) -> tuple[str, dict[str, Any]]:
         data = json.dumps(payload_obj, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         parts: list[str] = []
@@ -122,6 +151,7 @@ class LlmClient:
         reasoning_started = False
         content_started = False
         deadline = time.monotonic() + max(1, int(timeout))
+        _raise_if_cancelled(cancel_event)
 
         def _emit(text_piece: str) -> None:
             try:
@@ -131,6 +161,7 @@ class LlmClient:
         try:
             with _open_url(request, timeout) as resp:
                 for raw_line in resp:
+                    _raise_if_cancelled(cancel_event)
                     now = time.monotonic()
                     if now > deadline:
                         raise LlmError(f"模型响应超时（超过 {timeout} 秒未收到新输出，已接收 {len(''.join(parts))} 字）")
@@ -203,14 +234,12 @@ class LlmClient:
         self._validate_text(text, finish, str(provider.get("model") or ""), max_tokens)
         return text, {"usage": usage, "finish_reason": finish}
 
-    def _post_messages(self, provider: dict[str, Any], messages: list[dict[str, Any]], *, timeout: int, max_tokens: int, on_delta) -> tuple[str, dict[str, Any]]:
+    def _post_messages(self, provider: dict[str, Any], messages: list[dict[str, Any]], *, timeout: int, max_tokens: int, on_delta, cancel_event: Any = None, on_reset=None) -> tuple[str, dict[str, Any]]:
         base_payload: dict[str, Any] = {"model": provider["model"], "messages": messages, "max_tokens": max_tokens, "temperature": 0.2}
         effort = str(provider.get("reasoning_effort") or "").strip()
-        if not effort:
-            model_base = f"{provider['model']} {provider['base_url']}".lower()
-            effort = "none" if "sensenova" in model_base else "low"
-        elif effort.lower() in ("default", "auto"):
+        if effort.lower() in ("default", "auto"):
             effort = ""
+        # 仅按配置显式发送 reasoning_effort，不再默认强塞参数，避免不兼容的 OpenAI 网关 400
         if effort:
             base_payload["reasoning_effort"] = effort
         url = provider["base_url"].rstrip("/") + "/chat/completions"
@@ -219,17 +248,28 @@ class LlmClient:
             headers["Authorization"] = f"Bearer {provider['api_key']}"
         stream_payload = {**base_payload, "stream": True, "stream_options": {"include_usage": True}}
         try:
-            return self._read_stream(url, stream_payload, headers, timeout, on_delta, provider, max_tokens)
+            return self._read_stream(url, stream_payload, headers, timeout, on_delta, provider, max_tokens, cancel_event)
         except LlmError as exc:
+            if isinstance(exc, LlmCancelled):
+                raise
             msg = str(exc)
             if "reasoning_effort" in stream_payload and "400" in msg and "reasoning_effort" in msg.lower():
+                _raise_if_cancelled(cancel_event)
                 stream_payload.pop("reasoning_effort", None)
                 base_payload.pop("reasoning_effort", None)
-                return self._read_stream(url, stream_payload, headers, timeout, on_delta, provider, max_tokens)
+                if on_reset:
+                    on_reset()
+                return self._read_stream(url, stream_payload, headers, timeout, on_delta, provider, max_tokens, cancel_event)
             if "400" in msg and "stream_options" in msg.lower():
+                _raise_if_cancelled(cancel_event)
                 stream_payload = {k: v for k, v in stream_payload.items() if k != "stream_options"}
-                return self._read_stream(url, stream_payload, headers, timeout, on_delta, provider, max_tokens)
+                if on_reset:
+                    on_reset()
+                return self._read_stream(url, stream_payload, headers, timeout, on_delta, provider, max_tokens, cancel_event)
             if "400" in msg and "stream" in msg.lower():
+                _raise_if_cancelled(cancel_event)
+                if on_reset:
+                    on_reset()
                 body = self._post_json(url, base_payload, headers, timeout)
                 choices = body.get("choices") or []
                 if not choices:
@@ -256,15 +296,16 @@ class LlmClient:
         label: str | None = None,
         max_tokens: int | None = None,
         on_delta=None,
+        cancel_event: Any = None,
     ) -> dict[str, Any]:
         if not self.enabled:
-            raise LlmError("大模型辅助未开启，请在“模型与设置”中开启")
+            raise LlmError("大模型辅助未开启，请在“模型日志与设置”页中开启")
         providers = self.providers()
         if not providers:
             raise LlmError("没有可用的模型配置：请先在“模型日志 → 模型接口与 API Key”页面填写 API Key，或配置本机 config/llm.key / 环境变量")
         settings = self.settings
         timeout = int(settings.get("timeout") or 120)
-        tokens = int(max_tokens or settings.get("max_tokens") or 6000)
+        tokens = int(max_tokens or settings.get("max_tokens") or 32768)
         messages: list[dict[str, Any]] = []
         if system:
             messages.append({"role": "system", "content": system})
@@ -274,9 +315,13 @@ class LlmClient:
         call_id = self.store.create_llm_call(case_id=case_id, call_type=call_type, model="", status="running", started_at=started_at)
         LIVE.begin(call_id, call_type=call_type, label=label or CALL_TYPE_LABELS.get(call_type, call_type), case_id=case_id)
         errors: list[str] = []
+        retried = False
         try:
             for round_idx in range(2):
+                _raise_if_cancelled(cancel_event)
+                round_retryable = False
                 for idx, provider in enumerate(providers):
+                    _raise_if_cancelled(cancel_event)
                     reset_text = round_idx > 0 or idx > 0
                     LIVE.provider(call_id, provider["name"], provider["model"], reset_text=reset_text)
 
@@ -288,10 +333,25 @@ class LlmClient:
                             except Exception:  # noqa: BLE001
                                 pass
 
+                    def reset_emit() -> None:
+                        LIVE.provider(call_id, provider["name"], provider["model"], reset_text=True)
+
                     try:
-                        text, usage = self._post_messages(provider, messages, timeout=timeout, max_tokens=tokens, on_delta=emit)
+                        text, usage = self._post_messages(
+                            provider,
+                            messages,
+                            timeout=timeout,
+                            max_tokens=tokens,
+                            on_delta=emit,
+                            cancel_event=cancel_event,
+                            on_reset=reset_emit,
+                        )
                     except Exception as exc:  # noqa: BLE001
+                        if isinstance(exc, LlmCancelled):
+                            raise
                         msg = str(exc) if isinstance(exc, LlmError) else f"{type(exc).__name__}: {exc}"
+                        if _is_retryable_error(msg):
+                            round_retryable = True
                         errors.append(f"第{round_idx + 1}轮 {provider['name']}：{msg}")
                         log_warning(self.paths, f"LLM 调用失败 call_id={call_id} 第{round_idx + 1}轮 provider={provider['name']} model={provider['model']} error={msg}")
                         LIVE.provider(call_id, provider["name"], provider["model"], error=msg)
@@ -338,8 +398,13 @@ class LlmClient:
                         "usage": nums,
                     }
                 if round_idx == 0:
+                    if not round_retryable:
+                        # 全部是 401/403/404/400 等配置错误，直接失败，不再无意义地重试一轮
+                        break
+                    retried = True
                     time.sleep(1.5)
-            final_err = "所有模型都调用失败（已自动重试一轮）：" + "；".join(errors)
+            prefix = "所有模型都调用失败（已自动重试一轮）：" if retried else "所有模型都调用失败："
+            final_err = prefix + "；".join(errors)
             log_error(self.paths, final_err)
             raise LlmError(final_err)
         except BaseException as exc:

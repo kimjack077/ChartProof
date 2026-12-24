@@ -16,7 +16,7 @@ from reportlab.pdfbase import pdfmetrics
 from reportlab.pdfbase.ttfonts import TTFont
 from reportlab.pdfgen import canvas
 
-from chartproof.core import pdf
+from chartproof_v8 import pdf
 
 FONT_PATH = Path("C:/Windows/Fonts/simhei.ttf")
 CN_FONT = ""

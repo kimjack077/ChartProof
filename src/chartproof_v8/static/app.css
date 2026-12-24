@@ -265,6 +265,8 @@ a { color: var(--primary); text-decoration: none; }
 .modal-list li { margin-bottom: 4px; }
 .form-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
 @media (max-width: 720px) { .form-grid { grid-template-columns: 1fr; } }
+.audit-result-banner { background: var(--primary-soft); border: 1px solid var(--primary-border); color: #115e59; border-radius: 8px; padding: 7px 10px; margin-bottom: 10px; font-size: 12px; font-weight: 600; }
+.busy-main .spacer { flex: 1; }
 .provider-list { display: flex; flex-direction: column; gap: 8px; margin-top: 8px; }
 .provider-row { border: 1px solid var(--border); border-radius: 9px; padding: 8px 10px; background: #fbfcfd; }
 .provider-head { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; margin-bottom: 6px; }

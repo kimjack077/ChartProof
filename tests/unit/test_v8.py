@@ -12,7 +12,7 @@ import pytest
 
 from chartproof_v8.audit import apply_feedback_draft, auto_import_pdf, generate_feedback_draft, import_pdf_bytes, run_audit
 from chartproof_v8.config import V8Paths, build_providers
-from chartproof_v8.llm import LlmClient, LlmError
+from chartproof_v8.llm import LlmCancelled, LlmClient, LlmError
 from chartproof_v8.server import V8App, create_server
 from chartproof_v8.store import V8Store, parse_markdown
 
@@ -181,7 +181,7 @@ def test_v8_pdf_import_reads_text_layer_without_ocr(tmp_path):
 @needs_cn_font
 def test_v8_pdf_tables_converted_to_markdown_for_llm(tmp_path):
     """PDF 表格转 Markdown：传给大模型的摘要含列名与逐行数值，能纠正“备注写了用药但剂量滴数在其它列”的误判。"""
-    from chartproof.services.timeline import DocPacket, build_case_digest
+    from chartproof_v8.timeline import DocPacket, build_case_digest
 
     paths = _new_paths(tmp_path)
     store = V8Store(paths)
@@ -226,7 +226,7 @@ def test_v8_pdf_tables_converted_to_markdown_for_llm(tmp_path):
 
 
 def test_pdf_table_markdown_merges_group_header_and_wrapped_rows():
-    from chartproof.core.pdf import table_rows_to_markdown
+    from chartproof_v8.pdf import table_rows_to_markdown
 
     md = table_rows_to_markdown(
         [
@@ -392,6 +392,13 @@ def test_v8_default_cloud_providers_and_key_config(tmp_path):
     with pytest.raises(ValueError):
         v8config.save_provider_configs(paths, [{"key": "x", "name": "坏配置", "base_url": "ftp://x", "model": "m"}])
 
+    # 旧版设置文件（无 settings_version 且 max_tokens=旧默认 6000）升级到新默认；用户在新版明确保存后保留
+    paths.settings_file.write_text(json.dumps({"llm_enabled": True, "timeout": 60, "max_tokens": 6000}), encoding="utf-8")
+    loaded = v8config.load_settings(paths)
+    assert loaded["max_tokens"] == 32768 and loaded["timeout"] == 60
+    v8config.save_settings(paths, {"max_tokens": 8000})
+    assert v8config.load_settings(paths)["max_tokens"] == 8000
+
 
 def test_v8_web_llm_provider_config_api(tmp_path):
     paths = _new_paths(tmp_path)
@@ -465,6 +472,297 @@ def test_v8_web_llm_provider_config_api(tmp_path):
         app.close()
 
 
+def test_v8_extract_identity_department_without_colon_and_later_pages():
+    from chartproof_v8.audit import _extract_identity
+
+    info = _extract_identity([{"text": "姓名：张三 病案号：A1001 科室 产房 床号：待06"}])
+    assert info["patient_name"] == "张三" and info["inpatient_no"] == "A1001"
+    assert info["department"] == "产房" and info["bed_no"] == "待06"
+    # 前两页无表头时扩大扫描后续页面
+    info2 = _extract_identity([{"text": "封面"}, {"text": "目录"}, {"text": "姓名：李四 病案号：B2002 科室 产科"}])
+    assert info2["patient_name"] == "李四" and info2["inpatient_no"] == "B2002" and info2["department"] == "产科"
+
+
+def test_v8_deidentify_preserves_date_format_and_vitamin_d3():
+    from chartproof_v8.deidentify import Deidentifier
+
+    session = Deidentifier(enabled=True, shift_dates=True).create_session(admission_date="2026-11-28")
+    raw = "2026年11月29日 08:00 胎心140；补充维生素D3 400IU；2026-12-01 复查。"
+    masked = session.mask(raw)
+    assert "2026年11月29日" not in masked and "2026-12-01" not in masked
+    assert "维生素D3" in masked and "【D1】 08:00" in masked
+    restored = session.restore("【D1】 08:00 胎心140；补充维生素D3 400IU；【D3】 复查")
+    assert "2026年11月29日 08:00 胎心140" in restored
+    assert "维生素D3" in restored and "维生素2026" not in restored
+    assert "2026-12-01 复查" in restored
+    assert session.restore(masked) == raw
+
+
+def test_v8_retract_detection_and_purge_scope(tmp_path):
+    from chartproof_v8.audit import _is_retracted_finding, _purge_retracted_findings
+
+    # 包含“已撤回 / 作废处理”但属于真实质控问题的文本不能被误判为模型撤回
+    assert not _is_retracted_finding("医嘱已撤回但未补记", "作废处理单未归档", "请补充记录")
+    assert not _is_retracted_finding("维生素D3记录缺失", "已撤回的医嘱未记录原因", "")
+    assert _is_retracted_finding("问题", "经核实此条不成立，予以撤回", "")
+
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "清理范围测试"})
+        doc1 = store.add_document(case["id"], title="待产记录", doc_type="DC", original_name="a.pdf", stored_path="originals/a.pdf", page_count=1, parse_note="", pages=[{"page_index": 1, "text": "记录一", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}])
+        doc2 = store.add_document(case["id"], title="生命体征记录单", doc_type="TZ", original_name="b.pdf", stored_path="originals/b.pdf", page_count=1, parse_note="", pages=[{"page_index": 1, "text": "记录二", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}])
+        run_id = store.create_audit_run(case["id"])
+        store.replace_findings(
+            case["id"],
+            run_id,
+            [
+                {"title": "应清理的旧问题", "reason": "此条不成立，予以撤回", "document_id": doc1, "document_title": "待产记录", "page": 1},
+                {"title": "真实问题医嘱已撤回但未补记", "reason": "已撤回医嘱缺少补记记录", "document_id": doc1, "document_title": "待产记录", "page": 1},
+                {"title": "另一文书问题", "reason": "此条不成立，予以撤回", "document_id": doc2, "document_title": "生命体征记录单", "page": 1},
+            ],
+        )
+        assert _purge_retracted_findings(store, case["id"], document_id=doc1) == 1
+        left = store.list_findings(case["id"])
+        assert [f["title"] for f in left] == ["真实问题医嘱已撤回但未补记", "另一文书问题"]
+        assert _purge_retracted_findings(store, case["id"], document_id=doc2) == 1
+        assert [f["title"] for f in store.list_findings(case["id"])] == ["真实问题医嘱已撤回但未补记"]
+    finally:
+        store.close()
+
+
+def test_v8_full_audit_includes_all_pages_and_configured_max_tokens(tmp_path):
+    class CaptureClient:
+        settings = {"mask": True, "shift_dates": True, "max_tokens": 48000}
+
+        def __init__(self):
+            self.prompt = ""
+            self.kwargs = {}
+
+        def complete(self, prompt, **kwargs):
+            self.prompt = prompt
+            self.kwargs = kwargs
+            return {
+                "text": json.dumps({"findings": []}, ensure_ascii=False),
+                "provider": "fake",
+                "model": "fake-model",
+                "call_id": 1,
+                "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120},
+            }
+
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "全量覆盖测试"})
+        pages = []
+        for i in range(1, 21):
+            marker = " ONLYPAGE20MARKER" if i == 20 else ""
+            pages.append({"page_index": i, "text": f"2026-12-20 08:{i % 60:02d} 胎心{130 + i % 20} " + "正常护理记录" * 260 + marker, "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""})
+        store.add_document(case["id"], title="待产记录", doc_type="DC", original_name="a.pdf", stored_path="originals/a.pdf", page_count=20, parse_note="", pages=pages)
+        client = CaptureClient()
+        result = run_audit(paths, store, client, case["id"])
+        assert "ONLYPAGE20MARKER" in client.prompt
+        assert result["pages_total"] == 20 and result["pages_included"] == 20
+        assert client.kwargs["max_tokens"] == 48000
+        last = store.last_audit_run(case["id"])
+        assert last and last["pages_total"] == 20 and last["pages_included"] == 20
+        llm = LlmClient(paths, store)
+        assert llm.update_settings({"max_tokens": 65536})["max_tokens"] == 65536
+        assert llm.update_settings({"max_tokens": 10})["max_tokens"] == 1024
+    finally:
+        store.close()
+
+
+@needs_cn_font
+def test_v8_batch_import_groups_unverified_and_skips_duplicates(tmp_path):
+    from chartproof_v8.audit import auto_import_pdf_batch
+
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        p1 = tmp_path / "待产记录.pdf"
+        p2 = tmp_path / "补充记录.pdf"
+        _make_pdf(p1, [["待产记录", "姓名：批测患者 病案号：B1001 入院日期：2026-12-20", "2026-12-20 18:00 胎心140 宫缩规律"]])
+        _make_pdf(p2, [["护理记录单", "2026-12-20 19:00 宫缩规律 胎心142 已记录"]])
+        # 未识别身份的文件排在已识别文件前面，仍应归入本批唯一已识别病例并给出提醒
+        res = auto_import_pdf_batch(paths, store, [("补充记录.pdf", p2.read_bytes()), ("待产记录.pdf", p1.read_bytes())])
+        assert len(res["cases"]) == 1 and len(res["documents"]) == 2
+        assert len(res["warnings"]) == 1 and res["unverified"][0]["merged_to_batch_case"] is True
+        case_id = res["cases"][0]["case"]["id"]
+        assert res["cases"][0]["case"]["patient_name"] == "批测患者"
+        assert len(store.list_documents(case_id)) == 2
+        assert store.list_cases()[0]["patient_name"] == "批测患者"
+
+        # 重复导入相同内容（哪怕文件名不同），应跳过并给出明确提醒
+        res2 = auto_import_pdf_batch(paths, store, [("待产记录副本.pdf", p1.read_bytes()), ("补充记录.pdf", p2.read_bytes())])
+        assert res2["documents"] == [] and len(res2["duplicates"]) == 2
+        assert len(res2["warnings"]) == 2 and all("内容相同" in w["message"] for w in res2["warnings"])
+        assert len(store.list_documents(case_id)) == 2
+    finally:
+        store.close()
+
+
+def test_v8_skill_versions_feedback_draft_unique_and_restore_api(tmp_path):
+    from chartproof_v8.audit import apply_feedback_draft
+    from chartproof_v8.server import V8App, create_server
+
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        versions = store.skills.versions("skill-BZ")
+        assert versions and "path:" not in versions[0]["content"]
+        store.skills.save("skill-BZ", meta={"name": "临时改名技能"}, body="## 检查重点\n- 新正文")
+        assert store.skills.get("skill-BZ")["name"] == "临时改名技能"
+
+        fb = store.create_feedback({"content": "更新 BZ 技能口径", "feedback_type": "判定不准"})
+        draft = {"target": "skill", "target_id": "", "title": "危重护理记录单审核技能", "doc_types": ["BZ"], "content": "## 检查重点\n- 唯一同类技能应更新而非新建"}
+        applied = apply_feedback_draft(store, fb["id"], draft)
+        assert applied["id"] == "skill-BZ"
+        assert len([s for s in store.skills.list() if "BZ" in [str(x).upper() for x in s.get("doc_types") or []]]) == 1
+
+        fb2 = store.create_feedback({"doc_type": "BZ", "feedback_type": "误报", "content": "BZ 误报口径", "expected": "忽略"})
+        draft_client = FakeClient({"target": "skill", "target_id": "", "title": "危重护理记录单审核技能", "doc_types": ["BZ"], "content": "## 检查重点\n- 自动填目标 ID", "summary": "自动匹配"})
+        generated = generate_feedback_draft(paths, store, draft_client, fb2["id"])
+        assert generated["target"] == "skill" and generated["target_id"] == "skill-BZ"
+    finally:
+        store.close()
+
+    app = V8App(paths)
+    server = create_server(app, "127.0.0.1", 0)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def call(path, method="GET", payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        status, data = call("/api/skills?doc_type=BZ")
+        assert status == 200 and data["total"] == 13
+        ids = {s["id"] for s in data["skills"]}
+        assert "skill-BZ" in ids and "skill-general" in ids and "skill-TW" not in ids
+        status, detail = call("/api/skills/skill-BZ")
+        assert "path:" not in detail["versions"][0]["content"]
+        status, res = call("/api/skills/skill-BZ/restore", "POST", {"version": 1})
+        assert status == 200 and res["skill"]["name"] == "危重护理记录单审核技能"
+        status, patched = call("/api/settings", "PATCH", {"max_tokens": 64000})
+        assert status == 200 and patched["settings"]["max_tokens"] == 64000
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        app.close()
+
+
+def test_v8_feedback_snapshot_reopen_and_token_stats(tmp_path):
+    paths = _new_paths(tmp_path)
+    app = V8App(paths)
+    server = create_server(app, "127.0.0.1", 0)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def call(path, method="GET", payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        case = app.store.create_case({"patient_name": "反馈快照测试", "inpatient_no": "F001"})
+        doc_id = app.store.add_document(case["id"], title="待产记录", doc_type="DC", original_name="a.pdf", stored_path="originals/a.pdf", page_count=1, parse_note="", pages=[{"page_index": 1, "text": "原文证据", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}])
+        run_id = app.store.create_audit_run(case["id"])
+        finding = app.store.replace_findings(case["id"], run_id, [{"severity": "高", "category": "记录缺失", "title": "原问题标题", "evidence": "原文证据", "reason": "原问题原因", "document_id": doc_id, "page": 1}])[0]
+        status, res = call("/api/feedback", "POST", {"case_id": case["id"], "finding_id": finding["id"], "feedback_type": "误报", "content": "反馈内容"})
+        assert status == 200
+        fb = res["feedback"]
+        assert fb["finding_title"] == "原问题标题" and fb["finding_reason"] == "原问题原因" and fb["finding_evidence"] == "原文证据"
+        call(f"/api/feedback/{fb['id']}", "PATCH", {"status": "dismissed"})
+        assert app.store.get_feedback(fb["id"])["processed_at"]
+        status, reopened = call(f"/api/feedback/{fb['id']}", "PATCH", {"status": "pending"})
+        assert status == 200 and reopened["feedback"]["status"] == "pending" and reopened["feedback"]["processed_at"] is None
+        call_id = app.store.create_llm_call(case_id=None, call_type="test", model="m", status="ok", started_at="2026-01-01T00:00:00")
+        app.store.finish_llm_call(call_id, status="ok", model="m", prompt_tokens=10, completion_tokens=5, total_tokens=15)
+        status, ov = call("/api/overview")
+        status, calls = call("/api/llm/calls?limit=500")
+        assert ov["total_tokens"] == calls["summary"]["total_tokens"] == 15
+        assert ov["llm_configured"] is False and ov["llm_ready"] is False
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        app.close()
+
+
+def test_v8_llm_error_switching_cancel_and_explicit_reasoning_param(tmp_path, monkeypatch):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        client = LlmClient(paths, store)
+        fake_providers = [
+            {"key": "p1", "name": "主模型", "base_url": "http://x/v1", "model": "m1", "api_key": "k", "reasoning_effort": ""},
+            {"key": "p2", "name": "备用模型", "base_url": "http://x/v1", "model": "m2", "api_key": "k", "reasoning_effort": ""},
+        ]
+        monkeypatch.setattr(client, "providers", lambda: fake_providers)
+        captured: list[dict] = []
+
+        def fake_stream(url, payload, headers, timeout, on_delta, provider, max_tokens, cancel_event=None):
+            captured.append(payload)
+            return "ok", {"usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}, "finish_reason": "stop"}
+
+        monkeypatch.setattr(client, "_read_stream", fake_stream)
+        client.complete("hello", call_type="test")
+        assert "reasoning_effort" not in captured[0]
+        monkeypatch.setattr(client, "providers", lambda: [{**fake_providers[0], "reasoning_effort": "low"}])
+        client.complete("hello", call_type="test")
+        assert captured[1]["reasoning_effort"] == "low"
+
+        attempts: list[str] = []
+
+        def fail_401(provider, messages, **kwargs):
+            attempts.append(provider["model"])
+            raise LlmError('接口返回 401：{"error":"invalid key"}')
+
+        monkeypatch.setattr(client, "providers", lambda: fake_providers)
+        monkeypatch.setattr(client, "_post_messages", fail_401)
+        with pytest.raises(LlmError) as excinfo:
+            client.complete("hello", call_type="test")
+        assert attempts == ["m1", "m2"]  # 401 等配置错误只跑一轮，直接切换
+        assert "已自动重试一轮" not in str(excinfo.value)
+
+        attempts.clear()
+
+        def fail_429(provider, messages, **kwargs):
+            attempts.append(provider["model"])
+            raise LlmError("接口返回 429：rate limit")
+
+        monkeypatch.setattr(client, "_post_messages", fail_429)
+        monkeypatch.setattr("chartproof_v8.llm.time.sleep", lambda _s: None)
+        with pytest.raises(LlmError):
+            client.complete("hello", call_type="test")
+        assert attempts == ["m1", "m2", "m1", "m2"]  # 限流/网络等可重试错误重试一轮
+
+        cancel_event = threading.Event()
+        cancel_event.set()
+        with pytest.raises(LlmCancelled):
+            client.complete("hello", call_type="test", cancel_event=cancel_event)
+    finally:
+        store.close()
+
+
 def test_v8_delete_document_and_case_cleanup(tmp_path):
     paths = _new_paths(tmp_path)
     store = V8Store(paths)
@@ -488,6 +786,9 @@ def test_v8_delete_document_and_case_cleanup(tmp_path):
             {"severity": "低", "category": "术语规范", "title": "待产记录问题", "evidence": "测试文本二", "reason": "r", "document_id": doc2, "page": 1, "evidence_verified": True},
         ])
         fb = store.create_feedback({"case_id": case["id"], "finding_id": findings[0]["id"], "feedback_type": "误报", "content": "测试反馈"})
+        # 提交时固化关联问题快照与病例编号快照
+        assert fb["finding_title"] == "危重单问题" and fb["finding_reason"] == "r" and fb["finding_evidence"] == "测试文本一"
+        assert fb["case_code"] == case["case_code"]
         fb_path = paths.feedback_dir / f"{store.fb_code(fb['id'])}.md"
         assert fb_path.is_file()
         call_id = store.create_llm_call(case_id=case["id"], call_type="audit", model="m", status="ok", started_at="2026-12-23T10:00:00")
@@ -500,11 +801,15 @@ def test_v8_delete_document_and_case_cleanup(tmp_path):
         assert stored2.exists() and cache2.exists()
         assert store.list_pages(doc1) == []
 
-        # 删除病例：病例下所有数据、原文件、缓存、反馈归档一起清理
+        # 删除病例：文书/问题/原文件/缓存清除，但历史反馈记录与归档保留且快照仍可读
         store.delete_case(case["id"])
         assert store.get_case(case["id"]) is None
         assert store.list_documents(case["id"]) == [] and store.list_findings(case["id"]) == []
-        assert store.list_feedback() == [] and not fb_path.exists()
+        kept_feedback = store.list_feedback()
+        assert len(kept_feedback) == 1
+        assert kept_feedback[0]["finding_title"] == "危重单问题" and kept_feedback[0]["case_code"] == case["case_code"]
+        assert kept_feedback[0]["case_id"] is None
+        assert fb_path.is_file() and "关联问题快照" in fb_path.read_text(encoding="utf-8")
         assert store.get_llm_call(call_id) is None
         assert not stored2.exists() and not cache2.exists()
         assert not (paths.originals_dir / str(case["id"])).exists()
@@ -577,7 +882,7 @@ def test_v8_llm_fallback_retry_and_logging(tmp_path, monkeypatch):
         monkeypatch.setattr("chartproof_v8.llm.time.sleep", lambda _s: None)
         seen = []
 
-        def fake_post(provider, messages, *, timeout, max_tokens, on_delta):
+        def fake_post(provider, messages, *, timeout, max_tokens, on_delta, **kwargs):
             seen.append(provider["model"])
             if provider["model"] == "m1":
                 raise LlmError("接口返回 501：Not Implemented")
@@ -596,7 +901,7 @@ def test_v8_llm_fallback_retry_and_logging(tmp_path, monkeypatch):
         # 所有模型都失败：自动重试一轮，共尝试 2 个模型 × 2 轮，并抛出明确错误
         attempts = []
 
-        def fail_all(provider, messages, *, timeout, max_tokens, on_delta):
+        def fail_all(provider, messages, *, timeout, max_tokens, on_delta, **kwargs):
             attempts.append(provider["model"])
             raise LlmError("接口返回 501：Not Implemented")
 

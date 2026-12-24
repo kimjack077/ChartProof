@@ -8,6 +8,7 @@ import mimetypes
 import os
 import re
 import threading
+import time
 import traceback
 import urllib.parse
 import webbrowser
@@ -20,12 +21,12 @@ from typing import Any
 from .audit import (
     apply_feedback_draft,
     auto_import_pdf,
+    auto_import_pdf_batch,
     ensure_page_image,
     generate_feedback_draft,
     run_audit,
 )
 from .config import (
-    ROOT,
     V8Paths,
     load_settings,
     provider_config_source,
@@ -34,12 +35,12 @@ from .config import (
     save_api_keys,
     save_provider_configs,
 )
-from .llm import CALL_TYPE_LABELS, LlmClient, LlmError
+from .llm import CALL_TYPE_LABELS, LlmCancelled, LlmClient, LlmError
 from .log import log_error, log_warning, recent_log_lines
 from .store import DOC_TYPE_NAMES, DOC_TYPES, V8Store
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
-ASSETS_DIR = ROOT / "src" / "chartproof" / "assets"
+ASSETS_DIR = Path(__file__).resolve().parent / "assets"
 HOST = "127.0.0.1"
 DEFAULT_PORT = 8770
 MAX_JSON_BYTES = 4 * 1024 * 1024
@@ -81,6 +82,12 @@ class V8App:
         self.store = V8Store(paths)
         self.client = LlmClient(paths, self.store)
         self.lock = threading.RLock()
+        self.progress: dict[str, Any] | None = None
+        self._cancel_event: threading.Event | None = None
+        self._cancel_pending_until: float = 0.0
+
+    def _set_progress(self, info: dict[str, Any] | None) -> None:
+        self.progress = info
 
     def close(self) -> None:
         try:
@@ -141,8 +148,8 @@ class V8App:
         if path == "/api/overview":
             cases = self.store.list_cases()
             feedback = self.store.list_feedback()
-            calls = self.store.list_llm_calls(limit=1000)
-            summary = self.client.usage_summary(calls)
+            stats = self.store.llm_call_stats()
+            configured = bool(self.client.providers())
             return json_response(
                 {
                     "ok": True,
@@ -156,8 +163,10 @@ class V8App:
                     "skills": len(self.store.skills.list()),
                     "knowledge": len(self.store.knowledge.list()),
                     "llm_enabled": self.client.enabled,
+                    "llm_configured": configured,
+                    "llm_ready": bool(self.client.enabled and configured),
                     "llm_status": self.client.status(),
-                    "total_tokens": summary["total_tokens"],
+                    "total_tokens": stats["total_tokens"],
                     "doc_types": [{"code": code, "name": name} for code, name in DOC_TYPES],
                 }
             )
@@ -202,11 +211,12 @@ class V8App:
                 raise ApiError(404, str(exc)) from exc
             return 200, image_path.read_bytes(), "image/jpeg", {"Cache-Control": "no-cache"}
         if path == "/api/skills":
-            items = self.store.skills.list()
+            all_items = self.store.skills.list()
+            items = all_items
             doc_type = (query.get("doc_type") or "").strip().upper()
             if doc_type:
                 items = [s for s in items if "*" in s.get("doc_types", []) or doc_type in [str(x).upper() for x in s.get("doc_types", [])]]
-            return json_response({"skills": items})
+            return json_response({"skills": items, "total": len(all_items), "filtered": len(items)})
         m = re.fullmatch(r"/api/skills/([^/]+)", path)
         if m:
             entry = self.store.skills.get(urllib.parse.unquote(m.group(1)))
@@ -243,7 +253,7 @@ class V8App:
             status = (query.get("status") or "").strip() or None
             items = self.store.list_feedback(status=status)
             for item in items:
-                if item.get("finding_id"):
+                if item.get("finding_id") and not item.get("finding_title"):
                     f = self.store.get_finding(int(item["finding_id"]))
                     if f:
                         item["finding_title"] = f.get("title")
@@ -253,7 +263,7 @@ class V8App:
             return json_response({"feedback": items})
         if path == "/api/live":
             snap = self.client.live_snapshot()
-            return json_response({"ok": True, **snap})
+            return json_response({"ok": True, "progress": self.progress, **snap})
         if path == "/api/settings":
             return json_response(self._settings_payload())
         if path == "/api/llm/calls":
@@ -264,7 +274,7 @@ class V8App:
                 if row.get("case_id"):
                     case = self.store.get_case(int(row["case_id"]))
                     row["case_code"] = (case or {}).get("case_code") or ""
-            return json_response({"calls": rows, "summary": self.client.usage_summary(rows), "status": self.client.status(), "llm_enabled": self.client.enabled})
+            return json_response({"calls": rows, "summary": self.store.llm_call_stats(), "status": self.client.status(), "llm_enabled": self.client.enabled})
         if path == "/api/logs":
             lines = max(1, min(1000, _int(query.get("lines"), 200) or 200))
             return json_response({"lines": recent_log_lines(self.paths, lines), "path": str(self.paths.logs_dir / "v8.log")})
@@ -331,32 +341,13 @@ class V8App:
             _fields, files = self._read_upload(req)
             if not files:
                 raise ApiError(400, "请选择至少一个 PDF 文件")
-            cases_map: dict[int, dict[str, Any]] = {}
-            errors: list[dict[str, str]] = []
             with self.lock:
-                for filename, payload in files:
-                    try:
-                        result = auto_import_pdf(self.paths, self.store, filename, payload)
-                    except Exception as exc:  # noqa: BLE001
-                        log_warning(self.paths, f"导入 PDF 失败 {filename}: {type(exc).__name__}: {exc}")
-                        errors.append({"name": filename, "error": str(exc)})
-                        continue
-                    case = result["case"]
-                    entry = cases_map.setdefault(case["id"], {"case": case, "documents": [], "created_case": bool(result.get("created_case"))})
-                    entry["documents"].append(result["document"])
-                    if result.get("created_case"):
-                        entry["created_case"] = True
-            for entry in cases_map.values():
-                entry["case"] = self.store.get_case(entry["case"]["id"]) or entry["case"]
-            return json_response(
-                {
-                    "ok": bool(cases_map),
-                    "cases": list(cases_map.values()),
-                    "case_ids": list(cases_map.keys()),
-                    "documents": [doc for entry in cases_map.values() for doc in entry["documents"]],
-                    "errors": errors,
-                }
-            )
+                self._set_progress({"stage": "import", "current": 0, "total": len(files), "message": f"正在解析并导入 {len(files)} 份 PDF…"})
+                try:
+                    payload = auto_import_pdf_batch(self.paths, self.store, files, on_progress=self._set_progress)
+                finally:
+                    self._set_progress(None)
+            return json_response(payload)
         if path == "/api/cases":
             data = req.read_json()
             with self.lock:
@@ -375,13 +366,23 @@ class V8App:
             warnings = []
             errors = []
             with self.lock:
-                for filename, payload in files:
+                for idx, (filename, payload) in enumerate(files, start=1):
+                    self._set_progress({"stage": "import", "current": idx, "total": len(files), "name": filename, "message": f"正在解析并导入第 {idx}/{len(files)} 份 PDF：{filename}"})
                     try:
                         result = auto_import_pdf(self.paths, self.store, filename, payload, fallback_case_id=case_id)
                     except Exception as exc:  # noqa: BLE001
                         errors.append({"name": filename, "error": str(exc)})
                         continue
                     doc = result["document"]
+                    if result.get("duplicate"):
+                        warnings.append(
+                            {
+                                "document_id": doc.get("id"),
+                                "name": filename,
+                                "message": f"与已有文书《{doc.get('title') or '未命名文书'}》内容相同，已跳过重复导入",
+                            }
+                        )
+                        continue
                     if result.get("reassigned"):
                         reassigned.append(
                             {
@@ -401,9 +402,11 @@ class V8App:
                                     "message": "未识别到姓名或病案号，已按当前病例保存，请人工核对文书归属",
                                 }
                             )
+                    self._set_progress(None)
+            self._set_progress(None)
             return json_response(
                 {
-                    "ok": bool(docs) or bool(reassigned),
+                    "ok": bool(docs) or bool(reassigned) or bool(warnings),
                     "documents": docs,
                     "reassigned": reassigned,
                     "warnings": warnings,
@@ -413,7 +416,8 @@ class V8App:
         m = re.fullmatch(r"/api/cases/(\d+)/audit", path)
         if m:
             case_id = _int(m.group(1), 0) or 0
-            if self.store.get_case(case_id) is None:
+            case_row = self.store.get_case(case_id)
+            if case_row is None:
                 raise ApiError(404, "病例不存在")
             body = req.read_json()
             doc_id: int | None = None
@@ -421,16 +425,48 @@ class V8App:
                 doc_id = _int(body.get("document_id"), None)
                 if doc_id is None:
                     raise ApiError(400, "文书参数不正确")
-            with self.lock:
-                try:
-                    result = run_audit(self.paths, self.store, self.client, case_id, document_id=doc_id)
-                except LlmError as exc:
-                    log_error(self.paths, f"智能审核失败 case_id={case_id}", exc)
-                    raise ApiError(502, str(exc)) from exc
-                except ValueError as exc:
-                    log_warning(self.paths, f"智能审核失败 case_id={case_id}: {exc}")
-                    raise ApiError(400, str(exc)) from exc
+            cancel_event = threading.Event()
+            # 兼容用户点击“取消审核”早于审核请求到达服务端的竞态
+            if time.monotonic() < self._cancel_pending_until:
+                cancel_event.set()
+            self._cancel_pending_until = 0.0
+            self._cancel_event = cancel_event
+            focus_doc = self.store.get_document(doc_id) if doc_id else None
+            scope_label = f"《{focus_doc.get('title') or ''}》" if focus_doc else "全量"
+            self._set_progress(
+                {
+                    "stage": "audit",
+                    "case_id": case_id,
+                    "cancellable": True,
+                    "message": f"正在智能审核病例 {case_row.get('case_code') or ''} {case_row.get('patient_name') or ''}（{scope_label}，模型可能耗时 1-2 分钟）…",
+                }
+            )
+            try:
+                with self.lock:
+                    try:
+                        result = run_audit(self.paths, self.store, self.client, case_id, document_id=doc_id, cancel_event=cancel_event)
+                    except LlmCancelled:
+                        log_warning(self.paths, f"智能审核已取消 case_id={case_id}")
+                        # 用 200 + cancelled 标记返回，避免浏览器控制台把主动取消记成 HTTP 4xx 错误
+                        return json_response({"ok": True, "cancelled": True, "error": "审核已取消"})
+                    except LlmError as exc:
+                        log_error(self.paths, f"智能审核失败 case_id={case_id}", exc)
+                        raise ApiError(502, str(exc)) from exc
+                    except ValueError as exc:
+                        log_warning(self.paths, f"智能审核失败 case_id={case_id}: {exc}")
+                        raise ApiError(400, str(exc)) from exc
+            finally:
+                if self._cancel_event is cancel_event:
+                    self._cancel_event = None
+                self._set_progress(None)
             return json_response({"ok": True, "result": result})
+        if path == "/api/audit/cancel":
+            event = self._cancel_event
+            if event is not None:
+                event.set()
+            else:
+                self._cancel_pending_until = time.monotonic() + 10.0
+            return json_response({"ok": True, "cancelled": event is not None})
         if path == "/api/feedback":
             data = req.read_json()
             try:
@@ -504,7 +540,11 @@ class V8App:
             from .store import parse_markdown
 
             meta, md_body = parse_markdown(content["content"], default_id=entry_id)
-            entry = self.store.skills.save(entry_id, meta={"doc_types": meta.get("doc_types") or ["*"], "enabled": True}, body=md_body, note=f"回滚到 v{version}")
+            restore_meta: dict[str, Any] = {"doc_types": meta.get("doc_types") or ["*"], "enabled": True}
+            restored_name = str(meta.get("name") or meta.get("title") or "").strip()
+            if restored_name:
+                restore_meta["name"] = restored_name
+            entry = self.store.skills.save(entry_id, meta=restore_meta, body=md_body, note=f"回滚到 v{version}")
             return json_response({"ok": True, "skill": entry})
         m = re.fullmatch(r"/api/kb/([^/]+)/restore", path)
         if m:
@@ -642,9 +682,12 @@ class V8App:
             if body.get("resolution_note") is not None:
                 changes["resolution_note"] = str(body.get("resolution_note") or "")
             if body.get("status") in ("processed", "dismissed"):
-                from chartproof.util import now_iso
+                from .util import now_iso
 
                 changes["processed_at"] = now_iso()
+            elif body.get("status") == "pending":
+                # 重新打开反馈：恢复待处理并清空处理时间
+                changes["processed_at"] = None
             fb = self.store.update_feedback(fid, changes)
             return json_response({"ok": True, "feedback": fb})
         raise ApiError(404, "接口不存在")

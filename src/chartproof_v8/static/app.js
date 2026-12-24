@@ -27,6 +27,8 @@
     cases: [],
     caseView: (function () { try { return localStorage.getItem("v8.caseView") === "card" ? "card" : "list"; } catch (e) { return "list"; } })(),
     casePage: 1,
+    caseKeyword: "",
+    lastAuditBanner: null,
     caseData: null,
     selectedDocId: null,
     pageIndex: 1,
@@ -41,14 +43,18 @@
     feedback: [],
     feedbackFilter: "",
     skills: [],
+    skillsTotal: 0,
+    skillsDocType: "",
     kb: [],
     kbKeyword: "",
     kbDocType: "",
     llmCalls: null,
     settings: null,
     aiBaselineSeq: 0,
+    busyCancellable: false,
   };
   let aiLiveTimer = null;
+  const toastQueue = [];
 
   // ------------------------------------------------------------------ 工具
   function esc(v) {
@@ -76,15 +82,45 @@
     return String(s || "").replace(/[\s，。；：、（）()\[\],.;:!?！？"'“”‘’]/g, "");
   }
   function toast(msg, type) {
-    toastEl.textContent = msg;
-    toastEl.className = "toast" + (type === "err" ? " err" : "");
+    const text = String(msg || "").trim();
+    if (!text) return;
+    if (toast._showing && toast._current === text && !toastEl.classList.contains("hidden")) return;
+    toastQueue.push({ text, type: type || "" });
+    if (!toast._showing) showNextToast();
+  }
+  function showNextToast() {
+    const item = toastQueue.shift();
+    if (!item) {
+      toast._showing = false;
+      toast._current = "";
+      return;
+    }
+    toast._showing = true;
+    toast._current = item.text;
+    toastEl.textContent = item.text;
+    toastEl.className = "toast" + (item.type === "err" ? " err" : "");
     clearTimeout(toast._timer);
-    toast._timer = setTimeout(() => toastEl.classList.add("hidden"), type === "err" ? 10000 : 4500);
+    toast._timer = setTimeout(() => {
+      toastEl.classList.add("hidden");
+      toast._current = "";
+      toast._showing = false;
+      if (toastQueue.length) setTimeout(showNextToast, 180);
+    }, item.type === "err" ? 8000 : 3800);
   }
   function showErrorModal(title, message) {
     openModal({
       title: title || "操作失败",
-      body: `<div class="modal-warn">${esc(String(message || "未知错误"))}</div><div class="muted xs">错误明细已写入数据目录 logs/v8.log，可在“模型日志”页底部查看最近运行日志。</div>`,
+      body: `<div class="modal-warn" style="white-space:pre-wrap;">${esc(String(message || "未知错误"))}</div><div class="muted xs">错误明细已写入数据目录 logs/v8.log，可在“模型日志”页底部查看最近运行日志。</div>`,
+      footer: `<button class="btn btn-primary" data-action="close-modal">知道了</button>`,
+    });
+  }
+  function showNoticeModal(title, lines, kind) {
+    const list = (lines || []).filter(Boolean);
+    if (!list.length) return;
+    const cls = kind === "err" ? "modal-warn" : "modal-note";
+    openModal({
+      title: title || "提示",
+      body: `<div class="${cls}" style="white-space:pre-wrap;line-height:1.7;">${list.map((x) => esc(String(x))).join("\n")}</div>`,
       footer: `<button class="btn btn-primary" data-action="close-modal">知道了</button>`,
     });
   }
@@ -200,7 +236,14 @@
   async function pollAiLive() {
     try {
       const snap = await api("/api/live");
-      if (!busyEl.classList.contains("hidden")) renderAiLive(snap);
+      if (!busyEl.classList.contains("hidden")) {
+        if (snap.progress && snap.progress.message) busyText.textContent = snap.progress.message;
+        const cancelBtn = document.getElementById("busyCancel");
+        if (cancelBtn && state.busyCancellable && snap.progress) {
+          cancelBtn.classList.toggle("hidden", !snap.progress.cancellable);
+        }
+        renderAiLive(snap);
+      }
     } catch (e) { /* ignore */ }
   }
   function startAiLivePolling() {
@@ -210,12 +253,27 @@
   function stopAiLivePolling() {
     if (aiLiveTimer) { clearInterval(aiLiveTimer); aiLiveTimer = null; }
   }
-  async function withBusy(text, fn) {
+  async function withBusy(text, fn, opts) {
+    const options = opts || {};
+    state.busyCancellable = !!options.cancellable;
+    const cancelBtn = document.getElementById("busyCancel");
+    if (cancelBtn) {
+      cancelBtn.classList.toggle("hidden", !state.busyCancellable);
+      cancelBtn.disabled = false;
+      cancelBtn.onclick = async () => {
+        if (!state.busyCancellable) return;
+        cancelBtn.disabled = true;
+        busyText.textContent = "正在取消审核…";
+        try { await apiJson("/api/audit/cancel", "POST", {}); } catch (e) { /* ignore */ }
+      };
+    }
     showBusy(text);
     await new Promise((r) => setTimeout(r, 40));
     try {
       const live = await api("/api/live");
       state.aiBaselineSeq = live.seq || 0;
+      if (live.progress && live.progress.message) busyText.textContent = live.progress.message;
+      if (cancelBtn && state.busyCancellable && live.progress) cancelBtn.classList.toggle("hidden", !live.progress.cancellable);
       renderAiLive(live);
     } catch (e) { state.aiBaselineSeq = 0; }
     startAiLivePolling();
@@ -223,6 +281,11 @@
       return await fn();
     } finally {
       stopAiLivePolling();
+      state.busyCancellable = false;
+      if (cancelBtn) {
+        cancelBtn.classList.add("hidden");
+        cancelBtn.onclick = null;
+      }
       const box = document.getElementById("aiLiveBox");
       if (box) box.classList.add("hidden");
       hideBusy();
@@ -245,9 +308,18 @@
     state.overview = await api("/api/overview");
     const mode = document.getElementById("modePill");
     if (mode) {
-      mode.textContent = state.overview.llm_enabled ? "大模型已开启" : "大模型未开启";
-      mode.className = "pill " + (state.overview.llm_enabled ? "pill-purple" : "pill-ok");
-      mode.title = state.overview.llm_status || "";
+      const o = state.overview || {};
+      if (!o.llm_enabled) {
+        mode.textContent = "大模型未开启";
+        mode.className = "pill pill-ok";
+      } else if (o.llm_configured === false) {
+        mode.textContent = "未填写 API Key";
+        mode.className = "pill pill-warn";
+      } else {
+        mode.textContent = "大模型已开启";
+        mode.className = "pill pill-purple";
+      }
+      mode.title = o.llm_status || "";
     }
     const dir = document.getElementById("dataDirTop");
     if (dir) dir.textContent = state.overview.data_dir || "";
@@ -265,6 +337,7 @@
       document.body.style.overflow = "";
       state.findingFilter = "all";
       state.docFindingFilter = "all";
+      state.lastAuditBanner = null;
     }
     document.querySelectorAll(".nav-item").forEach((btn) => btn.classList.toggle("active", btn.dataset.nav === (state.view === "case" ? "cases" : state.view)));
     mainEl.innerHTML = '<div class="loading-block">正在加载…</div>';
@@ -280,7 +353,7 @@
         await loadFeedback();
         renderFeedback();
       } else if (state.view === "skills") {
-        state.skills = (await api("/api/skills")).skills || [];
+        await loadSkills();
         renderSkills();
       } else if (state.view === "kb") {
         await loadKb();
@@ -328,6 +401,12 @@
   async function loadFeedback() {
     const q = state.feedbackFilter ? `?status=${encodeURIComponent(state.feedbackFilter)}` : "";
     state.feedback = (await api("/api/feedback" + q)).feedback || [];
+  }
+  async function loadSkills() {
+    const q = state.skillsDocType ? `?doc_type=${encodeURIComponent(state.skillsDocType)}` : "";
+    const data = await api("/api/skills" + q);
+    state.skills = data.skills || [];
+    state.skillsTotal = data.total || state.skills.length;
   }
   async function loadKb() {
     const p = new URLSearchParams();
@@ -430,7 +509,11 @@
 
   function renderCases() {
     const o = state.overview || {};
-    const cases = state.cases || [];
+    const allCases = state.cases || [];
+    const kw = (state.caseKeyword || "").trim().toLowerCase();
+    const cases = kw
+      ? allCases.filter((c) => [c.patient_name, c.inpatient_no, c.case_code, c.bed_no, c.department].some((v) => String(v || "").toLowerCase().includes(kw)))
+      : allCases;
     const cardMode = state.caseView === "card";
     const pageSize = CASE_PAGE_SIZE[cardMode ? "card" : "list"];
     const totalPages = Math.max(1, Math.ceil(cases.length / pageSize));
@@ -476,8 +559,11 @@
       </div>
       <div class="card" id="caseListCard">
         <div class="row-between" style="margin-bottom:10px;">
-          <div class="card-title" style="margin:0;">病例列表 <span class="muted xs">（${cases.length}）</span></div>
+          <div class="card-title" style="margin:0;">病例列表 <span class="muted xs">（${cases.length}${kw ? ` / 共 ${allCases.length}` : ""}）</span></div>
           <div class="row" style="gap:8px;">
+            <input class="input inline-input" id="caseSearch" style="width:220px;" placeholder="搜索姓名 / 住院号 / 病例编号 / 床号" value="${esc(state.caseKeyword || "")}">
+            <button class="btn btn-sm btn-primary" data-action="case-search">搜索</button>
+            ${kw ? '<button class="btn btn-sm" data-action="case-search-reset">重置</button>' : ""}
             <span class="muted xs">最近创建在前</span>
             <div class="view-toggle" role="group" aria-label="切换病例展示样式">
               <button class="${cardMode ? "" : "active"}" data-action="case-view" data-view="list" title="列表：一行显示一个病例，信息紧凑">☰ 列表</button>
@@ -485,7 +571,7 @@
             </div>
           </div>
         </div>
-        ${cases.length ? `${listHtml}${casePagerHTML(cases.length, state.casePage, totalPages)}` : '<div class="empty-hint">还没有病例。<br>直接在上方拖入或选择 PDF 文件，系统会自动识别患者信息、建立病例并开始智能质检。</div>'}
+        ${cases.length ? `${listHtml}${casePagerHTML(cases.length, state.casePage, totalPages)}` : `<div class="empty-hint">${kw ? "没有匹配的病例，请调整搜索关键词或点击重置。" : "还没有病例。<br>直接在上方拖入或选择 PDF 文件，系统会自动识别患者信息、建立病例并开始智能质检。"}</div>`}
       </div>`;
     bindHomeUpload();
   }
@@ -726,8 +812,9 @@
     const findings = data.findings || [];
     const last = data.last_audit;
     const scopeLabel = last && last.document_id ? `聚焦文书《${esc(last.document_title || "已删除文书")}》` : "全量审核";
+    const coverage = last && last.pages_total ? ` ｜ 纳入 ${last.pages_included || 0}/${last.pages_total} 页` : "";
     return last && last.status === "ok"
-      ? `最近审核：${scopeLabel} ｜ 模型 ${esc(last.model || "—")} ｜ 当前问题 ${findings.length} 条 ｜ tokens ${last.total_tokens || 0} ｜ 使用技能 ${(last.skills_json || []).length} 个 ｜ 知识条款 ${(last.kb_ids_json || []).length} 条`
+      ? `最近审核：${scopeLabel}${coverage} ｜ 模型 ${esc(last.model || "—")} ｜ 当前问题 ${findings.length} 条 ｜ tokens ${last.total_tokens || 0} ｜ 使用技能 ${(last.skills_json || []).length} 个 ｜ 知识条款 ${(last.kb_ids_json || []).length} 条`
       : last && last.status === "failed" ? `最近审核失败：${esc(last.error_message || "未知错误")}` : "尚未审核：点击右上角“全量智能审核”或文书上的“审核此文书”，将按文书技能包 + 本地知识库检索后交给大模型分析。";
   }
 
@@ -834,6 +921,7 @@
           </div>
         </div>
       </div>
+      ${state.lastAuditBanner ? `<div class="audit-result-banner">${esc(state.lastAuditBanner)}</div>` : ""}
       <div class="detail-grid${state.focusDoc ? " focus-mode" : ""}">
         <div class="panel doc-panel">
           <div class="panel-head"><span>文书 <span class="count">${docs.length}</span></span><button class="linklike" data-action="upload-pdf" title="上传 HIS 导出的护理文书 PDF（支持一次多选）">＋ 上传</button></div>
@@ -1045,27 +1133,56 @@
       const res = await withBusy("正在解析 PDF、自动识别患者信息并建立病例（新病例自动质检；归并到已有病例的文书由你选择审核）…", async () => {
         const resp = await fetch("/api/import", { method: "POST", body: fd });
         const data = await resp.json().catch(() => null);
-        if (!resp.ok || (data && data.ok === false)) throw new Error((data && data.error) || "导入失败");
+        if (!resp.ok) {
+          const detail = ((data && data.errors) || []).map((e) => `${e.name}：${e.error}`).join("\n");
+          throw new Error((data && data.error) || detail || `导入失败（${resp.status}）`);
+        }
+        if (!data) throw new Error("导入失败：服务返回内容为空");
+        if (!(data.cases || []).length && !(data.warnings || []).length && (data.errors || []).length) {
+          return { data, auditErrors: [], cancelled: false, skipped: 0 };
+        }
         const auditErrors = [];
         let skipped = 0;
+        let cancelled = false;
+        const newCases = (data.cases || []).filter((entry) => entry.created_case);
+        let audited = 0;
         for (const entry of data.cases || []) {
           // 归并到已有病例时不自动全量审核，避免消耗大量 tokens，由用户在病例页选择审核哪份文书
           if (!entry.created_case) { skipped += 1; continue; }
+          audited += 1;
+          busyText.textContent = `正在智能审核第 ${audited}/${newCases.length} 个新病例：${entry.case.case_code || ""} ${entry.case.patient_name || ""}（模型可能耗时 1-2 分钟，可点击“取消审核”）…`;
           try {
-            await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", {});
+            const auditedRes = await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", {});
+            if (auditedRes && auditedRes.cancelled) {
+              cancelled = true;
+              auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：审核已取消`);
+              break;
+            }
           } catch (err) {
-            auditErrors.push(err.message);
+            if (String(err.message || "").includes("审核已取消")) {
+              cancelled = true;
+              auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：审核已取消`);
+              break;
+            }
+            auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${err.message}`);
           }
         }
-        return { data, auditErrors, skipped };
-      });
+        return { data, auditErrors, skipped, cancelled };
+      }, { cancellable: true });
       const data = res.data;
       const errs = data.errors || [];
+      const warnings = data.warnings || [];
+      const duplicates = data.duplicates || [];
       if (data.cases && data.cases.length) {
         const docCount = data.cases.reduce((n, c) => n + ((c.documents || []).length), 0);
         await loadOverview();
         state.cases = (await api("/api/cases")).cases || [];
-        toast(`已导入 ${docCount} 份 PDF，自动建立/归并 ${data.cases.length} 个病例${res.skipped ? "；归并到已有病例的文书未自动审核，请选择“审核此文书”或“全量智能审核”" : ""}`);
+        state.casePage = 1;
+        state.caseKeyword = "";
+        const bits = [`已导入 ${docCount} 份 PDF，自动建立/归并 ${data.cases.length} 个病例`];
+        if (duplicates.length) bits.push(`跳过重复 ${duplicates.length} 份`);
+        if (res.skipped) bits.push("归并到已有病例的文书未自动审核，请选择“审核此文书”或“全量智能审核”");
+        if (res.cancelled) bits.push("本次审核已取消");
         if (data.cases.length === 1) {
           const firstNew = (data.cases[0].documents || [])[0];
           state.selectedDocId = firstNew ? firstNew.id : null;
@@ -1073,16 +1190,38 @@
           state.highlightFindingId = null;
           state.findingFilter = "all";
           state.docFindingFilter = "all";
+          state.lastAuditBanner = null;
           navigate(`#/case/${data.cases[0].case.id}`);
         } else {
           renderCases();
         }
-        if (res.auditErrors.length) {
-          toast("智能审核未完成，详见错误弹窗与运行日志", "err");
-          showErrorModal("智能审核失败", res.auditErrors.join("\n\n"));
-        }
+        toast(bits.join("；"));
+      } else if (warnings.length && !errs.length) {
+        await loadOverview();
+        state.cases = (await api("/api/cases")).cases || [];
+        state.casePage = 1;
+        renderCases();
+      } else if (errs.length) {
+        toast("导入失败，请查看错误明细", "err");
       }
-      if (errs.length) toast(errs.map((e) => `${e.name}：${e.error}`).join("；"), "err");
+      const noticeLines = [];
+      if (errs.length) {
+        noticeLines.push("【导入失败的文件】");
+        errs.forEach((e) => noticeLines.push(`• ${e.name}：${e.error}`));
+      }
+      if (warnings.length) {
+        noticeLines.push("【导入提醒】");
+        warnings.forEach((w) => noticeLines.push(`• ${w.name}：${w.message}`));
+      }
+      const realAuditErrors = res.auditErrors.filter((e) => !e.includes("审核已取消"));
+      if (res.auditErrors.length) {
+        noticeLines.push("【智能审核未完成】");
+        res.auditErrors.forEach((e) => noticeLines.push(`• ${e}`));
+      }
+      if (noticeLines.length) {
+        const hasFailure = !!errs.length || !!realAuditErrors.length;
+        showNoticeModal(hasFailure ? "导入/审核结果（有失败项）" : "导入完成（有提醒）", noticeLines, hasFailure ? "err" : "note");
+      }
     } catch (err) {
       toast(err.message, "err");
       showErrorModal("导入失败", err.message);
@@ -1097,29 +1236,40 @@
       const res = await withBusy("正在解析 PDF、识别姓名与病案号并核对患者归属（文字型 PDF 不调用 OCR）…", async () => {
         const resp = await fetch(`/api/cases/${state.caseId}/documents`, { method: "POST", body: fd });
         const data = await resp.json().catch(() => null);
-        if (!resp.ok || (data && data.ok === false)) throw new Error((data && data.error) || "上传失败");
+        if (!resp.ok) throw new Error((data && data.error) || `上传失败（${resp.status}）`);
+        if (!data) throw new Error("上传失败：服务返回内容为空");
         return data;
       });
       const attached = res.documents || [];
       const reassigned = res.reassigned || [];
       const warnings = res.warnings || [];
-      const errCount = (res.errors || []).length;
+      const errors = res.errors || [];
       if (attached.length) {
         state.selectedDocId = attached[0].id;
         state.pageIndex = 1;
+        state.docFindingFilter = "all";
       }
       await loadCaseData(state.caseId);
       renderCasePage();
       if (reassigned.length) showOtherPatientDocsModal(reassigned, state.caseData && state.caseData.case);
       if (attached.length) {
-        toast(`已上传 ${attached.length} 份 PDF${errCount ? `，${errCount} 个失败` : ""}，请点击新文书的“审核此文书”或“全量智能审核”更新问题清单`);
+        toast(`已上传 ${attached.length} 份 PDF${errors.length ? `，${errors.length} 个失败` : ""}，请点击新文书的“审核此文书”或“全量智能审核”更新问题清单`);
       } else if (reassigned.length) {
         toast(`已识别并分离 ${reassigned.length} 份其他患者的文书，未归入当前病例`);
       }
-      if (warnings.length) toast(warnings.map((w) => `${w.name}：${w.message}`).join("；"), "err");
-      if (errCount) toast((res.errors || []).map((e) => `${e.name}：${e.error}`).join("；"), "err");
+      const lines = [];
+      if (errors.length) {
+        lines.push("【上传失败】");
+        errors.forEach((e) => lines.push(`• ${e.name}：${e.error}`));
+      }
+      if (warnings.length) {
+        lines.push("【上传提醒】");
+        warnings.forEach((w) => lines.push(`• ${w.name}：${w.message}`));
+      }
+      if (lines.length) showNoticeModal(errors.length ? "上传结果（有失败项）" : "上传提醒", lines, errors.length ? "err" : "note");
     } catch (err) {
       toast(err.message, "err");
+      showErrorModal("上传失败", err.message);
     }
   }
 
@@ -1134,13 +1284,21 @@
         doc
           ? `正在聚焦审核《${docTitle}》并调用大模型（实时输出见下方）…`
           : "正在组装全量病例摘要、技能包与知识库条款并调用大模型（实时输出见下方）…",
-        () => apiJson(`/api/cases/${state.caseId}/audit`, "POST", doc ? { document_id: doc.id } : {})
+        () => apiJson(`/api/cases/${state.caseId}/audit`, "POST", doc ? { document_id: doc.id } : {}),
+        { cancellable: true }
       );
+      if (res && res.cancelled) {
+        toast("已取消本次审核");
+        return;
+      }
       const r = res.result || {};
       const newCount = r.new_findings_count != null ? r.new_findings_count : (r.findings_count || 0);
       const matchedCount = r.matched_findings_count || 0;
+      const usage = r.usage || {};
+      const coverage = r.pages_total ? ` ｜ 纳入 ${r.pages_included || 0}/${r.pages_total} 页` : "";
       const scopeText = doc ? `《${docTitle}》审核完成` : "全量审核完成";
-      toast(`${scopeText}：本次新增 ${newCount} 条${matchedCount ? `、命中已有 ${matchedCount} 条` : ""}，当前共 ${r.findings_count || 0} 条问题，消耗 tokens ${(r.usage || {}).total_tokens || 0}`);
+      state.lastAuditBanner = `${scopeText} ｜ 模型 ${r.model || "—"}${coverage} ｜ 新增 ${newCount} 条${matchedCount ? ` / 命中已有 ${matchedCount} 条` : ""} / 当前共 ${r.findings_count || 0} 条问题 ｜ tokens ${usage.total_tokens || 0}`;
+      toast(`${scopeText}：本次新增 ${newCount} 条${matchedCount ? `、命中已有 ${matchedCount} 条` : ""}，当前共 ${r.findings_count || 0} 条问题${coverage}，消耗 tokens ${usage.total_tokens || 0}`);
       state.highlightFindingId = null;
       state.findingFilter = "all";
       state.docFindingFilter = doc ? doc.id : "all";
@@ -1149,6 +1307,10 @@
       await loadCaseData(state.caseId);
       renderCasePage();
     } catch (err) {
+      if (String(err.message || "").includes("审核已取消")) {
+        toast("已取消本次审核");
+        return;
+      }
       toast(err.message, "err");
       showErrorModal(doc ? `《${docTitle}》智能审核失败` : "全量智能审核失败", err.message);
     }
@@ -1172,11 +1334,11 @@
         </div>
         <div style="font-weight:600;margin-bottom:3px;">${esc(f.content || "")}</div>
         ${f.expected ? `<div class="item-text">期望：${esc(f.expected)}</div>` : ""}
-        ${f.finding_title ? `<div class="item-quote" style="margin-top:6px;">关联问题：${esc(f.finding_title)}<br>${esc(f.finding_reason || "")}</div>` : ""}
+        ${f.finding_title ? `<div class="item-quote" style="margin-top:6px;">关联问题：${esc(f.finding_title)}<br>${esc(f.finding_reason || "")}${f.finding_evidence ? `<br><span class="muted xs">证据：${esc(f.finding_evidence)}</span>` : ""}</div>` : ""}
         ${f.resolution_id ? `<div class="item-text" style="margin-top:6px;">已处理：${esc(f.resolution_target === "skill" ? "技能包" : "知识库")} ${esc(f.resolution_id)} v${esc(f.resolution_version || 1)}　${esc(f.resolution_summary || "")}</div>` : ""}
         <div class="item-actions">
           ${f.status === "pending" ? `<button class="btn btn-xs btn-primary" data-action="process-feedback" data-id="${f.id}">处理 / AI 生成纠偏草稿</button><button class="btn btn-xs" data-action="dismiss-feedback" data-id="${f.id}">忽略</button>` : ""}
-          ${f.status !== "pending" ? `<button class="btn btn-xs" data-action="process-feedback" data-id="${f.id}">查看 / 再次处理</button>` : ""}
+          ${f.status !== "pending" ? `<button class="btn btn-xs" data-action="process-feedback" data-id="${f.id}">查看 / 再次处理</button><button class="btn btn-xs" data-action="reopen-feedback" data-id="${f.id}">重新打开</button>` : ""}
           <button class="btn btn-xs" data-action="feedback-manual-draft" data-id="${f.id}">手动转技能/知识</button>
         </div>
       </div>`).join("");
@@ -1275,7 +1437,7 @@
         <div class="row" style="margin-bottom:4px;">${badge(fb.code, "badge-muted")} ${badge(fb.feedback_type || "其他", "badge-info")} ${fb.doc_type ? badge(docTypeName(fb.doc_type), "badge-muted") : ""} ${fb.case_code ? badge(`病例 ${fb.case_code}`, "badge-muted") : ""} ${badge(FB_STATUS[fb.status] || fb.status, "badge-warn")}</div>
         <div style="font-weight:600;white-space:pre-wrap;">${esc(fb.content || "")}</div>
         ${fb.expected ? `<div class="item-text">期望：${esc(fb.expected)}</div>` : ""}
-        ${fb.finding_title ? `<div class="item-quote">关联问题：${esc(fb.finding_title)}<br>${esc(fb.finding_reason || "")}</div>` : ""}
+        ${fb.finding_title ? `<div class="item-quote">关联问题：${esc(fb.finding_title)}<br>${esc(fb.finding_reason || "")}${fb.finding_evidence ? `<br><span class="muted xs">证据：${esc(fb.finding_evidence)}</span>` : ""}</div>` : ""}
         ${fb.resolution_id ? `<div class="item-text">上次处理：${esc(fb.resolution_target === "skill" ? "技能包" : "知识库")} ${esc(fb.resolution_id)} v${esc(fb.resolution_version || 1)}　${esc(fb.resolution_summary || "")}</div>` : ""}
       </div>
       <div class="row" style="margin-bottom:10px;">
@@ -1389,12 +1551,19 @@
           <button class="btn btn-xs" data-action="skill-history" data-id="${esc(s.id)}">历史版本</button>
         </div>
       </div>`).join("");
+    const docFilterOpts = [`<option value="" ${!state.skillsDocType ? "selected" : ""}>全部文书类型</option>`, ...DOC_TYPES.map(([code, name]) => `<option value="${code}" ${state.skillsDocType === code ? "selected" : ""}>${esc(name)}（${code}）</option>`)].join("");
     mainEl.innerHTML = `
       <div class="page-head">
-        <div><h1 class="page-title">技能包</h1><div class="page-sub">按文书类型维护审核 Prompt 技能：怎么查、检查重点、可以忽略、重点检查、输出要求。共 ${items.length} 个。</div></div>
+        <div><h1 class="page-title">技能包</h1><div class="page-sub">按文书类型维护审核 Prompt 技能：怎么查、检查重点、可以忽略、重点检查、输出要求。共 ${state.skillsTotal || items.length} 个，当前显示 ${items.length} 个。</div></div>
         <div class="row"><button class="btn btn-primary" data-action="new-skill">＋ 新建技能</button></div>
       </div>
-      <div class="grid-cards">${cards || '<div class="card"><div class="empty-hint">暂无技能包</div></div>'}</div>`;
+      <div class="card" style="margin-bottom:12px;">
+        <div class="row">
+          <select class="select inline-input" id="skillsDocType" data-change="skills-doc-type" style="min-width:210px;">${docFilterOpts}</select>
+          <span class="muted xs">筛选某个文书类型时，会同时显示“全局通用”技能</span>
+        </div>
+      </div>
+      <div class="grid-cards">${cards || '<div class="card"><div class="empty-hint">当前筛选下暂无技能包</div></div>'}</div>`;
   }
 
   async function openSkillEditor(entryId, focusHistory) {
@@ -1439,7 +1608,7 @@
             else await apiJson("/api/skills", "POST", body);
             closeModal();
             toast("技能已保存并生成新版本");
-            state.skills = (await api("/api/skills")).skills || [];
+            await loadSkills();
             if (state.view === "skills") renderSkills();
           } catch (err) { toast(err.message, "err"); }
         });
@@ -1453,7 +1622,7 @@
             await apiJson(`/api/skills/${encodeURIComponent(entryId)}/restore`, "POST", { version: parseInt(btn.dataset.verRestore, 10) });
             closeModal();
             toast("已回滚并生成新版本");
-            state.skills = (await api("/api/skills")).skills || [];
+            await loadSkills();
             if (state.view === "skills") renderSkills();
           } catch (err) { toast(err.message, "err"); }
         }));
@@ -1568,6 +1737,10 @@
   // ------------------------------------------------------------------ 模型日志与设置
   function providerRowHTML(p) {
     const hasKey = !!p.has_key;
+    const effort = String(p.reasoning_effort || "").trim();
+    const efforts = ["", "none", "low", "medium", "high"];
+    if (effort && !efforts.includes(effort)) efforts.push(effort);
+    const effortOptions = efforts.map((v) => `<option value="${esc(v)}" ${effort === v ? "selected" : ""}>${v ? esc(v) : "默认（不发送该参数）"}</option>`).join("");
     return `
       <div class="provider-row" data-provider-row data-key="${esc(p.key || "")}">
         <div class="provider-head">
@@ -1579,6 +1752,8 @@
         <div class="provider-fields">
           <div class="field"><label>显示名称</label><input class="input provider-name" value="${esc(p.name || "")}" placeholder="如：SenseNova（商汤）"></div>
           <div class="field"><label>模型 ID</label><input class="input provider-model" value="${esc(p.model || "")}" placeholder="如：deepseek-flash"></div>
+          <div class="field"><label>推理强度（reasoning_effort，可选）</label><select class="select provider-reasoning-effort">${effortOptions}</select></div>
+          <div class="field"><label>接口类型</label><input class="input" value="OpenAI 兼容 Chat Completions" disabled></div>
           <div class="field provider-span2"><label>Base URL（OpenAI 兼容接口）</label><input class="input provider-base-url" value="${esc(p.base_url || "")}" placeholder="https://.../v1"></div>
           <div class="field provider-span2"><label>API Key ${hasKey ? "（已配置，留空表示不修改）" : "（未配置，填写后即可调用）"}</label><input class="input provider-api-key" type="password" autocomplete="new-password" placeholder="${hasKey ? "已配置；如需更换请重新输入" : "请输入 API Key"}"></div>
         </div>
@@ -1606,6 +1781,9 @@
       </tr>`).join("");
     const sum = callsData.summary || {};
     const providerConfigs = s.all_provider_configs || [];
+    const llmReady = !!settings.llm_enabled && (s.providers || []).length > 0;
+    const statusLabel = !settings.llm_enabled ? "大模型辅助未开启" : (llmReady ? (s.status || "大模型已开启") : "未配置可用 API Key");
+    const statusBadgeCls = llmReady ? "badge-purple" : (settings.llm_enabled ? "badge-warn" : "badge-ok");
     const providerSummary = providerConfigs.map((p) => `${esc(p.name)}（${esc(p.model)}${p.has_key ? "" : "，未填密钥"}）`).join("　") || "未配置模型，请在上方新增";
     const sourceText = s.provider_source === "custom" ? "本机自定义配置（config/llm_defaults.json）" : s.provider_source === "env" ? "环境变量配置（CHART_PROOF_V8_LLM_DEFAULTS）" : "内置默认云端模型";
     mainEl.innerHTML = `
@@ -1625,7 +1803,7 @@
         <div class="muted xs" style="margin-top:6px;">当前配置来源：${esc(sourceText)}　·　本机模型配置文件：<span class="mono">${esc(s.provider_config_path || "")}</span></div>
       </div>
       <div class="card" style="margin-bottom:12px;">
-        <div class="card-title">大模型设置 ${badge(s.status || "—", settings.llm_enabled ? "badge-purple" : "badge-ok")}</div>
+        <div class="card-title">大模型设置 ${badge(statusLabel, statusBadgeCls)}</div>
         <div class="kv" style="margin-bottom:10px;">
           <div class="k">可用模型</div><div class="v">${providerSummary}</div>
           <div class="k">数据目录</div><div class="v mono xs">${esc(s.data_dir || "")}</div>
@@ -1634,8 +1812,9 @@
         <div class="row" style="gap:16px;margin-bottom:10px;">
           <label class="checkbox"><input type="checkbox" id="setLlmEnabled" ${settings.llm_enabled ? "checked" : ""}> 启用大模型辅助</label>
           <label class="checkbox"><input type="checkbox" id="setLlmMask" ${settings.mask !== false ? "checked" : ""}> 发送前脱敏患者标识</label>
-          <label class="checkbox"><input type="checkbox" id="setLlmShift" ${settings.shift_dates !== false ? "checked" : ""}> 日期保序平移（D0/D1…）</label>
+          <label class="checkbox"><input type="checkbox" id="setLlmShift" ${settings.shift_dates !== false ? "checked" : ""}> 日期保序平移（【D0】【D1】…）</label>
           <div class="field" style="width:150px;"><label>单次超时（秒）</label><input class="input" id="setLlmTimeout" type="number" min="10" max="600" value="${esc(settings.timeout || 120)}"></div>
+          <div class="field" style="width:190px;"><label>输出 max_tokens 上限</label><input class="input" id="setLlmMaxTokens" type="number" min="1024" max="131072" value="${esc(settings.max_tokens || 32768)}"></div>
         </div>
         <div class="row">
           <button class="btn btn-primary" data-action="save-llm-settings">保存设置</button>
@@ -1649,7 +1828,7 @@
         <div class="stat-card"><div class="stat-num">${sum.completion_tokens || 0}</div><div class="stat-label">输出 Completion tokens</div></div>
       </div>
       <div class="card">
-        <div class="card-title">调用日志 <span class="muted xs">（最近 ${(callsData.calls || []).length} 条）</span></div>
+        <div class="card-title">调用日志 <span class="muted xs">（最近 ${(callsData.calls || []).length} 条；上方统计为全部调用累计）</span></div>
         <div class="table-wrap">
           <table class="tbl">
             <thead><tr><th>时间</th><th>类型</th><th>模型</th><th>病例</th><th>状态</th><th>Prompt</th><th>Completion</th><th>Total</th><th>耗时</th><th>错误</th><th></th></tr></thead>
@@ -1694,6 +1873,7 @@
         mask: document.getElementById("setLlmMask").checked,
         shift_dates: document.getElementById("setLlmShift").checked,
         timeout: parseInt(document.getElementById("setLlmTimeout").value, 10) || 120,
+        max_tokens: parseInt((document.getElementById("setLlmMaxTokens") || {}).value, 10) || 32768,
       });
       toast("设置已保存");
       await loadOverview();
@@ -1714,7 +1894,9 @@
       const baseUrl = row.querySelector(".provider-base-url").value.trim();
       if (!model || !baseUrl) throw new Error("请完整填写每个模型的 Base URL 和模型 ID");
       if (!/^https?:\/\//i.test(baseUrl)) throw new Error("Base URL 需要以 http:// 或 https:// 开头");
-      providers.push({ key, name: name || model, base_url: baseUrl, model });
+      const effortEl = row.querySelector(".provider-reasoning-effort");
+      const reasoningEffort = effortEl ? effortEl.value : "";
+      providers.push({ key, name: name || model, base_url: baseUrl, model, reasoning_effort: reasoningEffort });
       const apiKey = row.querySelector(".provider-api-key").value.trim();
       if (apiKey) keys[key] = apiKey;
     });
@@ -1729,7 +1911,7 @@
     let key = "";
     do { key = `custom-${n++}`; } while (used.has(key));
     const holder = document.createElement("div");
-    holder.innerHTML = providerRowHTML({ key, name: "", base_url: "", model: "", has_key: false });
+    holder.innerHTML = providerRowHTML({ key, name: "", base_url: "", model: "", reasoning_effort: "", has_key: false });
     const row = holder.firstElementChild;
     const empty = list.querySelector(".empty-hint");
     if (empty) empty.remove();
@@ -1738,15 +1920,19 @@
     if (first) first.focus();
   }
 
-  async function saveLlmProviders() {
+  async function saveLlmProviders(silent) {
     try {
       const payload = collectProviderConfigs();
       await apiJson("/api/llm/providers", "PUT", payload);
-      toast("模型与 API Key 已保存");
+      if (!silent) toast("模型与 API Key 已保存");
       await loadOverview();
       await loadLlmPage();
       renderLlmPage();
-    } catch (err) { toast(err.message, "err"); }
+      return true;
+    } catch (err) {
+      toast(err.message, "err");
+      return false;
+    }
   }
 
   async function clearProviderKey(key) {
@@ -1773,6 +1959,12 @@
 
   async function testLlm() {
     try {
+      // 如果用户在模型配置区填了新 API Key 但尚未点保存，测试连接前先自动保存，避免测到旧配置
+      const pendingKey = Array.from(document.querySelectorAll("#providerConfigList .provider-api-key")).some((el) => el.value.trim());
+      if (pendingKey) {
+        const saved = await saveLlmProviders(true);
+        if (!saved) return;
+      }
       const res = await withBusy("正在测试大模型连接（实时输出见下方）…", () => apiJson("/api/settings/test", "POST", {}));
       if (res.ok) {
         openModal({
@@ -1801,9 +1993,19 @@
       else if (action === "new-case") openNewCaseModal();
       else if (action === "case-view") setCaseView(el.dataset.view);
       else if (action === "case-page") changeCasePage(parseInt(el.dataset.page, 10));
+      else if (action === "case-search") {
+        state.caseKeyword = ((document.getElementById("caseSearch") || {}).value || "").trim();
+        state.casePage = 1;
+        renderCases();
+      }
+      else if (action === "case-search-reset") {
+        state.caseKeyword = "";
+        state.casePage = 1;
+        renderCases();
+      }
       else if (action === "open-case") { state.selectedDocId = null; state.pageIndex = 1; state.highlightFindingId = null; navigate(`#/case/${id}`); }
       else if (action === "delete-case") {
-        const ok = await confirmDialog("删除病例", "将删除该病例及其文书、问题、反馈记录（原始 PDF 文件保留在数据目录）。确定删除吗？", "删除", true);
+        const ok = await confirmDialog("删除病例", "将删除该病例的全部文书、问题、审核记录以及原始 PDF 文件和页面缓存，删除后无法恢复；历史反馈记录与反馈归档会保留。确定删除吗？", "删除", true);
         if (ok) { await api(`/api/cases/${id}`, { method: "DELETE" }); toast("病例已删除"); await handleRoute(); }
       } else if (action === "back-cases") navigate("#/cases");
       else if (action === "edit-case-info") openCaseInfoModal();
@@ -1853,6 +2055,7 @@
       else if (action === "process-feedback") await openFeedbackProcessor(id, false);
       else if (action === "feedback-manual-draft") await openFeedbackProcessor(id, true);
       else if (action === "dismiss-feedback") { await apiJson(`/api/feedback/${id}`, "PATCH", { status: "dismissed" }); await loadFeedback(); renderFeedback(); }
+      else if (action === "reopen-feedback") { await apiJson(`/api/feedback/${id}`, "PATCH", { status: "pending" }); toast("反馈已重新打开为待处理"); await loadFeedback(); renderFeedback(); }
       else if (action === "new-skill") await openSkillEditor(null);
       else if (action === "edit-skill") await openSkillEditor(el.dataset.id, false);
       else if (action === "skill-history") await openSkillEditor(el.dataset.id, true);
@@ -1913,6 +2116,10 @@
       const raw = el.value;
       state.docFindingFilter = raw === "all" || raw === "cross" ? raw : (parseInt(raw, 10) || "all");
       updateFindingsList(true);
+    } else if (el.dataset.change === "skills-doc-type") {
+      state.skillsDocType = el.value || "";
+      await loadSkills();
+      renderSkills();
     }
   });
 
@@ -1921,6 +2128,12 @@
     if (btn) closeModal();
   });
   document.addEventListener("keydown", (e) => {
+    if (e.target && e.target.id === "caseSearch" && e.key === "Enter") {
+      state.caseKeyword = String(e.target.value || "").trim();
+      state.casePage = 1;
+      renderCases();
+      return;
+    }
     if (e.key !== "Escape") return;
     if (state.fullscreen) {
       toggleFullscreen(false);

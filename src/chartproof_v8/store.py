@@ -10,9 +10,9 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any
 
-from chartproof.util import now_iso
+from .util import now_iso
 
-from .config import ROOT, V8Paths
+from .config import V8Paths
 
 # ------------------------------------------------------------------ 文书类型与默认技能
 
@@ -331,7 +331,12 @@ class MarkdownCollection:
         current = self.get(entry_id)
         if current is None:
             return []
-        out = [{"version": current["version"], "content": dump_markdown(current, current["body"]), "is_current": True, "updated_at": current["updated_at"]}]
+        clean_meta = {
+            k: current.get(k)
+            for k in ("id", "name", "title", "category", "doc_types", "tags", "version", "enabled", "score", "updated_at")
+            if current.get(k) is not None
+        }
+        out = [{"version": current["version"], "content": dump_markdown(clean_meta, current["body"]), "is_current": True, "updated_at": current["updated_at"]}]
         arch_dir = self.versions_dir / entry_id
         if arch_dir.is_dir():
             for path in arch_dir.glob("v*.md"):
@@ -708,7 +713,7 @@ CATEGORY_DOC_TYPES = {
 def _seed_knowledge_files(collection: MarkdownCollection) -> int:
     if collection.list():
         return 0
-    preset = ROOT / "src" / "chartproof" / "presets" / "quality_standards.json"
+    preset = Path(__file__).resolve().parent / "presets" / "quality_standards.json"
     try:
         data = json.loads(preset.read_text(encoding="utf-8"))
     except (OSError, ValueError):
@@ -781,6 +786,7 @@ class V8Store:
                     stored_path TEXT NOT NULL,
                     page_count INTEGER DEFAULT 0,
                     parse_note TEXT,
+                    file_hash TEXT DEFAULT '',
                     created_at TEXT NOT NULL
                 );
                 CREATE TABLE IF NOT EXISTS document_page (
@@ -806,6 +812,8 @@ class V8Store:
                     skills_json TEXT DEFAULT '[]',
                     kb_ids_json TEXT DEFAULT '[]',
                     findings_count INTEGER DEFAULT 0,
+                    pages_total INTEGER DEFAULT 0,
+                    pages_included INTEGER DEFAULT 0,
                     error_message TEXT,
                     created_at TEXT NOT NULL,
                     finished_at TEXT
@@ -835,6 +843,7 @@ class V8Store:
                     finding_title TEXT,
                     finding_reason TEXT,
                     finding_evidence TEXT,
+                    case_code TEXT,
                     doc_type TEXT,
                     feedback_type TEXT,
                     content TEXT NOT NULL,
@@ -877,6 +886,18 @@ class V8Store:
             run_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(audit_run)").fetchall()}
             if "document_id" not in run_cols:
                 self.conn.execute("ALTER TABLE audit_run ADD COLUMN document_id INTEGER")
+            for col, ddl in (
+                ("pages_total", "INTEGER DEFAULT 0"),
+                ("pages_included", "INTEGER DEFAULT 0"),
+            ):
+                if col not in run_cols:
+                    self.conn.execute(f"ALTER TABLE audit_run ADD COLUMN {col} {ddl}")
+            doc_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(document)").fetchall()}
+            if "file_hash" not in doc_cols:
+                self.conn.execute("ALTER TABLE document ADD COLUMN file_hash TEXT DEFAULT ''")
+            fb_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(feedback)").fetchall()}
+            if "case_code" not in fb_cols:
+                self.conn.execute("ALTER TABLE feedback ADD COLUMN case_code TEXT")
             self.conn.commit()
 
     def close(self) -> None:
@@ -962,11 +983,11 @@ class V8Store:
 
     def delete_case(self, case_id: int) -> None:
         with self._lock:
-            feedback_ids = [r["id"] for r in self.conn.execute("SELECT id FROM feedback WHERE case_id = ?", (case_id,)).fetchall()]
             doc_rows = self.conn.execute("SELECT id, stored_path FROM document WHERE case_id = ?", (case_id,)).fetchall()
             doc_ids = [r["id"] for r in doc_rows]
             self.conn.execute("DELETE FROM finding WHERE case_id = ?", (case_id,))
-            self.conn.execute("DELETE FROM feedback WHERE case_id = ?", (case_id,))
+            # 历史反馈记录与归档 Markdown 属于长期质控资产，不随病例物理删除
+            self.conn.execute("UPDATE feedback SET case_id = NULL WHERE case_id = ?", (case_id,))
             self.conn.execute("DELETE FROM audit_run WHERE case_id = ?", (case_id,))
             self.conn.execute("DELETE FROM llm_call WHERE case_id = ?", (case_id,))
             for did in doc_ids:
@@ -974,7 +995,7 @@ class V8Store:
             self.conn.execute("DELETE FROM document WHERE case_id = ?", (case_id,))
             self.conn.execute("DELETE FROM case_group WHERE id = ?", (case_id,))
             self.conn.commit()
-        # 同步清理本机文件：原始 PDF、页面预览缓存、反馈归档 Markdown
+        # 同步清理本机文件：原始 PDF、页面预览缓存；历史反馈记录与反馈 Markdown 归档保留
         for row in doc_rows:
             self._remove_document_files(int(row["id"]), str(row["stored_path"] or ""))
         case_originals = self.paths.originals_dir / str(case_id)
@@ -985,11 +1006,6 @@ class V8Store:
                 shutil.rmtree(case_originals, ignore_errors=True)
         except OSError:
             pass
-        for fid in feedback_ids:
-            try:
-                (self.paths.feedback_dir / f"{self.fb_code(int(fid))}.md").unlink(missing_ok=True)
-            except OSError:
-                pass
 
     def _remove_document_files(self, document_id: int, stored_path: str) -> None:
         if stored_path:
@@ -1008,12 +1024,12 @@ class V8Store:
             pass
 
     # ---- 文书
-    def add_document(self, case_id: int, *, title: str, doc_type: str | None, original_name: str, stored_path: str, page_count: int, parse_note: str, pages: list[dict[str, Any]]) -> int:
+    def add_document(self, case_id: int, *, title: str, doc_type: str | None, original_name: str, stored_path: str, page_count: int, parse_note: str, pages: list[dict[str, Any]], file_hash: str = "") -> int:
         now = now_iso()
         with self._lock:
             cur = self.conn.execute(
-                "INSERT INTO document (case_id, title, doc_type, original_name, stored_path, page_count, parse_note, created_at) VALUES (?,?,?,?,?,?,?,?)",
-                (case_id, title, doc_type, original_name, stored_path, page_count, parse_note, now),
+                "INSERT INTO document (case_id, title, doc_type, original_name, stored_path, page_count, parse_note, file_hash, created_at) VALUES (?,?,?,?,?,?,?,?,?)",
+                (case_id, title, doc_type, original_name, stored_path, page_count, parse_note, file_hash or "", now),
             )
             doc_id = int(cur.lastrowid)
             for page in pages:
@@ -1038,6 +1054,31 @@ class V8Store:
 
     def get_document(self, document_id: int) -> dict[str, Any] | None:
         return self._one("SELECT * FROM document WHERE id = ?", (document_id,))
+
+    def find_duplicate_document(self, case_id: int, file_hash: str) -> dict[str, Any] | None:
+        """按内容哈希查找同一病例中是否已存在相同 PDF；无哈希的旧文书按需回填哈希后再比对。"""
+        if not file_hash:
+            return None
+        row = self._one("SELECT id, title, original_name, file_hash FROM document WHERE case_id = ? AND file_hash = ? ORDER BY id LIMIT 1", (case_id, file_hash))
+        if row:
+            return row
+        # 旧库文书 file_hash 为空时按原始文件补算，避免重复上传旧文书漏检
+        import hashlib
+
+        for doc in self._rows("SELECT id, title, original_name, stored_path, file_hash FROM document WHERE case_id = ? AND (file_hash IS NULL OR file_hash = '') ORDER BY id", (case_id,)):
+            p = Path(str(doc.get("stored_path") or ""))
+            if not p.is_absolute():
+                p = self.paths.data_dir / p
+            try:
+                if not p.is_file():
+                    continue
+                digest = hashlib.sha256(p.read_bytes()).hexdigest()
+            except OSError:
+                continue
+            self._exec("UPDATE document SET file_hash = ? WHERE id = ?", (digest, int(doc["id"])))
+            if digest == file_hash:
+                return doc
+        return None
 
     def update_document(self, document_id: int, data: dict[str, Any]) -> None:
         allowed = {}
@@ -1113,10 +1154,10 @@ class V8Store:
             (case_id, document_id, now_iso()),
         )
 
-    def finish_audit_run(self, run_id: int, *, status: str, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0, total_tokens: int = 0, skills: list[str] | None = None, kb_ids: list[str] | None = None, findings_count: int = 0, error: str = "") -> None:
+    def finish_audit_run(self, run_id: int, *, status: str, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0, total_tokens: int = 0, skills: list[str] | None = None, kb_ids: list[str] | None = None, findings_count: int = 0, pages_total: int = 0, pages_included: int = 0, error: str = "") -> None:
         self._exec(
-            "UPDATE audit_run SET status = ?, model = ?, prompt_tokens = ?, completion_tokens = ?, total_tokens = ?, skills_json = ?, kb_ids_json = ?, findings_count = ?, error_message = ?, finished_at = ? WHERE id = ?",
-            (status, model, prompt_tokens, completion_tokens, total_tokens, json.dumps(skills or [], ensure_ascii=False), json.dumps(kb_ids or [], ensure_ascii=False), findings_count, error or None, now_iso(), run_id),
+            "UPDATE audit_run SET status = ?, model = ?, prompt_tokens = ?, completion_tokens = ?, total_tokens = ?, skills_json = ?, kb_ids_json = ?, findings_count = ?, pages_total = ?, pages_included = ?, error_message = ?, finished_at = ? WHERE id = ?",
+            (status, model, prompt_tokens, completion_tokens, total_tokens, json.dumps(skills or [], ensure_ascii=False), json.dumps(kb_ids or [], ensure_ascii=False), findings_count, pages_total, pages_included, error or None, now_iso(), run_id),
         )
 
     def last_audit_run(self, case_id: int) -> dict[str, Any] | None:
@@ -1278,12 +1319,36 @@ class V8Store:
         content = str(data.get("content") or "").strip()
         if not content:
             raise ValueError("反馈内容不能为空")
+        finding_id = data.get("finding_id") or None
+        finding_title = finding_reason = finding_evidence = None
+        doc_type = str(data.get("doc_type") or "").strip() or None
+        case_code = None
+        if finding_id:
+            finding = self.get_finding(int(finding_id))
+            if finding:
+                # 提交时固化问题快照，原问题后续被合并/清理后反馈仍能展示当时上下文
+                finding_title = finding.get("title")
+                finding_reason = finding.get("reason")
+                finding_evidence = finding.get("evidence")
+                if not doc_type and finding.get("document_id"):
+                    doc = self.get_document(int(finding["document_id"]))
+                    doc_type = str((doc or {}).get("doc_type") or "").strip() or None
+                if not data.get("case_id") and finding.get("case_id"):
+                    data = {**data, "case_id": finding.get("case_id")}
+        case_id = data.get("case_id") or None
+        if case_id:
+            case = self.get_case(int(case_id))
+            case_code = str((case or {}).get("case_code") or "") or None
         fid = self._exec(
-            "INSERT INTO feedback (case_id, finding_id, doc_type, feedback_type, content, expected, status, created_at) VALUES (?,?,?,?,?,?,'pending',?)",
+            "INSERT INTO feedback (case_id, case_code, finding_id, finding_title, finding_reason, finding_evidence, doc_type, feedback_type, content, expected, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?)",
             (
-                data.get("case_id") or None,
-                data.get("finding_id") or None,
-                str(data.get("doc_type") or "").strip() or None,
+                case_id,
+                case_code,
+                finding_id,
+                finding_title,
+                finding_reason,
+                finding_evidence,
+                doc_type,
                 str(data.get("feedback_type") or "其他").strip(),
                 content,
                 str(data.get("expected") or "").strip() or None,
@@ -1296,7 +1361,7 @@ class V8Store:
         return fb or {}
 
     def list_feedback(self, status: str | None = None) -> list[dict[str, Any]]:
-        sql = "SELECT f.*, c.case_code FROM feedback f LEFT JOIN case_group c ON c.id = f.case_id"
+        sql = "SELECT f.*, COALESCE(f.case_code, c.case_code) AS case_code FROM feedback f LEFT JOIN case_group c ON c.id = f.case_id"
         params: tuple[Any, ...] = ()
         if status:
             sql += " WHERE f.status = ?"
@@ -1308,7 +1373,7 @@ class V8Store:
         return rows
 
     def get_feedback(self, feedback_id: int) -> dict[str, Any] | None:
-        row = self._one("SELECT f.*, c.case_code FROM feedback f LEFT JOIN case_group c ON c.id = f.case_id WHERE f.id = ?", (feedback_id,))
+        row = self._one("SELECT f.*, COALESCE(f.case_code, c.case_code) AS case_code FROM feedback f LEFT JOIN case_group c ON c.id = f.case_id WHERE f.id = ?", (feedback_id,))
         if row:
             row["code"] = self.fb_code(row["id"])
         return row
@@ -1341,6 +1406,8 @@ class V8Store:
             "processed_at": fb.get("processed_at") or "",
         }
         body = f"## 护士长反馈\n{fb.get('content') or ''}\n\n## 期望结果\n{fb.get('expected') or '（未填写）'}\n"
+        if fb.get("finding_title") or fb.get("finding_reason"):
+            body += f"\n## 关联问题快照\n问题：{fb.get('finding_title') or ''}\n原因：{fb.get('finding_reason') or ''}\n证据：{fb.get('finding_evidence') or ''}\n"
         if fb.get("resolution_summary") or fb.get("resolution_note"):
             body += f"\n## 处理结果\n目标：{fb.get('resolution_target') or ''} {fb.get('resolution_id') or ''} v{fb.get('resolution_version') or ''}\n\n{fb.get('resolution_summary') or ''}\n\n{fb.get('resolution_note') or ''}\n"
         path = self.paths.feedback_dir / f"{code}.md"
@@ -1361,6 +1428,25 @@ class V8Store:
 
     def list_llm_calls(self, limit: int = 200) -> list[dict[str, Any]]:
         return self._rows("SELECT * FROM llm_call ORDER BY id DESC LIMIT ?", (max(1, min(1000, int(limit))),))
+
+    def llm_call_stats(self) -> dict[str, int]:
+        """全量调用统计（与日志页展示条数无关，避免不同页面 token 口径不一致）。"""
+        row = self._one(
+            "SELECT COUNT(*) AS calls, "
+            "COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok, "
+            "COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed, "
+            "COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, "
+            "COALESCE(SUM(completion_tokens), 0) AS completion_tokens, "
+            "COALESCE(SUM(total_tokens), 0) AS total_tokens FROM llm_call"
+        ) or {}
+        return {
+            "calls": int(row.get("calls") or 0),
+            "ok": int(row.get("ok") or 0),
+            "failed": int(row.get("failed") or 0),
+            "prompt_tokens": int(row.get("prompt_tokens") or 0),
+            "completion_tokens": int(row.get("completion_tokens") or 0),
+            "total_tokens": int(row.get("total_tokens") or 0),
+        }
 
     def get_llm_call(self, call_id: int) -> dict[str, Any] | None:
         return self._one("SELECT * FROM llm_call WHERE id = ?", (call_id,))

@@ -306,11 +306,12 @@ def build_providers(paths: V8Paths) -> list[dict[str, Any]]:
 
 
 DEFAULT_SETTINGS = {
+    "settings_version": 2,
     "llm_enabled": True,
     "timeout": 120,
     "mask": True,
     "shift_dates": True,
-    "max_tokens": 6000,
+    "max_tokens": 32768,
 }
 
 
@@ -320,7 +321,15 @@ def load_settings(paths: V8Paths) -> dict[str, Any]:
         try:
             stored = json.loads(paths.settings_file.read_text(encoding="utf-8"))
             if isinstance(stored, dict):
+                # 兼容旧版设置文件：旧版没有 max_tokens 设置入口且默认 6000，升级到新默认值
+                try:
+                    legacy_tokens = int(stored.get("max_tokens") or 0)
+                except (TypeError, ValueError):
+                    legacy_tokens = 0
+                if "settings_version" not in stored and legacy_tokens <= 6000:
+                    stored = {k: v for k, v in stored.items() if k != "max_tokens"}
                 data.update(stored)
+                data["settings_version"] = max(2, int(data.get("settings_version") or 2))
         except (OSError, ValueError):
             pass
     return data
@@ -329,6 +338,7 @@ def load_settings(paths: V8Paths) -> dict[str, Any]:
 def save_settings(paths: V8Paths, changes: dict[str, Any]) -> dict[str, Any]:
     data = load_settings(paths)
     data.update(changes)
+    data["settings_version"] = 2
     paths.config_dir.mkdir(parents=True, exist_ok=True)
     paths.settings_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data
