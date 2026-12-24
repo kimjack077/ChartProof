@@ -497,6 +497,13 @@ def test_v8_deidentify_preserves_date_format_and_vitamin_d3():
     assert "2026-12-01 复查" in restored
     assert session.restore(masked) == raw
 
+    # HIS 逐字空格姓名：脱敏后还原应保留原文空格写法，便于与 PDF 证据匹配
+    spaced = Deidentifier(enabled=True, shift_dates=True).create_session(identities=[{"patient_name": "唐晓岚"}])
+    spaced_masked = spaced.mask("患者唐 晓 岚今日入院，唐晓岚家属陪同")
+    assert "唐 晓 岚" not in spaced_masked and "唐晓岚" not in spaced_masked
+    restored_spaced = spaced.restore(spaced_masked)
+    assert "唐 晓 岚" in restored_spaced and "家属陪同" in restored_spaced
+
 
 def test_v8_retract_detection_and_purge_scope(tmp_path):
     from chartproof_v8.audit import _is_retracted_finding, _purge_retracted_findings
@@ -597,7 +604,26 @@ def test_v8_batch_import_groups_unverified_and_skips_duplicates(tmp_path):
         res2 = auto_import_pdf_batch(paths, store, [("待产记录副本.pdf", p1.read_bytes()), ("补充记录.pdf", p2.read_bytes())])
         assert res2["documents"] == [] and len(res2["duplicates"]) == 2
         assert len(res2["warnings"]) == 2 and all("内容相同" in w["message"] for w in res2["warnings"])
+        assert all(res2["duplicates"][i]["existing_case_code"] == res["cases"][0]["case"]["case_code"] for i in range(2))
         assert len(store.list_documents(case_id)) == 2
+
+        # 完全未识别身份的 PDF 重复拖入首页：必须全库查重跳过，不能反复新建“未填姓名”空白病例
+        p3 = tmp_path / "扫描件.pdf"
+        _make_pdf(p3, [["护理记录单", "2026-12-20 19:00 宫缩规律 胎心142 已记录"]])
+        before_cases = len(store.list_cases())
+        res3 = auto_import_pdf_batch(paths, store, [("扫描件.pdf", p3.read_bytes())])
+        assert len(res3["cases"]) == 1 and len(res3["documents"]) == 1
+        assert len(store.list_cases()) == before_cases + 1
+        blank_case_id = res3["cases"][0]["case"]["id"]
+        blank_case_code = res3["cases"][0]["case"]["case_code"]
+        res4 = auto_import_pdf_batch(paths, store, [("扫描件.pdf", p3.read_bytes())])
+        assert res4["cases"] == [] and res4["documents"] == []
+        assert len(res4["duplicates"]) == 1
+        assert res4["duplicates"][0]["existing_case_id"] == blank_case_id
+        assert res4["duplicates"][0]["existing_case_code"] == blank_case_code
+        assert f"病例 {blank_case_code}" in res4["warnings"][0]["message"]
+        assert len(store.list_cases()) == before_cases + 1
+        assert len(store.list_documents(blank_case_id)) == 1
     finally:
         store.close()
 
@@ -755,12 +781,114 @@ def test_v8_llm_error_switching_cancel_and_explicit_reasoning_param(tmp_path, mo
             client.complete("hello", call_type="test")
         assert attempts == ["m1", "m2", "m1", "m2"]  # 限流/网络等可重试错误重试一轮
 
+        stats_before = store.llm_call_stats()
         cancel_event = threading.Event()
         cancel_event.set()
         with pytest.raises(LlmCancelled):
             client.complete("hello", call_type="test", cancel_event=cancel_event)
+        last_call = store.list_llm_calls(limit=1)[0]
+        assert last_call["status"] == "cancelled" and last_call["error_message"] == "审核已取消"
+        stats_after = store.llm_call_stats()
+        assert stats_after["cancelled"] == stats_before["cancelled"] + 1
+        assert stats_after["failed"] == stats_before["failed"]
     finally:
         store.close()
+
+
+def test_v8_feedback_draft_masks_patient_identifiers_and_dates(tmp_path):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "脱敏测试患者", "inpatient_no": "M12345", "bed_no": "待03", "admission_date": "2026-12-20"})
+        doc_id = store.add_document(
+            case["id"],
+            title="待产记录",
+            doc_type="DC",
+            original_name="待产记录.pdf",
+            stored_path="originals/dc.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "2026-12-20 脱敏测试患者 血压110/98", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        run_id = store.create_audit_run(case["id"])
+        finding = store.replace_findings(
+            case["id"],
+            run_id,
+            [{"severity": "高", "category": "临床逻辑", "title": "脱敏测试患者血压异常", "evidence": "2026-12-20 脱敏测试患者 血压110/98", "reason": "需核实", "document_id": doc_id, "page": 1}],
+        )[0]
+        fb = store.create_feedback({"case_id": case["id"], "finding_id": finding["id"], "feedback_type": "误报", "content": "脱敏测试患者血压记录无误", "expected": "忽略该问题"})
+        draft_client = FakeClient({"target": "knowledge", "target_id": "", "title": "血压核实说明", "category": "专科经验", "doc_types": ["DC"], "content": "## 说明\n血压记录需结合原图核实。", "summary": "补充说明"})
+        generate_feedback_draft(paths, store, draft_client, fb["id"])
+        prompt = draft_client.prompts[0]
+        assert "脱敏测试患者" not in prompt and "M12345" not in prompt and "2026-12-20" not in prompt
+        assert "【病例编号】" in prompt and "【D0】" in prompt
+    finally:
+        store.close()
+
+
+def test_v8_cancel_audit_marks_run_cancelled_and_progress_includes_batch_index(tmp_path, monkeypatch):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "取消测试患者"})
+        store.add_document(
+            case["id"],
+            title="待产记录",
+            doc_type="DC",
+            original_name="待产记录.pdf",
+            stored_path="originals/dc.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "2026-12-20 18:00 胎心140", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+
+        class CancelClient:
+            settings = {"mask": True, "shift_dates": True}
+
+            def complete(self, prompt, **kwargs):
+                raise LlmCancelled("审核已取消")
+
+        with pytest.raises(LlmCancelled):
+            run_audit(paths, store, CancelClient(), case["id"])
+        last = store.last_audit_run(case["id"])
+        assert last and last["status"] == "cancelled"
+        assert store.list_findings(case["id"]) == []
+    finally:
+        store.close()
+
+    # 批量审核请求携带 batch_index/batch_total 时，进度文案应保留“第 X/N 个新病例”
+    import chartproof_v8.server as server_mod
+
+    captured: dict = {}
+
+    def fake_run_audit(paths_, store_, client_, case_id_, document_id=None, cancel_event=None):
+        captured.update(app.progress or {})
+        return {"findings_count": 0, "new_findings_count": 0, "matched_findings_count": 0, "usage": {}}
+
+    monkeypatch.setattr(server_mod, "run_audit", fake_run_audit)
+    app = V8App(paths)
+    server = create_server(app, "127.0.0.1", 0)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    try:
+        case2 = app.store.create_case({"patient_name": "批次进度患者"})
+        req = urllib.request.Request(
+            f"http://127.0.0.1:{port}/api/cases/{case2['id']}/audit",
+            data=json.dumps({"batch_index": 2, "batch_total": 3}).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            assert json.loads(resp.read().decode("utf-8"))["ok"] is True
+        assert captured.get("batch_index") == 2 and captured.get("batch_total") == 3
+        assert "第 2/3 个新病例" in (captured.get("message") or "")
+        assert captured.get("cancellable") is True
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        app.close()
 
 
 def test_v8_delete_document_and_case_cleanup(tmp_path):

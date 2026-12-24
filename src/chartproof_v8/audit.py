@@ -12,8 +12,8 @@ from typing import Any
 from .util import now_iso, safe_filename
 
 from .config import V8Paths
-from .llm import LlmClient, LlmError
-from .log import log_error, log_info
+from .llm import LlmCancelled, LlmClient, LlmError
+from .log import log_error, log_info, log_warning
 from .store import DOC_TYPE_NAMES, V8Store, guess_doc_type
 
 ALLOWED_CATEGORIES = ("跨文书矛盾", "记录缺失", "临床逻辑", "时间错误", "术语规范", "其他")
@@ -321,6 +321,23 @@ def auto_import_pdf(paths: V8Paths, store: V8Store, filename: str, data: bytes, 
     try:
         identity = prep["identity"]
         has_identity = prep["has_identity"]
+        # 全库查重优先于建病例：避免未识别身份的 PDF 每次重复导入都新建空白病例
+        existing = store.find_document_by_hash(prep["file_hash"])
+        if existing is not None:
+            try:
+                prep["temp_path"].unlink(missing_ok=True)
+            except OSError:
+                pass
+            existing_case = store.get_case(int(existing.get("case_id") or 0)) if existing.get("case_id") else None
+            return {
+                "case": existing_case or {"id": existing.get("case_id"), "case_code": existing.get("case_code") or ""},
+                "document": existing,
+                "identity": identity,
+                "created_case": False,
+                "reassigned": False,
+                "identity_unverified": not has_identity,
+                "duplicate": True,
+            }
         if has_identity:
             case, created_case = _resolve_identity_case(store, identity)
         elif fallback_case_id is not None:
@@ -361,9 +378,34 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
     unverified: list[dict[str, Any]] = []
     duplicates: list[dict[str, Any]] = []
     try:
+        def record_duplicate(prep: dict[str, Any], existing: dict[str, Any], target_case: dict[str, Any] | None = None) -> None:
+            title = existing.get("title") or "未命名文书"
+            existing_case_code = str(existing.get("case_code") or (target_case or {}).get("case_code") or "")
+            existing_case_id = existing.get("case_id") or (target_case or {}).get("id")
+            if existing_case_code:
+                msg = f"该 PDF 与病例 {existing_case_code} 的文书《{title}》内容相同，已跳过重复导入"
+            else:
+                msg = f"该 PDF 与已有文书《{title}》内容相同，已跳过重复导入"
+            warnings.append({"name": prep["original_name"], "message": msg})
+            duplicates.append(
+                {
+                    "name": prep["original_name"],
+                    "existing_document_id": existing.get("id"),
+                    "case_id": existing_case_id,
+                    "case_code": existing_case_code,
+                    "existing_case_id": existing_case_id,
+                    "existing_case_code": existing_case_code,
+                }
+            )
+
+        # 全库查重优先：命中已有病例/文书时直接跳过，不再为未识别身份 PDF 新建空白病例
+        for prep in prepared:
+            existing = store.find_document_by_hash(prep["file_hash"])
+            if existing is not None:
+                prep["_global_dup"] = existing
         verified_ids: set[int] = set()
         for prep in prepared:
-            if not prep["has_identity"]:
+            if prep.get("_global_dup") is not None or not prep["has_identity"]:
                 continue
             case, created = _resolve_identity_case(store, prep["identity"])
             prep["_case"] = case
@@ -371,35 +413,38 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
             verified_ids.add(int(case["id"]))
         primary_case_id = next(iter(verified_ids)) if len(verified_ids) == 1 else None
         for prep in prepared:
-            if prep["has_identity"]:
+            if prep.get("_global_dup") is not None or prep["has_identity"]:
                 continue
             if primary_case_id is not None:
                 case = store.get_case(primary_case_id)
-                if case is None:
-                    case, created = _resolve_identity_case(store, {})
-                else:
-                    created = False
-                prep["_case"] = case
-                prep["_created"] = False
-                prep["_merged_batch"] = True
+                if case is not None:
+                    prep["_case"] = case
+                    prep["_created"] = False
+                    prep["_merged_batch"] = True
+        for prep in prepared:
+            if prep.get("_global_dup") is not None:
+                record_duplicate(prep, prep["_global_dup"])
+                continue
+            if prep["has_identity"] or prep.get("_merged_batch"):
+                case = prep["_case"]
+                created = bool(prep.get("_created"))
             else:
+                # 同批中前面刚保存的未识别文书也要能拦住：创建空白病例前再次全库查重
+                existing = store.find_document_by_hash(prep["file_hash"])
+                if existing is not None:
+                    record_duplicate(prep, existing)
+                    continue
                 case, created = _resolve_identity_case(store, {})
                 prep["_case"] = case
                 prep["_created"] = created
                 prep["_merged_batch"] = False
-        for prep in prepared:
-            case = prep["_case"]
-            created = bool(prep.get("_created"))
             result = _store_prepared_pdf(paths, store, prep, case, created_case=created)
             if result.get("duplicate"):
                 existing = result["document"]
-                warnings.append(
-                    {
-                        "name": prep["original_name"],
-                        "message": f"与已有文书《{existing.get('title') or '未命名文书'}》内容相同，已跳过重复导入",
-                    }
-                )
-                duplicates.append({"name": prep["original_name"], "existing_document_id": existing.get("id"), "case_id": case["id"], "case_code": case.get("case_code") or ""})
+                existing_full = store.find_document_by_hash(prep["file_hash"]) or {}
+                record_duplicate(prep, {**existing, "case_id": existing_full.get("case_id", case["id"]), "case_code": existing_full.get("case_code", case.get("case_code") or "")}, case)
+                if created and not store.list_documents(int(case["id"])):
+                    store.delete_case(int(case["id"]))
                 continue
             doc = result["document"]
             entry = cases_map.setdefault(int(case["id"]), {"case": case, "documents": [], "created_case": created})
@@ -999,6 +1044,10 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         }
         log_info(paths, f"智能审核完成 case_id={case_id} run_id={run_id} pages_included={pages_included}/{pages_total} prompt_chars={len(prompt)} findings_total={len(stored)} matched={merged['matched']} new={merged['added']} retained={merged['retained']} purged_retracted={purged} model={result['model']} tokens={usage.get('total_tokens')}")
         return result
+    except LlmCancelled as exc:
+        store.finish_audit_run(run_id, status="cancelled", error=str(exc))
+        log_warning(paths, f"智能审核已取消 case_id={case_id} run_id={run_id}")
+        raise
     except (LlmError, ValueError) as exc:
         store.finish_audit_run(run_id, status="failed", error=str(exc))
         log_error(paths, f"智能审核失败 case_id={case_id} run_id={run_id}", exc)
@@ -1023,17 +1072,45 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
         related_skills = all_skills[:6]
     skill_inventory = "\n".join(f"- {s['id']}：{s['name']}（适用 {','.join(s.get('doc_types') or [])}，v{s['version']}）" for s in all_skills)
     current_skill_block = "\n\n".join(f"### {s['id']} {s['name']}（当前版本 v{s['version']}）\n{s['body']}" for s in related_skills)
-    query = " ".join([str(fb.get("content") or ""), str(fb.get("expected") or ""), str((finding or {}).get("title") or ""), str((finding or {}).get("reason") or ""), str((finding or {}).get("evidence") or "")])
+    # 反馈草稿同样遵守“发送前脱敏患者标识”设置，避免病例号/姓名/证据原文外发
+    from .deidentify import Deidentifier
+
+    settings = getattr(client, "settings", {}) or {}
+    mask_on = bool(settings.get("mask", True))
+    shift_dates = bool(settings.get("shift_dates", True))
+    identity = {
+        "patient_name": (case or {}).get("patient_name"),
+        "inpatient_no": (case or {}).get("inpatient_no"),
+        "bed_no": (case or {}).get("bed_no"),
+    }
+    session = Deidentifier(enabled=mask_on, shift_dates=shift_dates).create_session(
+        identities=[identity] if case else [],
+        admission_date=(case or {}).get("admission_date"),
+    )
+
+    def mask_text(value: Any) -> str:
+        return session.mask(str(value or ""))
+
+    feedback_content = mask_text(fb.get("content"))
+    feedback_expected = mask_text(fb.get("expected"))
+    masked_finding_title = mask_text((finding or {}).get("title"))
+    masked_finding_reason = mask_text((finding or {}).get("reason"))
+    masked_finding_evidence = mask_text((finding or {}).get("evidence"))
+    query = " ".join([feedback_content, feedback_expected, masked_finding_title, masked_finding_reason, masked_finding_evidence])
     kb_chunks = retrieve_kb(store, query, [doc_type] if doc_type else ["*"], [], top_k=6)
     kb_block = "\n".join(c.to_prompt_line() for c in kb_chunks) or "（暂无相关条目）"
     finding_block = "（无关联具体问题）"
     if finding:
         finding_block = (
-            f"问题标题：{finding.get('title') or ''}\n严重级别：{finding.get('severity') or ''}\n类别：{finding.get('category') or ''}\n"
-            f"对应文书：{finding.get('document_title') or ''} 第{finding.get('page') or '?'}页\n"
-            f"证据：{finding.get('evidence') or ''}\n原因：{finding.get('reason') or ''}\n建议：{finding.get('suggestion') or ''}"
+            f"问题标题：{masked_finding_title}\n严重级别：{finding.get('severity') or ''}\n类别：{finding.get('category') or ''}\n"
+            f"对应文书：{mask_text(finding.get('document_title'))} 第{finding.get('page') or '?'}页\n"
+            f"证据：{masked_finding_evidence}\n原因：{masked_finding_reason}\n建议：{mask_text(finding.get('suggestion'))}"
         )
-    case_line = f"{case.get('case_code') or ''} {case.get('patient_name') or ''}".strip() if case else "（未关联病例）"
+    if case:
+        masked_case_code = "【病例编号】" if (mask_on and case.get("case_code")) else str(case.get("case_code") or "")
+        case_line = f"{masked_case_code} {mask_text(case.get('patient_name'))}".strip()
+    else:
+        case_line = "（未关联病例）"
     system = "你是护理文书质控知识工程师，负责根据护士长反馈修订审核技能或本地知识库。只输出严格 JSON。"
     prompt = f"""请根据下面的护士长反馈，给出应写入本地知识库或文书审核技能的修改草稿。
 
@@ -1042,8 +1119,8 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
 病例：{case_line}
 文书类型：{doc_type or '未指定'}
 反馈类型：{fb.get('feedback_type') or '其他'}
-护士长反馈：{fb.get('content') or ''}
-期望结果：{fb.get('expected') or '（未填写）'}
+护士长反馈：{feedback_content}
+期望结果：{feedback_expected or '（未填写）'}
 关联问题：
 {finding_block}
 

@@ -75,9 +75,9 @@ class MaskSession:
         out = str(text)
         before = out
 
-        # 0. 姓名逐字空格变体（如“唐 晓 岚”），长姓名优先
+        # 0. 姓名逐字空格变体（如“唐 晓 岚”），长姓名优先；还原时保留原文带空格写法以便证据高亮匹配
         for pattern, token in sorted(self._spaced_patterns, key=lambda item: len(item[0].pattern), reverse=True):
-            out = pattern.sub(token, out)
+            out = pattern.sub(lambda m, tok=token: self._register_spaced_match(m.group(0), tok), out)
 
         # 1. 先按长度降序替换已登记的实体（确保长串先于短串被替换）
         for raw in sorted(self.forward.keys(), key=len, reverse=True):
@@ -97,6 +97,15 @@ class MaskSession:
         if out != before:
             self.changed = True
         return out
+
+    def _register_spaced_match(self, raw: str, token: str) -> str:
+        """若命中了 HIS 逐字空格姓名，则让该占位符还原为带空格写法（与原 PDF 证据保持一致）。"""
+        raw_text = str(raw or "")
+        if raw_text and re.search(r"\s", raw_text):
+            current = str(self.reverse.get(token) or "")
+            if current and not re.search(r"\s", current) and re.sub(r"\s+", "", current) == re.sub(r"\s+", "", raw_text):
+                self.reverse[token] = raw_text
+        return token
 
     def restore(self, text: str) -> str:
         """把占位符/日期占位符还原为真实文本（用于本机展示给质控人员）。"""

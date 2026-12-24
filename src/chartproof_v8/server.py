@@ -375,11 +375,18 @@ class V8App:
                         continue
                     doc = result["document"]
                     if result.get("duplicate"):
+                        dup_case_code = str(doc.get("case_code") or "")
+                        dup_title = doc.get("title") or "未命名文书"
+                        dup_msg = (
+                            f"该 PDF 与病例 {dup_case_code} 的文书《{dup_title}》内容相同，已跳过重复导入"
+                            if dup_case_code
+                            else f"该 PDF 与已有文书《{dup_title}》内容相同，已跳过重复导入"
+                        )
                         warnings.append(
                             {
                                 "document_id": doc.get("id"),
                                 "name": filename,
-                                "message": f"与已有文书《{doc.get('title') or '未命名文书'}》内容相同，已跳过重复导入",
+                                "message": dup_msg,
                             }
                         )
                         continue
@@ -425,6 +432,11 @@ class V8App:
                 doc_id = _int(body.get("document_id"), None)
                 if doc_id is None:
                     raise ApiError(400, "文书参数不正确")
+            batch_index = _int(body.get("batch_index"), None)
+            batch_total = _int(body.get("batch_total"), None)
+            batch_prefix = ""
+            if batch_index and batch_total and batch_total >= 1 and 1 <= batch_index <= batch_total:
+                batch_prefix = f"第 {batch_index}/{batch_total} 个新病例："
             cancel_event = threading.Event()
             # 兼容用户点击“取消审核”早于审核请求到达服务端的竞态
             if time.monotonic() < self._cancel_pending_until:
@@ -438,7 +450,9 @@ class V8App:
                     "stage": "audit",
                     "case_id": case_id,
                     "cancellable": True,
-                    "message": f"正在智能审核病例 {case_row.get('case_code') or ''} {case_row.get('patient_name') or ''}（{scope_label}，模型可能耗时 1-2 分钟）…",
+                    "batch_index": batch_index,
+                    "batch_total": batch_total,
+                    "message": f"正在智能审核{batch_prefix}病例 {case_row.get('case_code') or ''} {case_row.get('patient_name') or ''}（{scope_label}，模型可能耗时 1-2 分钟）…",
                 }
             )
             try:

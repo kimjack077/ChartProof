@@ -118,7 +118,7 @@ def test_deidentifier_handles_chinese_adjacent_ids_dates_and_spaced_name():
     assert "2026-12-20" not in masked and "【D2】" in masked
     assert "待09" not in masked
     restored = session.restore(masked)
-    assert "唐晓岚" in restored and "2026-12-20" in restored and "110101199001011234" in restored
+    assert "唐 晓 岚" in restored and "2026-12-20" in restored and "110101199001011234" in restored
 
 
 def test_timeline_parses_split_column_dates_and_vitals_layout():

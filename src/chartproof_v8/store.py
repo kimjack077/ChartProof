@@ -1055,17 +1055,17 @@ class V8Store:
     def get_document(self, document_id: int) -> dict[str, Any] | None:
         return self._one("SELECT * FROM document WHERE id = ?", (document_id,))
 
-    def find_duplicate_document(self, case_id: int, file_hash: str) -> dict[str, Any] | None:
-        """按内容哈希查找同一病例中是否已存在相同 PDF；无哈希的旧文书按需回填哈希后再比对。"""
-        if not file_hash:
-            return None
-        row = self._one("SELECT id, title, original_name, file_hash FROM document WHERE case_id = ? AND file_hash = ? ORDER BY id LIMIT 1", (case_id, file_hash))
-        if row:
-            return row
-        # 旧库文书 file_hash 为空时按原始文件补算，避免重复上传旧文书漏检
+    def _backfill_document_hashes(self, case_id: int | None = None) -> None:
+        """旧库文书 file_hash 为空时按原始文件补算哈希，供查重使用。"""
         import hashlib
 
-        for doc in self._rows("SELECT id, title, original_name, stored_path, file_hash FROM document WHERE case_id = ? AND (file_hash IS NULL OR file_hash = '') ORDER BY id", (case_id,)):
+        sql = "SELECT id, stored_path FROM document WHERE (file_hash IS NULL OR file_hash = '')"
+        params: tuple[Any, ...] = ()
+        if case_id is not None:
+            sql += " AND case_id = ?"
+            params = (case_id,)
+        sql += " ORDER BY id"
+        for doc in self._rows(sql, params):
             p = Path(str(doc.get("stored_path") or ""))
             if not p.is_absolute():
                 p = self.paths.data_dir / p
@@ -1076,9 +1076,36 @@ class V8Store:
             except OSError:
                 continue
             self._exec("UPDATE document SET file_hash = ? WHERE id = ?", (digest, int(doc["id"])))
-            if digest == file_hash:
-                return doc
-        return None
+
+    @staticmethod
+    def _duplicate_select_sql(where: str) -> str:
+        return (
+            "SELECT d.id, d.case_id, d.title, d.original_name, d.file_hash, c.case_code "
+            "FROM document d LEFT JOIN case_group c ON c.id = d.case_id "
+            f"WHERE {where} ORDER BY d.id LIMIT 1"
+        )
+
+    def find_duplicate_document(self, case_id: int, file_hash: str) -> dict[str, Any] | None:
+        """按内容哈希查找同一病例中是否已存在相同 PDF；无哈希的旧文书按需回填哈希后再比对。"""
+        if not file_hash:
+            return None
+        sql = self._duplicate_select_sql("d.case_id = ? AND d.file_hash = ?")
+        row = self._one(sql, (case_id, file_hash))
+        if row:
+            return row
+        self._backfill_document_hashes(case_id)
+        return self._one(sql, (case_id, file_hash))
+
+    def find_document_by_hash(self, file_hash: str) -> dict[str, Any] | None:
+        """全库按内容哈希查重（含病例编号），用于避免未识别身份 PDF 反复新建空白病例。"""
+        if not file_hash:
+            return None
+        sql = self._duplicate_select_sql("d.file_hash = ?")
+        row = self._one(sql, (file_hash,))
+        if row:
+            return row
+        self._backfill_document_hashes(None)
+        return self._one(sql, (file_hash,))
 
     def update_document(self, document_id: int, data: dict[str, Any]) -> None:
         allowed = {}
@@ -1435,6 +1462,7 @@ class V8Store:
             "SELECT COUNT(*) AS calls, "
             "COALESCE(SUM(CASE WHEN status = 'ok' THEN 1 ELSE 0 END), 0) AS ok, "
             "COALESCE(SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END), 0) AS failed, "
+            "COALESCE(SUM(CASE WHEN status = 'cancelled' THEN 1 ELSE 0 END), 0) AS cancelled, "
             "COALESCE(SUM(prompt_tokens), 0) AS prompt_tokens, "
             "COALESCE(SUM(completion_tokens), 0) AS completion_tokens, "
             "COALESCE(SUM(total_tokens), 0) AS total_tokens FROM llm_call"
@@ -1443,6 +1471,7 @@ class V8Store:
             "calls": int(row.get("calls") or 0),
             "ok": int(row.get("ok") or 0),
             "failed": int(row.get("failed") or 0),
+            "cancelled": int(row.get("cancelled") or 0),
             "prompt_tokens": int(row.get("prompt_tokens") or 0),
             "completion_tokens": int(row.get("completion_tokens") or 0),
             "total_tokens": int(row.get("total_tokens") or 0),

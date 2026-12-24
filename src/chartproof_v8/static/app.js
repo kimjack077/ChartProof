@@ -225,7 +225,7 @@
       return;
     }
     box.classList.remove("hidden");
-    const statusText = item.status === "running" ? "分析中" : item.status === "ok" ? "已完成" : "调用失败";
+    const statusText = item.status === "running" ? "分析中" : item.status === "ok" ? "已完成" : item.status === "cancelled" ? "已取消" : "调用失败";
     const usage = item.usage || null;
     const tokenText = usage ? ` ｜ tokens 输入 ${usage.prompt_tokens} / 输出 ${usage.completion_tokens} / 合计 ${usage.total_tokens}` : "";
     const modelText = `${item.provider ? item.provider + " / " : ""}${item.model || "等待分配模型…"}`;
@@ -239,8 +239,8 @@
       if (!busyEl.classList.contains("hidden")) {
         if (snap.progress && snap.progress.message) busyText.textContent = snap.progress.message;
         const cancelBtn = document.getElementById("busyCancel");
-        if (cancelBtn && state.busyCancellable && snap.progress) {
-          cancelBtn.classList.toggle("hidden", !snap.progress.cancellable);
+        if (cancelBtn && state.busyCancellable) {
+          cancelBtn.classList.toggle("hidden", !(snap.progress && snap.progress.cancellable));
         }
         renderAiLive(snap);
       }
@@ -258,7 +258,8 @@
     state.busyCancellable = !!options.cancellable;
     const cancelBtn = document.getElementById("busyCancel");
     if (cancelBtn) {
-      cancelBtn.classList.toggle("hidden", !state.busyCancellable);
+      // 仅在服务端进入可取消的审核阶段（progress.cancellable=true）后显示，导入解析阶段不显示
+      cancelBtn.classList.add("hidden");
       cancelBtn.disabled = false;
       cancelBtn.onclick = async () => {
         if (!state.busyCancellable) return;
@@ -273,7 +274,7 @@
       const live = await api("/api/live");
       state.aiBaselineSeq = live.seq || 0;
       if (live.progress && live.progress.message) busyText.textContent = live.progress.message;
-      if (cancelBtn && state.busyCancellable && live.progress) cancelBtn.classList.toggle("hidden", !live.progress.cancellable);
+      if (cancelBtn && state.busyCancellable) cancelBtn.classList.toggle("hidden", !(live.progress && live.progress.cancellable));
       renderAiLive(live);
     } catch (e) { state.aiBaselineSeq = 0; }
     startAiLivePolling();
@@ -815,7 +816,9 @@
     const coverage = last && last.pages_total ? ` ｜ 纳入 ${last.pages_included || 0}/${last.pages_total} 页` : "";
     return last && last.status === "ok"
       ? `最近审核：${scopeLabel}${coverage} ｜ 模型 ${esc(last.model || "—")} ｜ 当前问题 ${findings.length} 条 ｜ tokens ${last.total_tokens || 0} ｜ 使用技能 ${(last.skills_json || []).length} 个 ｜ 知识条款 ${(last.kb_ids_json || []).length} 条`
-      : last && last.status === "failed" ? `最近审核失败：${esc(last.error_message || "未知错误")}` : "尚未审核：点击右上角“全量智能审核”或文书上的“审核此文书”，将按文书技能包 + 本地知识库检索后交给大模型分析。";
+      : last && last.status === "failed" ? `最近审核失败：${esc(last.error_message || "未知错误")}`
+      : last && last.status === "cancelled" ? "最近审核已取消：本次未写入问题，可重新点击“全量智能审核”或“审核此文书”。"
+      : "尚未审核：点击右上角“全量智能审核”或文书上的“审核此文书”，将按文书技能包 + 本地知识库检索后交给大模型分析。";
   }
 
   function findingsHeaderHTML() {
@@ -1152,7 +1155,7 @@
           audited += 1;
           busyText.textContent = `正在智能审核第 ${audited}/${newCases.length} 个新病例：${entry.case.case_code || ""} ${entry.case.patient_name || ""}（模型可能耗时 1-2 分钟，可点击“取消审核”）…`;
           try {
-            const auditedRes = await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", {});
+            const auditedRes = await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", { batch_index: audited, batch_total: newCases.length });
             if (auditedRes && auditedRes.cancelled) {
               cancelled = true;
               auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：审核已取消`);
@@ -1771,7 +1774,7 @@
         <td>${badge(c.type_label || c.call_type || "—", "badge-info")}</td>
         <td class="xs">${esc(c.model || "—")}</td>
         <td class="xs">${esc(c.case_code || "—")}</td>
-        <td>${badge(c.status === "ok" ? "成功" : c.status === "failed" ? "失败" : "进行中", c.status === "ok" ? "badge-ok" : c.status === "failed" ? "badge-danger" : "badge-warn")}</td>
+        <td>${badge(c.status === "ok" ? "成功" : c.status === "failed" ? "失败" : c.status === "cancelled" ? "已取消" : "进行中", c.status === "ok" ? "badge-ok" : c.status === "failed" ? "badge-danger" : c.status === "cancelled" ? "badge-muted" : "badge-warn")}</td>
         <td class="mono xs">${c.prompt_tokens || 0}</td>
         <td class="mono xs">${c.completion_tokens || 0}</td>
         <td class="mono xs"><b>${c.total_tokens || 0}</b></td>
@@ -1822,7 +1825,7 @@
         </div>
       </div>
       <div class="stat-grid">
-        <div class="stat-card"><div class="stat-num">${sum.calls || 0}</div><div class="stat-label">调用次数（成功 ${sum.ok || 0} / 失败 ${sum.failed || 0}）</div></div>
+        <div class="stat-card"><div class="stat-num">${sum.calls || 0}</div><div class="stat-label">调用次数（成功 ${sum.ok || 0} / 失败 ${sum.failed || 0}${sum.cancelled ? ` / 取消 ${sum.cancelled}` : ""}）</div></div>
         <div class="stat-card primary"><div class="stat-num">${sum.total_tokens || 0}</div><div class="stat-label">累计消耗 tokens（合计）</div></div>
         <div class="stat-card"><div class="stat-num">${sum.prompt_tokens || 0}</div><div class="stat-label">输入 Prompt tokens</div></div>
         <div class="stat-card"><div class="stat-num">${sum.completion_tokens || 0}</div><div class="stat-label">输出 Completion tokens</div></div>

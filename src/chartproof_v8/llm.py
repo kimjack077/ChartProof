@@ -409,10 +409,13 @@ class LlmClient:
             raise LlmError(final_err)
         except BaseException as exc:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
+            cancelled = isinstance(exc, LlmCancelled)
+            status = "cancelled" if cancelled else "failed"
+            error_text = "审核已取消" if cancelled else str(exc)
             try:
-                self.store.finish_llm_call(call_id, status="failed", error=str(exc), duration_ms=elapsed_ms)
+                self.store.finish_llm_call(call_id, status=status, error=error_text, duration_ms=elapsed_ms)
             finally:
-                LIVE.finish(call_id, status="failed", error=str(exc))
+                LIVE.finish(call_id, status=status, error=error_text)
             raise
 
     def test_connection(self) -> dict[str, Any]:
