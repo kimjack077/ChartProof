@@ -1242,6 +1242,34 @@ class V8Store:
         sets = ", ".join(f"{k} = ?" for k in allowed)
         self._exec(f"UPDATE document SET {sets} WHERE id = ?", tuple(allowed.values()) + (document_id,))
 
+    def move_document(self, document_id: int, target_case_id: int) -> dict[str, Any]:
+        """把识别归属错误的文书移动到另一个病例，并同步迁移其直接问题、清理旧病例中依赖它的跨文书结论。"""
+        with self._lock:
+            doc = self.conn.execute("SELECT id, case_id FROM document WHERE id = ?", (document_id,)).fetchone()
+            if doc is None:
+                raise KeyError("文书不存在")
+            target = self.conn.execute("SELECT id FROM case_group WHERE id = ?", (target_case_id,)).fetchone()
+            if target is None:
+                raise ValueError("目标病例不存在")
+            old_case_id = int(doc["case_id"])
+            target_id = int(target_case_id)
+            if old_case_id == target_id:
+                return self.get_document(document_id) or {}
+            now = now_iso()
+            self.conn.execute("UPDATE document SET case_id = ? WHERE id = ?", (target_id, document_id))
+            self.conn.execute("UPDATE finding SET case_id = ? WHERE document_id = ?", (target_id, document_id))
+            rows = self.conn.execute("SELECT id, related_docs_json FROM finding WHERE case_id = ? AND document_id IS NULL", (old_case_id,)).fetchall()
+            for row in rows:
+                try:
+                    related = json.loads(row["related_docs_json"] or "[]")
+                except (ValueError, TypeError):
+                    related = []
+                if any(isinstance(item, dict) and item.get("document_id") is not None and int(item["document_id"]) == int(document_id) for item in related):
+                    self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
+            self.conn.execute("UPDATE case_group SET updated_at = ? WHERE id IN (?, ?)", (now, old_case_id, target_id))
+            self.conn.commit()
+        return self.get_document(document_id) or {}
+
     def delete_document(self, document_id: int) -> None:
         with self._lock:
             doc = self.conn.execute("SELECT id, case_id, stored_path FROM document WHERE id = ?", (document_id,)).fetchone()

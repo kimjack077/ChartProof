@@ -686,10 +686,24 @@ class V8App:
             doc_id = _int(m.group(1), 0) or 0
             if self.store.get_document(doc_id) is None:
                 raise ApiError(404, "文书不存在")
-            try:
-                self.store.update_document(doc_id, req.read_json())
-            except ValueError as exc:
-                raise ApiError(400, str(exc)) from exc
+            body = req.read_json()
+            with self.lock:
+                if body.get("case_id") not in (None, ""):
+                    target_case_id = _int(body.get("case_id"), None)
+                    if target_case_id is None:
+                        raise ApiError(400, "目标病例参数不正确")
+                    try:
+                        self.store.move_document(doc_id, target_case_id)
+                    except KeyError as exc:
+                        raise ApiError(404, str(exc)) from exc
+                    except ValueError as exc:
+                        raise ApiError(400, str(exc)) from exc
+                update_body = {k: v for k, v in body.items() if k != "case_id"}
+                if update_body:
+                    try:
+                        self.store.update_document(doc_id, update_body)
+                    except ValueError as exc:
+                        raise ApiError(400, str(exc)) from exc
             return json_response({"ok": True, "document": self.store.get_document(doc_id)})
         m = re.fullmatch(r"/api/findings/(\d+)", path)
         if m:

@@ -627,3 +627,35 @@ def test_builtin_id_helpers():
     assert "skill-BZ" in builtin_skill_ids()
     assert "QS-01" in builtin_knowledge_ids()
     assert all(any(kw for kw in kws) for kws in EVENT_TAG_KEYWORDS.values())
+
+
+def test_move_document_moves_direct_findings_and_cleans_dependent_cross(tmp_path):
+    _paths, store = _new_store(tmp_path)
+    try:
+        case_a = store.create_case({"patient_name": "原病例", "inpatient_no": "A1"})
+        case_b = store.create_case({"patient_name": "目标病例", "inpatient_no": "B1"})
+        doc_a = _add_doc(store, case_a["id"], "分娩记录", "FM", "2026-12-20 20:00 分娩")
+        doc_b = _add_doc(store, case_a["id"], "产程记录", "CC", "2026-12-20 10:00 宫口开全")
+        run_id = store.create_audit_run(case_a["id"])
+        rows = store.replace_findings(
+            case_a["id"],
+            run_id,
+            [
+                {"title": "直接问题", "category": "术语规范", "document_id": doc_a, "document_title": "分娩记录", "evidence": "e", "reason": "r"},
+                {"title": "依赖被移动文书的跨文书问题", "category": "跨文书矛盾", "document_id": None, "document_title": "跨文书", "evidence": "e2", "reason": "r", "related_docs": [{"document_id": doc_a, "title": "分娩记录", "page": 1}, {"document_id": doc_b, "title": "产程记录", "page": 1}]},
+                {"title": "无关跨文书问题", "category": "跨文书矛盾", "document_id": None, "document_title": "跨文书", "evidence": "e3", "reason": "r", "related_docs": [{"document_id": doc_b, "title": "产程记录", "page": 1}]},
+            ],
+        )
+        assert len(rows) == 3
+        moved = store.move_document(doc_a, case_b["id"])
+        assert moved["case_id"] == case_b["id"]
+        b_findings = store.list_findings(case_b["id"])
+        assert [f["title"] for f in b_findings] == ["直接问题"]
+        a_findings = store.list_findings(case_a["id"])
+        assert [f["title"] for f in a_findings] == ["无关跨文书问题"]
+        assert [d["id"] for d in store.list_documents(case_a["id"])] == [doc_b]
+        assert [d["id"] for d in store.list_documents(case_b["id"])] == [doc_a]
+        with pytest.raises(ValueError):
+            store.move_document(doc_a, 999999)
+    finally:
+        store.close()

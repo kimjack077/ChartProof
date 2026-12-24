@@ -145,12 +145,14 @@
       footer: `<button class="btn btn-primary" data-action="close-modal">知道了</button>`,
     });
   }
-  function showBusy(text) {
+  function showBusy(text, options) {
     busyText.textContent = text || "处理中…";
+    busyEl.classList.toggle("batch", !!(options && options.batch));
     busyEl.classList.remove("hidden");
   }
   function hideBusy() {
     busyEl.classList.add("hidden");
+    busyEl.classList.remove("batch");
   }
   function badge(text, cls) {
     return `<span class="badge ${cls || "badge-muted"}">${esc(text)}</span>`;
@@ -322,7 +324,7 @@
         try { await apiJson("/api/audit/cancel", "POST", {}); } catch (e) { /* ignore */ }
       };
     }
-    showBusy(text);
+    showBusy(text, { batch: !!options.batch });
     await new Promise((r) => setTimeout(r, 40));
     try {
       const live = await api("/api/live");
@@ -784,8 +786,11 @@
       return `<div class="block-box${hit ? " hit" : ""}" style="${style}" title="${esc(b.text)}"></div>`;
     }).join("");
     const pipelineLabel = page.pipeline === "text_pdf" ? "文本层直接提取（无需 OCR）" : "无有效文字层（MVP 暂不 OCR）";
+    const relatedBtns = finding && Array.isArray(finding.related_docs) && finding.related_docs.length > 1
+      ? `<span class="row" style="gap:4px;margin-left:8px;display:inline-flex;vertical-align:middle;">${finding.related_docs.map((d) => `<button class="btn btn-xs" data-action="switch-evidence-doc" data-doc-id="${d.document_id}" data-page="${d.page || 1}" title="切换到该证据来源文书">${esc(d.title || ("文书#" + d.document_id))}${d.page ? " P" + d.page : ""}</button>`).join("")}</span>`
+      : "";
     const evidenceBar = finding
-      ? `<div class="preview-evidence">${badge(finding.severity || "低", SEV_BADGE[finding.severity] || "badge-muted")} <b>${esc(finding.title || "")}</b>　原文证据：${esc(finding.evidence || "（无原文引用）")}</div>`
+      ? `<div class="preview-evidence">${badge(finding.severity || "低", SEV_BADGE[finding.severity] || "badge-muted")} <b>${esc(finding.title || "")}</b>　原文证据：${esc(finding.evidence || "（无原文引用）")}${relatedBtns}</div>`
       : `<div class="preview-evidence" style="background:#f8fafc;color:#475467;border-color:var(--border);">点击右侧问题条目可定位并高亮原文证据；也可点“专注看原文”或“全屏查看”放大阅读　·　解析方式：${esc(pipelineLabel)}</div>`;
     const zoom = Math.max(100, Math.min(250, Number(state.zoom) || 100));
     const zoomSteps = [100, 125, 150, 175, 200, 250];
@@ -936,7 +941,16 @@
     const emptyHint = state.docFindingFilter !== "all"
       ? "该文书下没有符合条件的问题。<br>可切换“全部文书”查看全部问题的集合。"
       : "当前筛选下没有问题。<br>如尚未审核，请点击上方“全量智能审核”或文书上的“审核此文书”。";
-    return list.map((f) => findingCardHTML(f, f.id === state.highlightFindingId)).join("") || `<div class="empty-hint">${emptyHint}</div>`;
+    if (!list.length) return `<div class="empty-hint">${emptyHint}</div>`;
+    const verified = list.filter((f) => f.evidence_verified);
+    const unverified = list.filter((f) => !f.evidence_verified);
+    const render = (arr) => arr.map((f) => findingCardHTML(f, f.id === state.highlightFindingId)).join("");
+    let html = render(verified);
+    if (unverified.length) {
+      const foldOpen = verified.length === 0 ? "open" : "";
+      html += `<details class="low-trust" ${foldOpen}><summary>低可信线索：证据未在原文直接匹配（${unverified.length} 条，建议先人工核对原图/原文）</summary>${render(unverified)}</details>`;
+    }
+    return html;
   }
 
   function renderCasePage() {
@@ -965,6 +979,7 @@
         <div class="doc-actions">
           <button class="btn btn-xs btn-primary" data-action="audit-doc" data-id="${d.id}" title="只审核这份文书，不审核其他文书，节省 tokens">审核此文书</button>
           <button class="linklike" data-action="edit-doc-type" data-id="${d.id}" title="自动识别的类别有误时，可在这里重新选择">编辑类别</button>
+          <button class="linklike" data-action="move-doc" data-id="${d.id}" title="患者归属识别错了？把这份文书移动到另一个病例">移动病例</button>
           <span class="spacer"></span>
           <button class="btn btn-xs btn-ghost" data-action="delete-doc" data-id="${d.id}">删除</button>
         </div>
@@ -1084,6 +1099,44 @@
             await apiJson(`/api/documents/${doc.id}`, "PATCH", { doc_type: mask.querySelector("#dtSelect").value || null });
             closeModal();
             toast("文书类别已更新");
+            await loadCaseData(state.caseId);
+            renderCasePage();
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+
+  async function openMoveDocModal(docId) {
+    const docs = (state.caseData && state.caseData.documents) || [];
+    const doc = docs.find((d) => Number(d.id) === Number(docId));
+    if (!doc) { toast("文书不存在，请刷新页面后重试", "err"); return; }
+    let cases = [];
+    try {
+      cases = (await api("/api/cases")).cases || [];
+    } catch (err) { toast(err.message, "err"); return; }
+    const targets = cases.filter((c) => Number(c.id) !== Number(state.caseId));
+    if (!targets.length) {
+      toast("没有其他病例可移动，请先在首页手动新建目标病例或上传对应患者文书", "err");
+      return;
+    }
+    const cur = (state.caseData && state.caseData.case) || {};
+    openModal({
+      title: "移动文书到其他病例",
+      body: `<div class="modal-note">文书《${esc(doc.title || "未命名文书")}》当前归属病例 <strong>${esc(cur.case_code || "")} ${esc(cur.patient_name || "")}</strong>。如患者归属识别有误，可移动到其他病例；该文书直接关联的问题会一并迁移，旧病例中依赖该文书的跨文书结论会清理。</div>
+        <div class="field"><label>目标病例</label><select class="select" id="mdTarget">${targets.map((c) => `<option value="${c.id}">${esc(c.case_code || "")} ${esc(c.patient_name || "（未填姓名）")}（住院号 ${esc(c.inpatient_no || "—")} · ${c.documents || 0} 份文书）</option>`).join("")}</select></div>`,
+      footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="mdSubmit">移动</button>`,
+      onMount: (mask) => {
+        mask.querySelector("#mdSubmit").addEventListener("click", async () => {
+          const target = parseInt(mask.querySelector("#mdTarget").value, 10);
+          try {
+            await apiJson(`/api/documents/${doc.id}`, "PATCH", { case_id: target });
+            closeModal();
+            toast("文书已移动到目标病例");
+            if (Number(state.selectedDocId) === Number(doc.id)) {
+              state.selectedDocId = null;
+              state.highlightFindingId = null;
+            }
             await loadCaseData(state.caseId);
             renderCasePage();
           } catch (err) { toast(err.message, "err"); }
@@ -1277,17 +1330,22 @@
         if (duplicates.length) bits.push(`跳过重复 ${duplicates.length} 份`);
         if (res.skipped) bits.push("归并到已有病例的文书未自动审核，请选择“审核此文书”或“全量智能审核”");
         if (res.cancelled) bits.push(res.skippedCurrent > 1 ? "已停止剩余病例审核" : "已取消/跳过部分病例审核");
-        if (data.cases.length === 1) {
-          const firstNew = (data.cases[0].documents || [])[0];
-          state.selectedDocId = firstNew ? firstNew.id : null;
-          state.pageIndex = 1;
-          state.highlightFindingId = null;
-          state.findingFilter = "all";
-          state.docFindingFilter = "all";
-          state.lastAuditBanner = null;
-          navigate(`#/case/${data.cases[0].case.id}`);
+        if (state.view === "cases") {
+          if (data.cases.length === 1) {
+            const firstNew = (data.cases[0].documents || [])[0];
+            state.selectedDocId = firstNew ? firstNew.id : null;
+            state.pageIndex = 1;
+            state.highlightFindingId = null;
+            state.findingFilter = "all";
+            state.docFindingFilter = "all";
+            state.lastAuditBanner = null;
+            navigate(`#/case/${data.cases[0].case.id}`);
+          } else {
+            renderCases();
+          }
         } else {
-          renderCases();
+          // 批量审核在右下角进度卡片后台运行时，用户已切换到其他页面：仅刷新当前页面，不强拉回首页
+          await handleRoute();
         }
         toast(bits.join("；"));
       } else if (warnings.length && !errs.length) {
@@ -2270,6 +2328,19 @@
       else if (action === "upload-pdf") { const input = document.getElementById("pdfUpload"); if (input) input.click(); }
       else if (action === "select-doc") await selectDocument(id, 1);
       else if (action === "edit-doc-type") { e.stopPropagation(); openDocTypeModal(id); }
+      else if (action === "move-doc") { e.stopPropagation(); await openMoveDocModal(id); }
+      else if (action === "switch-evidence-doc") {
+        const docId = parseInt(el.dataset.docId, 10);
+        const pg = parseInt(el.dataset.page, 10) || 1;
+        const docs = (state.caseData && state.caseData.documents) || [];
+        if (docId && docs.some((d) => Number(d.id) === docId)) {
+          const viewChanged = Number(docId) !== Number(state.selectedDocId) || pg !== Number(state.pageIndex);
+          if (viewChanged) await loadPageDetail(docId, pg);
+          updatePreviewPanel(!viewChanged);
+        } else {
+          toast("该证据文书已不存在或已删除", "err");
+        }
+      }
       else if (action === "delete-doc") {
         const ok = await confirmDialog("删除文书", "确定删除这份文书及其页面文本吗？该文书对应的审核问题也会一并清除。", "删除", true);
         if (ok) {
