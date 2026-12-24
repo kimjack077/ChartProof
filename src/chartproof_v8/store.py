@@ -797,6 +797,7 @@ class V8Store:
                 CREATE TABLE IF NOT EXISTS audit_run (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     case_id INTEGER NOT NULL,
+                    document_id INTEGER,
                     status TEXT NOT NULL,
                     model TEXT,
                     prompt_tokens INTEGER DEFAULT 0,
@@ -872,6 +873,10 @@ class V8Store:
             for col in ("finding_title", "finding_reason", "finding_evidence"):
                 if col not in existing_cols:
                     self.conn.execute(f"ALTER TABLE feedback ADD COLUMN {col} TEXT")
+            # 兼容旧库：记录审核范围（空=全量审核，非空=聚焦该文书）
+            run_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(audit_run)").fetchall()}
+            if "document_id" not in run_cols:
+                self.conn.execute("ALTER TABLE audit_run ADD COLUMN document_id INTEGER")
             self.conn.commit()
 
     def close(self) -> None:
@@ -1076,6 +1081,22 @@ class V8Store:
         rows = self._rows("SELECT page_index, text FROM document_page WHERE document_id = ? ORDER BY page_index", (document_id,))
         return [(int(r["page_index"]), r.get("text") or "") for r in rows]
 
+    def document_pages_full(self, document_id: int) -> list[dict[str, Any]]:
+        return self._rows(
+            "SELECT page_index, text, blocks_json, pipeline, text_layer_status, reason FROM document_page WHERE document_id = ? ORDER BY page_index",
+            (document_id,),
+        )
+
+    def update_document_pages_and_note(self, document_id: int, pages: list[tuple[int, str]], parse_note: str) -> None:
+        with self._lock:
+            for page_index, text in pages:
+                self.conn.execute(
+                    "UPDATE document_page SET text = ? WHERE document_id = ? AND page_index = ?",
+                    (text, document_id, int(page_index)),
+                )
+            self.conn.execute("UPDATE document SET parse_note = ? WHERE id = ?", (parse_note, document_id))
+            self.conn.commit()
+
     def get_page(self, document_id: int, page_index: int) -> dict[str, Any] | None:
         row = self._one("SELECT * FROM document_page WHERE document_id = ? AND page_index = ?", (document_id, page_index))
         if row:
@@ -1086,8 +1107,11 @@ class V8Store:
         return row
 
     # ---- 审核与问题
-    def create_audit_run(self, case_id: int) -> int:
-        return self._exec("INSERT INTO audit_run (case_id, status, created_at) VALUES (?, 'running', ?)", (case_id, now_iso()))
+    def create_audit_run(self, case_id: int, document_id: int | None = None) -> int:
+        return self._exec(
+            "INSERT INTO audit_run (case_id, document_id, status, created_at) VALUES (?, ?, 'running', ?)",
+            (case_id, document_id, now_iso()),
+        )
 
     def finish_audit_run(self, run_id: int, *, status: str, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0, total_tokens: int = 0, skills: list[str] | None = None, kb_ids: list[str] | None = None, findings_count: int = 0, error: str = "") -> None:
         self._exec(
@@ -1096,7 +1120,11 @@ class V8Store:
         )
 
     def last_audit_run(self, case_id: int) -> dict[str, Any] | None:
-        row = self._one("SELECT * FROM audit_run WHERE case_id = ? ORDER BY id DESC LIMIT 1", (case_id,))
+        row = self._one(
+            "SELECT ar.*, d.title AS document_title FROM audit_run ar LEFT JOIN document d ON d.id = ar.document_id "
+            "WHERE ar.case_id = ? ORDER BY ar.id DESC LIMIT 1",
+            (case_id,),
+        )
         if row:
             for key in ("skills_json", "kb_ids_json"):
                 try:
@@ -1238,6 +1266,9 @@ class V8Store:
         if status not in ("pending", "accepted", "dismissed"):
             raise ValueError("无效的问题处理状态")
         self._exec("UPDATE finding SET status = ? WHERE id = ?", (status, finding_id))
+
+    def delete_finding(self, finding_id: int) -> None:
+        self._exec("DELETE FROM finding WHERE id = ?", (finding_id,))
 
     # ---- 反馈
     def fb_code(self, feedback_id: int) -> str:

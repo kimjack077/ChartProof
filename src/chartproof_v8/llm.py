@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from typing import Any
 
@@ -26,6 +27,20 @@ CALL_TYPE_LABELS = {
 
 class LlmError(RuntimeError):
     """大模型调用失败。"""
+
+
+_LOCAL_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _open_url(request: urllib.request.Request, timeout: float) -> Any:
+    """访问本机模型网关时强制直连，避免被系统代理（如 v2rayN）转发后残留孤儿连接。"""
+    try:
+        host = (urllib.parse.urlsplit(request.full_url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host in _LOCAL_HOSTS:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
 class LlmClient:
@@ -74,7 +89,7 @@ class LlmClient:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as resp:
+            with _open_url(request, timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -104,12 +119,23 @@ class LlmClient:
         usage: dict[str, Any] = {}
         finish: Any = None
         done_seen = False
+        reasoning_started = False
+        content_started = False
         deadline = time.monotonic() + max(1, int(timeout))
+
+        def _emit(text_piece: str) -> None:
+            try:
+                on_delta(text_piece)
+            except Exception:  # noqa: BLE001
+                pass
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as resp:
+            with _open_url(request, timeout) as resp:
                 for raw_line in resp:
-                    if time.monotonic() > deadline:
-                        raise LlmError(f"模型响应超时（超过 {timeout} 秒仍未完成）")
+                    now = time.monotonic()
+                    if now > deadline:
+                        raise LlmError(f"模型响应超时（超过 {timeout} 秒未收到新输出，已接收 {len(''.join(parts))} 字）")
+                    # 空闲超时：只要模型还在持续流式输出就重置计时，不能因为总时长超过 timeout 而中断
+                    deadline = now + max(1, int(timeout))
                     line = raw_line.decode("utf-8", "ignore").strip()
                     if not line or line.startswith(":"):
                         continue
@@ -134,16 +160,25 @@ class LlmClient:
                         if choice.get("finish_reason"):
                             finish = choice.get("finish_reason")
                         delta = choice.get("delta") or {}
+                        # 推理型模型（如 DeepSeek/GLM）先流式返回 reasoning/reasoning_content/thinking，
+                        # 再返回 content；思考过程实时展示给用户，但只把 content 作为最终答案。
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
+                        if reasoning:
+                            reasoning_piece = reasoning if isinstance(reasoning, str) else str(reasoning)
+                            if not reasoning_started:
+                                reasoning_started = True
+                                _emit("【深度思考】\n")
+                            _emit(reasoning_piece)
                         piece = delta.get("content")
-                        if piece is None:
+                        if piece is None and not reasoning:
                             piece = (choice.get("message") or {}).get("content")
                         if piece:
                             text_piece = piece if isinstance(piece, str) else str(piece)
+                            if reasoning_started and not content_started:
+                                content_started = True
+                                _emit("\n\n【正式输出】\n")
                             parts.append(text_piece)
-                            try:
-                                on_delta(text_piece)
-                            except Exception:  # noqa: BLE001
-                                pass
+                            _emit(text_piece)
         except urllib.error.HTTPError as exc:
             detail = ""
             try:
@@ -153,6 +188,13 @@ class LlmClient:
             raise LlmError(f"接口返回 {exc.code}{('：' + detail) if detail else ''}") from exc
         except LlmError:
             raise
+        except TimeoutError as exc:
+            raise LlmError(f"模型响应超时（超过 {timeout} 秒未收到新输出，已接收 {len(''.join(parts))} 字）") from exc
+        except urllib.error.URLError as exc:
+            reason = getattr(exc, "reason", exc)
+            if isinstance(reason, TimeoutError) or "timed out" in str(reason).lower():
+                raise LlmError(f"模型响应超时（超过 {timeout} 秒未收到新输出，已接收 {len(''.join(parts))} 字）") from exc
+            raise LlmError(f"流式连接中断：{type(exc).__name__}: {exc}") from exc
         except Exception as exc:  # noqa: BLE001  # 包含 IncompleteRead / RemoteDisconnected / SSL 断连等中途中断
             raise LlmError(f"流式连接中断：{type(exc).__name__}: {exc}") from exc
         if not done_seen and finish is None:
@@ -163,9 +205,12 @@ class LlmClient:
 
     def _post_messages(self, provider: dict[str, Any], messages: list[dict[str, Any]], *, timeout: int, max_tokens: int, on_delta) -> tuple[str, dict[str, Any]]:
         base_payload: dict[str, Any] = {"model": provider["model"], "messages": messages, "max_tokens": max_tokens, "temperature": 0.2}
-        effort = str(provider.get("reasoning_effort") or "")
-        if not effort and ("sensenova" in provider["model"].lower() or "sensenova" in provider["base_url"].lower()):
-            effort = "none"
+        effort = str(provider.get("reasoning_effort") or "").strip()
+        if not effort:
+            model_base = f"{provider['model']} {provider['base_url']}".lower()
+            effort = "none" if "sensenova" in model_base else "low"
+        elif effort.lower() in ("default", "auto"):
+            effort = ""
         if effort:
             base_payload["reasoning_effort"] = effort
         url = provider["base_url"].rstrip("/") + "/chat/completions"

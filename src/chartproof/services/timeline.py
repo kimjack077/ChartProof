@@ -28,7 +28,8 @@ _SPLIT_DATE_HEAD_RE = re.compile(r"^\s*(20\d{2})\.(\d)\s*$")
 _SPLIT_DATE_TAIL_RE = re.compile(r"^\s*(\d)\.(\d{1,2})\s*$")
 _DOC_TAG_RE = re.compile(r"\|\s*([A-Za-z0-9_]+)\s*P\d+\]")
 _HEADER_NOISE = (
-    "姓名：", "病案号", "山东大学", "时间 血压", "日期 时间", "先露", "位置 韧度", "第1页", "第2页", "第3页",
+    "姓名：", "姓名:", "年龄:", "胎次:", "孕次:", "产次:", "预产期:", "病案号", "住院号:", "山东大学",
+    "时间 血压", "日期 时间", "先露", "位置 韧度", "第1页", "第2页", "第3页",
     "入量（ml）", "(次/分)", "（次/分）", "入院日期", "入院方式", "婚姻状况", "诊断：", "生命体征：", "床位",
 )
 _BP_RE = re.compile(r"(?<!\d)(\d{2,3})/(\d{2,3})(?!\d)")
@@ -69,8 +70,54 @@ class CaseDigest:
     metrics: dict[str, Any] = field(default_factory=dict)
     doc_page_texts: dict[tuple[str, int], str] = field(default_factory=dict)
     detected_events: list[str] = field(default_factory=list)
+    markdown_tables: list[tuple[str, str, int, str]] = field(default_factory=list)  # (doc_code, title, page_no, markdown)
 
-    def to_prompt_text(self, *, max_timeline_lines: int = 80, max_snippets: int = 20) -> str:
+    def _table_prompt_lines(self, max_chars: int) -> list[str]:
+        entries = self.markdown_tables
+        if not entries:
+            return []
+
+        def render(entry: tuple[str, str, int, str]) -> str:
+            code, title, page_no, md = entry
+            return f"[{code}] {title} 第{page_no}页（Markdown 原文）\n{md}"
+
+        rendered = [render(e) for e in entries]
+        if sum(len(x) + 1 for x in rendered) <= max_chars:
+            return rendered
+        # 超出预算时按文书轮流选页，尽量让每份文书都保留表格原文
+        groups: dict[tuple[str, str], list[int]] = {}
+        for idx, (code, title, _page, _md) in enumerate(entries):
+            groups.setdefault((code, title), []).append(idx)
+        selected: dict[int, str] = {}
+        cursors = {key: 0 for key in groups}
+        remaining = max_chars
+        progressed = True
+        while progressed and remaining > 300:
+            progressed = False
+            for key, idxs in groups.items():
+                pos = cursors[key]
+                if pos >= len(idxs):
+                    continue
+                text = rendered[idxs[pos]]
+                if len(text) + 1 <= remaining:
+                    selected[idxs[pos]] = text
+                    remaining -= len(text) + 1
+                    cursors[key] += 1
+                    progressed = True
+                else:
+                    clipped = _clip_markdown_table(entries[idxs[pos]], remaining)
+                    if clipped:
+                        selected[idxs[pos]] = clipped
+                        remaining -= len(clipped) + 1
+                    cursors[key] = len(idxs)
+                    progressed = True
+        out = [selected[i] for i in sorted(selected)]
+        omitted = len(entries) - len(selected)
+        if omitted > 0:
+            out.append(f"（其余 {omitted} 个表格页因篇幅限制省略；上方时间线已保留各文书关键记录及列名与数值）")
+        return out
+
+    def to_prompt_text(self, *, max_timeline_lines: int = 80, max_snippets: int = 20, max_table_chars: int = 22000) -> str:
         """生成紧凑、结构化、可直接脱敏发给大模型的患者摘要包。"""
         parts: list[str] = []
         parts.append("## 一、跨文书表头对照")
@@ -91,6 +138,11 @@ class CaseDigest:
             parts.append("\n## 四、关键事件原文切片")
             parts.extend(self.key_event_snippets[:max_snippets])
 
+        if self.markdown_tables:
+            section_no = "五" if self.key_event_snippets else "四"
+            parts.append(f"\n## {section_no}、文书原文（Markdown 表格与页面文字；表格列名与数值一一对应，仅用于按需核对可疑记录，不要逐行复述）")
+            parts.extend(self._table_prompt_lines(max_table_chars))
+
         return "\n".join(parts)
 
     def combined_source_text(self) -> str:
@@ -102,6 +154,10 @@ def _extract_header_fields(doc_code: str, title: str, first_page: str) -> dict[s
     compact_lines = [ln.strip() for ln in (first_page or "").splitlines() if ln.strip()][:20]
     head_text = "\n".join(compact_lines)
     info: dict[str, str] = {"doc_code": doc_code, "title": title}
+    if m := re.search(r"姓\s*名\s*[:：]\s*([^\s|]+)", head_text):
+        info["姓名"] = m.group(1).strip()
+    if m := re.search(r"(?:病\s*案\s*号|住\s*院\s*号)\s*[:：]\s*([A-Za-z0-9_\-]+)", head_text):
+        info["病案号"] = m.group(1).strip()
     if m := _GPAL_RE.search(head_text):
         info["GPAL"] = f"G{m.group(1)}P{m.group(2)}A{m.group(3)}L{m.group(4)}"
     if m := _WEEK_RE.search(head_text):
@@ -130,8 +186,234 @@ def _is_header_noise(line: str) -> bool:
     return any(tag in line for tag in _HEADER_NOISE) or len(line) <= 1
 
 
+_MD_TABLE_SEP_RE = re.compile(r"^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?\s*$")
+
+
+def _split_md_table_row(line: str) -> list[str]:
+    text = line.strip()
+    if text.startswith("|"):
+        text = text[1:]
+    if text.endswith("|") and not text.endswith("\\|"):
+        text = text[:-1]
+    cells = re.split(r"(?<!\\)\|", text)
+    return [c.strip().replace("\\|", "|").replace("\\\\", "\\") for c in cells]
+
+
+def _compact_markdown_table(lines: list[str]) -> str:
+    """把表格块重排为紧凑管道格式（去掉单元格两侧空格），已有旧格式页文本也能在提示词层压缩。"""
+    prefix: list[str] = []
+    idx = 0
+    while idx < len(lines) and not lines[idx].strip().startswith("|"):
+        if lines[idx].strip():
+            prefix.append(lines[idx].strip())
+        idx += 1
+    table = lines[idx:]
+    if len(table) < 3:
+        return ""
+    headers = _split_md_table_row(table[0])
+    width = len(headers)
+    if width < 2:
+        return ""
+    raw_rows = []
+    for ln in table[2:]:
+        cells = _split_md_table_row(ln)
+        raw_rows.append((cells + [""] * width)[:width])
+    # 老版本已入库的 Markdown 表格也在这里丢掉整页全空列，并在表前注明全空列名
+    keep_cols = [j for j in range(width) if any(r[j].strip() for r in raw_rows)]
+    dropped = [j for j in range(width) if j not in keep_cols]
+    if len(keep_cols) < 2:
+        keep_cols = list(range(width))
+        dropped = []
+    empty_labels: list[str] = []
+    kept_labels = {re.sub(r"\s+", "", headers[j]) for j in keep_cols}
+    for j in dropped:
+        label = re.sub(r"\s+", "", headers[j]) or f"列{j + 1}"
+        if label not in kept_labels and label not in empty_labels:
+            empty_labels.append(label)
+    if empty_labels:
+        note = "本页全空列：" + "、".join(empty_labels)
+        if note not in prefix:
+            prefix.append(note)
+    headers = [headers[j] for j in keep_cols]
+    width = len(keep_cols)
+    out = prefix + ["|" + "|".join(c or " " for c in headers) + "|", "|" + "|".join("---" for _ in range(width)) + "|"]
+    for cells in raw_rows:
+        out.append("|" + "|".join((cells[j] or " ") for j in keep_cols) + "|")
+    return "\n".join(out)
+
+
+def _extract_markdown_table_blocks(page_text: str) -> list[str]:
+    """提取页面文本中的 GFM 管道表格块（统一输出紧凑格式，减少提示词字符量）。"""
+    lines = (page_text or "").splitlines()
+    blocks: list[str] = []
+    i = 0
+    while i < len(lines) - 1:
+        if "|" in lines[i] and _MD_TABLE_SEP_RE.match(lines[i + 1] or ""):
+            j = i + 2
+            while j < len(lines) and "|" in lines[j] and lines[j].strip():
+                j += 1
+            start = i - 1 if i > 0 and lines[i - 1].strip().startswith("本页全空列") else i
+            block = _compact_markdown_table(lines[start:j])
+            if block:
+                blocks.append(block)
+            i = j
+        else:
+            i += 1
+    return blocks
+
+
+def _remove_markdown_table_lines(page_text: str) -> str:
+    lines = (page_text or "").splitlines()
+    kept: list[str] = []
+    i = 0
+    while i < len(lines):
+        if i + 1 < len(lines) and "|" in lines[i] and _MD_TABLE_SEP_RE.match(lines[i + 1] or ""):
+            if kept and kept[-1].strip().startswith("本页全空列"):
+                kept.pop()
+            i += 2
+            while i < len(lines) and "|" in lines[i] and lines[i].strip():
+                i += 1
+            continue
+        kept.append(lines[i])
+        i += 1
+    return "\n".join(kept)
+
+
+def _markdown_tables(page_text: str) -> list[tuple[list[str], list[list[str]]]]:
+    tables: list[tuple[list[str], list[list[str]]]] = []
+    for block in _extract_markdown_table_blocks(page_text):
+        lines = block.splitlines()
+        start = next((k for k, ln in enumerate(lines) if ln.strip().startswith("|")), None)
+        if start is None or len(lines) - start < 3:
+            continue
+        headers = [re.sub(r"\s+", "", c) for c in _split_md_table_row(lines[start])]
+        rows = [_split_md_table_row(ln) for ln in lines[start + 2:] if ln.strip()]
+        if headers and rows:
+            tables.append((headers, rows))
+    return tables
+
+
+def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: int = 2026) -> str:
+    def cell(idx: int) -> str:
+        return row[idx].strip() if idx < len(row) else ""
+
+    date_idx = next((i for i, h in enumerate(headers) if "日期" in h), None)
+    time_idx = next((i for i, h in enumerate(headers) if "时间" in h and "日期" not in h), None)
+    date_text = cell(date_idx) if date_idx is not None else ""
+    time_text = cell(time_idx) if time_idx is not None else ""
+    combined = f"{date_text} {time_text}".strip()
+    m = _TS_FULL_RE.search(combined)
+    if m:
+        y, mo, d, hh, mm = m.groups()
+        md = _valid_date(int(y), int(mo), int(d))
+        if md:
+            return f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}"
+    m2 = _TS_MD_RE.search(combined)
+    if m2:
+        mo, d, hh, mm = m2.groups()
+        md = _valid_date(int(default_year), int(mo), int(d))
+        if md:
+            return f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}"
+    date_val = None
+    for candidate in (re.sub(r"\s+", "", date_text), re.sub(r"\s+", "", combined[:40])):
+        md_date = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})", candidate)
+        if md_date:
+            date_val = _valid_date(int(md_date.group(1)), int(md_date.group(2)), int(md_date.group(3)))
+            if date_val:
+                break
+    mt = re.search(r"(\d{1,2})[:：](\d{2})", time_text) or re.search(r"(\d{1,2})[:：](\d{2})", date_text)
+    if date_val and mt:
+        hh, mm = int(mt.group(1)), int(mt.group(2))
+        if 0 <= hh <= 23 and 0 <= mm <= 59:
+            return f"{date_val[0]:04d}-{date_val[1]:02d}-{date_val[2]:02d} {hh:02d}:{mm:02d}"
+    return ""
+
+
+def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], default_year: int = 2026) -> list[str]:
+    """把 Markdown 表格的每行还原为“时间戳 + 列名=值”，避免只有数值而丢失列名。"""
+    date_idx = next((i for i, h in enumerate(headers) if "日期" in h), None)
+    time_idx = next((i for i, h in enumerate(headers) if "时间" in h and "日期" not in h), None)
+    skip_idx = {i for i in (date_idx, time_idx) if i is not None}
+    out: list[str] = []
+    for row in rows:
+        ts = _markdown_row_timestamp(headers, row, default_year)
+        if not ts:
+            continue
+        parts: list[str] = []
+        for idx, h in enumerate(headers):
+            if idx in skip_idx:
+                continue
+            value = row[idx].strip() if idx < len(row) else ""
+            if not value:
+                continue
+            parts.append(f"{h or f'列{idx + 1}'}={value}")
+        if parts:
+            out.append(f"{ts} " + " ".join(parts))
+    return out
+
+
+def _clip_markdown_table(entry: tuple[str, str, int, str], max_chars: int) -> str:
+    """预算不足时裁剪页面原文：保留表格前的页面文字以及表头、分隔行与能容纳的数据行。"""
+    code, title, page_no, md = entry
+    header = f"[{code}] {title} 第{page_no}页（Markdown 原文）"
+    lines = md.splitlines()
+    if not lines or len(header) + 2 >= max_chars:
+        return ""
+    table_start: int | None = None
+    for idx in range(len(lines) - 1):
+        if "|" in lines[idx] and _MD_TABLE_SEP_RE.match(lines[idx + 1] or ""):
+            table_start = idx
+            break
+    kept = [header]
+    used = len(header) + 1
+    if table_start is None:
+        for ln in lines:
+            if used + len(ln) + 1 > max_chars:
+                break
+            kept.append(ln)
+            used += len(ln) + 1
+        return "\n".join(kept) if len(kept) > 1 else ""
+    prefix = lines[:table_start]
+    for ln in prefix:
+        if used + len(ln) + 1 > max_chars:
+            break
+        kept.append(ln)
+        used += len(ln) + 1
+    for ln in lines[table_start:table_start + 2]:
+        if used + len(ln) + 1 > max_chars:
+            break
+        kept.append(ln)
+        used += len(ln) + 1
+    data_rows = 0
+    for ln in lines[table_start + 2:]:
+        if used + len(ln) + 1 > max_chars:
+            break
+        kept.append(ln)
+        used += len(ln) + 1
+        data_rows += 1
+    if len(kept) <= 1 or (not prefix and data_rows == 0):
+        return ""
+    return "\n".join(kept)
+
+
 def _page_records(page_text: str, default_year: int = 2026) -> list[tuple[str, str]]:
-    """把 PDF 文本还原为 (时间戳, 记录正文) 列表，兼容 HIS 表格按列拆行/日期列折行的版面。"""
+    """把页面文本还原为 (时间戳, 记录正文)；Markdown 表格行按列名还原为“列名=值”。"""
+    tables = _markdown_tables(page_text or "")
+    if not tables:
+        return _parse_plain_page_records(page_text, default_year)
+    records: list[tuple[str, str]] = []
+    for headers, rows in tables:
+        synthetic = _markdown_table_record_lines(headers, rows, default_year)
+        if synthetic:
+            records.extend(_parse_plain_page_records("\n".join(synthetic), default_year))
+    plain = _remove_markdown_table_lines(page_text)
+    if plain.strip():
+        records.extend(_parse_plain_page_records(plain, default_year))
+    return records
+
+
+def _parse_plain_page_records(page_text: str, default_year: int = 2026) -> list[tuple[str, str]]:
+    """把纯文本 PDF 文本还原为 (时间戳, 记录正文) 列表，兼容 HIS 表格按列拆行/日期列折行的版面。"""
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in (page_text or "").splitlines() if ln.strip()]
     if not lines:
         return []
@@ -299,7 +581,7 @@ def _parse_timeline_events(doc_code: str, page_no: int, text: str, default_year:
             )
         )
         if is_key or len(body) > 18:
-            events.append((ts_key, f"[{ts_key} | {doc_code} P{page_no}] {body[:180]}"))
+            events.append((ts_key, f"[{ts_key} | {doc_code} P{page_no}] {body[:260]}"))
     return events
 
 
@@ -309,6 +591,7 @@ def build_case_digest(docs: list[DocPacket]) -> CaseDigest:
     all_events: list[tuple[str, str]] = []
     key_snippets: list[str] = []
     doc_page_texts: dict[tuple[str, int], str] = {}
+    markdown_tables: list[tuple[str, str, int, str]] = []
     metrics: dict[str, Any] = {}
     detected_events: set[str] = set()
 
@@ -329,7 +612,10 @@ def build_case_digest(docs: list[DocPacket]) -> CaseDigest:
         first_page_text = doc.pages[0][1]
         h = _extract_header_fields(doc.doc_code, doc.title, first_page_text)
         row_parts = [f"{k}={v}" for k, v in h.items() if k not in ("doc_code", "title")]
-        header_rows.append(f"- [{doc.doc_code}] {doc.title}（{len(doc.pages)}页）：" + ("；".join(row_parts) if row_parts else "未提取到关键表头"))
+        header_rows.append(
+            f"- [{doc.doc_code}] {doc.title}（{len(doc.pages)}页）："
+            + ("；".join(row_parts) if row_parts else "自动表头摘要未提取到字段（不代表文书缺少这些信息，请以文书原文为准）")
+        )
         if "GPAL" in h:
             gpal_values_by_doc[doc.doc_code] = h["GPAL"]
 
@@ -342,6 +628,10 @@ def build_case_digest(docs: list[DocPacket]) -> CaseDigest:
         for page_no, page_text in doc.pages:
             doc_page_texts[(doc.doc_code, page_no)] = page_text
             full_doc_text_parts.append(page_text)
+            # 整页 Markdown 原文（含表格上下的页眉字段、备注、诊断等页面文字）都要交给模型核对，
+            # 只放表格块会让“出生时间/羊水情况/复苏方法”等非表格字段在摘要包中丢失。
+            if str(page_text or "").strip():
+                markdown_tables.append((doc.doc_code, doc.title, int(page_no), str(page_text).strip()))
 
             # 床号跨页变化检查
             for bm in _BED_RE.findall(page_text):
@@ -414,6 +704,7 @@ def build_case_digest(docs: list[DocPacket]) -> CaseDigest:
         metrics=metrics,
         doc_page_texts=doc_page_texts,
         detected_events=sorted(detected_events),
+        markdown_tables=markdown_tables,
     )
 
 

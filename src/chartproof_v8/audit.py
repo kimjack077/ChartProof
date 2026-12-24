@@ -17,6 +17,7 @@ from .store import DOC_TYPE_NAMES, V8Store, guess_doc_type
 
 ALLOWED_CATEGORIES = ("跨文书矛盾", "记录缺失", "临床逻辑", "时间错误", "术语规范", "其他")
 ALLOWED_SEVERITIES = ("高", "中", "低")
+MARKDOWN_FORMAT_MARK = "解析增强版"  # 解析格式标记：缺少该标记的旧文书在下次审核时按新版解析重建 Markdown
 
 
 # ------------------------------------------------------------------ PDF 导入与预览
@@ -45,6 +46,7 @@ def _parse_pdf_file(file_path: Path, original_name: str) -> dict[str, Any]:
                     texts[idx - 1] = pdf.lines_from_chars(page_obj.chars, _display_box(page_obj))
                 except Exception:  # noqa: BLE001
                     continue
+    md_texts, table_count = pdf.pages_to_markdown(file_path, texts)
     pages: list[dict[str, Any]] = []
     ok_pages = 0
     for page in info.pages:
@@ -54,7 +56,6 @@ def _parse_pdf_file(file_path: Path, original_name: str) -> dict[str, Any]:
             for line in lines
             if str(line.text or "").strip()
         ]
-        page_text = "\n".join(b["text"] for b in blocks)
         page_pipeline = page.pipeline
         status = page.status
         reason = page.reason if page.status != "ok" else ""
@@ -64,6 +65,9 @@ def _parse_pdf_file(file_path: Path, original_name: str) -> dict[str, Any]:
             reason = ""
         if page_pipeline == "text_pdf":
             ok_pages += 1
+            page_text = md_texts[page.index - 1] if page.index - 1 < len(md_texts) and md_texts[page.index - 1].strip() else "\n".join(b["text"] for b in blocks)
+        else:
+            page_text = ""
         pages.append(
             {
                 "page_index": page.index,
@@ -78,6 +82,9 @@ def _parse_pdf_file(file_path: Path, original_name: str) -> dict[str, Any]:
     note = f"共 {info.page_count} 页：{ok_pages} 页文字层直接提取"
     if ok_pages < info.page_count:
         note += f"，{info.page_count - ok_pages} 页无有效文字层（MVP 暂不 OCR）"
+    if ok_pages:
+        note += f"，已生成 Markdown 表格（{table_count} 个）" if table_count else "，已生成 Markdown 文本"
+        note += f"，{MARKDOWN_FORMAT_MARK}"
     return {
         "title": title,
         "doc_type": guess_doc_type(title),
@@ -118,15 +125,46 @@ def _main_inpatient_no(value: Any) -> str:
 
 
 def _find_import_case(store: V8Store, identity: dict[str, str]) -> dict[str, Any] | None:
+    """按病案号/姓名匹配已有病例；双方都有病案号但不同时视为不同患者，不再按姓名归并。"""
     inpatient = _main_inpatient_no(identity.get("inpatient_no"))
     name = str(identity.get("patient_name") or "").strip()
     for case in store.list_cases():
         case_inpatient = _main_inpatient_no(case.get("inpatient_no"))
-        if inpatient and case_inpatient and inpatient == case_inpatient:
-            return case
+        if inpatient and case_inpatient:
+            if inpatient == case_inpatient:
+                return case
+            continue
         if name and str(case.get("patient_name") or "").strip() == name:
             return case
     return None
+
+
+def _resolve_identity_case(store: V8Store, identity: dict[str, str]) -> tuple[dict[str, Any], bool]:
+    """按识别出的患者身份匹配已有病例，匹配不到则新建；返回 (病例, 是否新建)。"""
+    case = _find_import_case(store, identity)
+    if case is None:
+        return store.create_case(identity), True
+    changes: dict[str, Any] = {}
+    for key in ("patient_name", "inpatient_no", "department", "bed_no", "admission_date"):
+        incoming = str(identity.get(key) or "").strip()
+        existing = str(case.get(key) or "").strip()
+        if incoming and not existing:
+            changes[key] = incoming
+    incoming_name = str(identity.get("patient_name") or "").strip()
+    existing_name = str(case.get("patient_name") or "").strip()
+    if (
+        incoming_name
+        and not incoming_name.endswith(("之女", "之子"))
+        and existing_name.endswith(("之女", "之子"))
+        and _main_inpatient_no(identity.get("inpatient_no")) == _main_inpatient_no(case.get("inpatient_no"))
+    ):
+        changes["patient_name"] = incoming_name
+        if identity.get("inpatient_no"):
+            changes["inpatient_no"] = identity["inpatient_no"]
+    if changes:
+        store.update_case(case["id"], changes)
+        case = store.get_case(case["id"]) or case
+    return case, False
 
 
 def import_pdf_bytes(paths: V8Paths, store: V8Store, case_id: int, filename: str, data: bytes) -> dict[str, Any]:
@@ -168,8 +206,12 @@ def import_pdf_bytes(paths: V8Paths, store: V8Store, case_id: int, filename: str
         raise
 
 
-def auto_import_pdf(paths: V8Paths, store: V8Store, filename: str, data: bytes) -> dict[str, Any]:
-    """直接导入 PDF：自动识别患者身份、自动建立/归并病例并保存文书。"""
+def auto_import_pdf(paths: V8Paths, store: V8Store, filename: str, data: bytes, *, fallback_case_id: int | None = None) -> dict[str, Any]:
+    """直接导入 PDF：自动识别患者身份、自动建立/归并病例并保存文书。
+
+    fallback_case_id 用于病例详情内上传：未识别出姓名/病案号时归入该病例；
+    识别出的姓名/病案号与当前病例不一致时，归入或新建到对应患者病例并标记 reassigned=True。
+    """
     if not data:
         raise ValueError("文件内容为空")
     original_name = Path(str(filename).replace("\\", "/")).name or "document.pdf"
@@ -186,32 +228,17 @@ def auto_import_pdf(paths: V8Paths, store: V8Store, filename: str, data: bytes) 
     try:
         parsed = _parse_pdf_file(temp_path, original_name)
         identity = _extract_identity(parsed["pages"])
-        case = _find_import_case(store, identity)
-        created_case = False
-        if case is None:
-            case = store.create_case(identity)
-            created_case = True
+        has_identity = bool(identity.get("patient_name") or identity.get("inpatient_no"))
+        if has_identity:
+            case, created_case = _resolve_identity_case(store, identity)
+        elif fallback_case_id is not None:
+            case = store.get_case(int(fallback_case_id))
+            if case is None:
+                raise ValueError("病例不存在")
+            created_case = False
         else:
-            changes: dict[str, Any] = {}
-            for key in ("patient_name", "inpatient_no", "department", "bed_no", "admission_date"):
-                incoming = str(identity.get(key) or "").strip()
-                existing = str(case.get(key) or "").strip()
-                if incoming and not existing:
-                    changes[key] = incoming
-            incoming_name = str(identity.get("patient_name") or "").strip()
-            existing_name = str(case.get("patient_name") or "").strip()
-            if (
-                incoming_name
-                and not incoming_name.endswith(("之女", "之子"))
-                and existing_name.endswith(("之女", "之子"))
-                and _main_inpatient_no(identity.get("inpatient_no")) == _main_inpatient_no(case.get("inpatient_no"))
-            ):
-                changes["patient_name"] = incoming_name
-                if identity.get("inpatient_no"):
-                    changes["inpatient_no"] = identity["inpatient_no"]
-            if changes:
-                store.update_case(case["id"], changes)
-                case = store.get_case(case["id"]) or case
+            case, created_case = _resolve_identity_case(store, identity)
+        reassigned = fallback_case_id is not None and int(case["id"]) != int(fallback_case_id)
         case_dir = paths.originals_dir / str(case["id"])
         case_dir.mkdir(parents=True, exist_ok=True)
         stored_path = case_dir / f"{uuid.uuid4().hex[:8]}_{safe}"
@@ -230,7 +257,14 @@ def auto_import_pdf(paths: V8Paths, store: V8Store, filename: str, data: bytes) 
         doc = store.get_document(doc_id)
         if doc is None:
             raise RuntimeError("文书保存失败")
-        return {"case": store.get_case(case["id"]) or case, "document": doc, "identity": identity, "created_case": created_case}
+        return {
+            "case": store.get_case(case["id"]) or case,
+            "document": doc,
+            "identity": identity,
+            "created_case": created_case,
+            "reassigned": reassigned,
+            "identity_unverified": not has_identity,
+        }
     except Exception:
         try:
             if temp_path.exists():
@@ -273,7 +307,7 @@ def ensure_page_image(paths: V8Paths, store: V8Store, document_id: int, page_ind
 # ------------------------------------------------------------------ 文本工具
 
 def _strip_punct_ws(text: str) -> str:
-    return re.sub(r"[\s，。；：、（）()【】\[\],.;:!?！？\"'“”‘’]", "", str(text or ""))
+    return re.sub(r"[\s，。；：、（）()【】\[\],.;:!?！？\"'“”‘’|]", "", str(text or ""))
 
 
 def _json_from_answer(answer: str) -> Any:
@@ -381,17 +415,68 @@ def _select_skills(store: V8Store, doc_codes: list[str]) -> list[dict[str, Any]]
     return selected
 
 
-def _build_audit_prompt(case: dict[str, Any], docs: list[dict[str, Any]], skills: list[dict[str, Any]], kb_chunks: list[Any], masked_digest: str) -> tuple[str, str]:
-    system = (
-        "你是三甲医院资深护理文书质控专家。请严格依据给定的【审核技能】与【本地知识库条款】，"
-        "审查整份病例的护理文书摘要，找出所有有原文依据的问题（跨文书矛盾、记录缺失、临床逻辑、时间错误、术语规范等）。"
-        "只报告有原文依据的问题，禁止编造；必须只输出严格 JSON。"
+def _build_audit_prompt(
+    case: dict[str, Any],
+    docs: list[dict[str, Any]],
+    skills: list[dict[str, Any]],
+    kb_chunks: list[Any],
+    masked_digest: str,
+    *,
+    scope_doc: dict[str, Any] | None = None,
+) -> tuple[str, str]:
+    focus = scope_doc is not None
+    if focus:
+        scope_title = str(scope_doc.get("title") or "")
+        system = (
+            "你是三甲医院资深护理文书质控专家。请严格依据给定的【审核技能】与【本地知识库条款】，"
+            f"聚焦审查本次指定的单份护理文书《{scope_title}》摘要（含 Markdown 表格原文与带列名时间线），找出该文书中有原文依据的问题（记录缺失、临床逻辑、时间错误、术语规范等）。"
+            "务必按表格列名与数值的对应关系逐列核对，只报告有原文依据的问题，禁止编造；必须只输出严格 JSON。"
+        )
+    else:
+        system = (
+            "你是三甲医院资深护理文书质控专家。请严格依据给定的【审核技能】与【本地知识库条款】，"
+            "审查整份病例的护理文书摘要（含 Markdown 表格原文与带列名时间线），找出所有有原文依据的问题（跨文书矛盾、记录缺失、临床逻辑、时间错误、术语规范等）。"
+            "务必按表格列名与数值的对应关系逐列核对，只报告有原文依据的问题，禁止编造；必须只输出严格 JSON。"
+        )
+    scope_line = (
+        f"本次审核范围：仅聚焦审核文书《{scope_doc.get('title') or ''}》（{scope_doc.get('doc_type') or 'UNK'}），不检查跨文书矛盾，所有问题均应归属该文书；本次只展示该文书的原文，其他文书的记录不在审核范围内，不要因其他文书记录未展示而判定本文书缺失。\n"
+        if focus
+        else ""
     )
     doc_lines = "\n".join(f"- [{d.get('doc_type') or 'UNK'}] {d.get('title')}（{d.get('page_count') or 0} 页）" for d in docs)
     skill_block = "\n\n".join(f"### {s['name']}（{s['id']} v{s['version']}）\n{s['body']}" for s in skills) or "（无匹配技能，按通用护理质控原则审核）"
     kb_block = "\n".join(c.to_prompt_line() for c in kb_chunks) or "（本次未检索到相关知识条目，请依据技能与专业常识审核）"
+    focus_rule = (
+        f"4. 本次为单文书聚焦审核：document_title 固定填写《{scope_doc.get('title') or ''}》，不要输出“跨文书矛盾”类问题；\n"
+        if focus
+        else ""
+    )
+    missing_no = 5 if focus else 4
+    thorough_no = missing_no + 1
+    dedupe_no = thorough_no + 1
+    freq_no = dedupe_no + 1
+    delivery_no = freq_no + 1
+    tw_rule = (
+        "电子体温单（TW）属于图形曲线表：文本层中的坐标刻度、图例、●/✘/▲ 符号及单列数字（如疼痛强度刻度、大便/尿量、住院天数）不构成完整逐日记录，"
+        "不得据此报告住院天数、大便次数、血压/疼痛评分频次或缺失类问题（体重栏写“卧床”时可提示未记录具体数值）；仅报告能明确对应表头身份/日期或文字说明的问题；"
+        if any(str(d.get("doc_type") or "").upper() == "TW" for d in docs)
+        else ""
+    )
+    if focus:
+        cross_rule = ""
+        strategy_no = delivery_no + 1
+    else:
+        cross_no = delivery_no + 1
+        cross_rule = (
+            f"{cross_no}. 仅当同一事实在两份文书中明确给出不一致的数值/时间/结论时才报“跨文书矛盾”；"
+            "单份文书的字段范围不包含另一文书的项目（如催产引产记录没有分娩时间/分娩方式、催产记录止于分娩前）不属于缺失或矛盾；"
+            "破膜晚于宫口开全属于常见正常过程，不得据此判矛盾；\n"
+        )
+        strategy_no = cross_no + 1
+    confirmed_no = strategy_no + 1
+    no_finding_no = confirmed_no + 1
     prompt = f"""## 一、患者病例与文书清单
-病例编号：{case.get('case_code') or ''}；患者：{case.get('patient_name') or '（未填）'}；住院号：{case.get('inpatient_no') or '（未填）'}；床号：{case.get('bed_no') or '（未填）'}；入院日期：{case.get('admission_date') or '（未填）'}
+{scope_line}病例编号：{case.get('case_code') or ''}；患者：{case.get('patient_name') or '（未填）'}；住院号：{case.get('inpatient_no') or '（未填）'}；床号：{case.get('bed_no') or '（未填）'}；入院日期：{case.get('admission_date') or '（未填）'}
 文书清单：
 {doc_lines}
 
@@ -402,6 +487,7 @@ def _build_audit_prompt(case: dict[str, Any], docs: list[dict[str, Any]], skills
 {kb_block}
 
 ## 四、患者跨文书摘要包（已脱敏；日期可能平移为 D0/D1…，请按相对日期理解）
+摘要包中同时包含：带列名的跨文书时间线（每行格式为“列名=值”）、以及按文书逐页整理的 Markdown 原文（含表格上下的页眉字段、备注、诊断等页面文字；表格每行对应原 PDF 的同一行，列名与数值一一对应；请优先按表格列名对应关系理解数据）。
 {masked_digest}
 
 ## 五、输出要求
@@ -412,7 +498,14 @@ def _build_audit_prompt(case: dict[str, Any], docs: list[dict[str, Any]], skills
 1. 只报告确实存在、临床质控需要核实或修改的问题，最多 12 条，按严重程度从高到低排序；
 2. evidence 必须逐字来自上面的摘要包或对应文书，不得改写、编造；
 3. 若引用了本地知识库条款，rule_ref 写对应条目 ID（如 QS-51）；技能条款可写技能 ID（如 skill-BZ）；
-4. 没有发现问题时输出 {{"findings":[]}}。"""
+{focus_rule}{missing_no}. 判断某信息“未记录/缺失/未见”前，必须核对该文书全部字段与全部列，不得只看备注列就判定缺失：①逐列核对表格中独立的剂量、滴数/滴速、血压、胎位、检查者/签名、备注等列（例如“遵医嘱静滴缩宫素”所在行的剂量列、滴数列已有数值时，不得判为“未记录剂量、滴速”）；②核对页首/页眉与其他字段（出生时间、性别、病案号、清宫术过程与效果、镇痛效果等常记录在开头或备注中）；③核对前后相邻时间行的复查与转归（处理后下一行已记录胎心恢复、NST 反应型或效果评价时，不得判为“无复查/无处理闭环”，确需提示时只指出具体哪次异常后缺少处理或评价）；④分娩记录已写“分娩镇痛：椎管内麻醉”时不得称“未记录给药/镇痛方式”（只可指出具体药物、疼痛评分或效果评价缺失）；备注已记述清宫术过程与清出组织量、产后观察记录已列阴道出血量时，不得称“清宫/出血量缺失”；⑤含大量“是/否”勾选项的核查类表单（如安全核查记录）的勾选痕迹与手写签名通常不体现在文字层，原文已出现“医师/助产士”等签名栏角色或“是/否”选项文字时，不得直接判定“未勾选/未签名/核查结果缺失”，确需提示只能列为低严重级别并注明“需人工核对原图”。只有全文所有相关位置均无该信息时才可报告，并在 reason 中写明已核对的列/位置；
+{thorough_no}. evidence 必须逐字引用摘要包或原文中包含关键数值/字段的片段（表格行请带列名或整行关键字段），不得改写或编造；evidence 无法在原文核实的条目不要输出；
+{dedupe_no}. 同一问题只输出一条：同一缺失项、同一异常事件或同一句话的不同表述必须合并（例如“无疼痛评分”与“缺复评记录”合并为一条），保留信息最全的表述，禁止换一种说法重复列出；
+{freq_no}. 报告“记录频次不足/间隔不连续/长时间空档”前，必须逐日逐时段核对原文中的记录时间点，并在 reason 中写明缺失的具体日期或时段；未逐条核实不得凭印象报告（例如原文每日实际记录多次体温时，不得称“仅1-2次/日”）；
+{delivery_no}. 核对产程时限时按 24 小时制仔细计算：若第一、第二、第三产程时长之和等于总产程，且各产程时长与宫缩规律、宫口开全、胎儿娩出、胎盘娩出时间点相符，不得报告“产程时限不自洽”；破膜晚于宫口开全属于常见正常过程，不得判为时间颠倒或矛盾；核对出血量/出入量等合计时须逐项相加（“未测量”项不参与求和），相加结果与合计一致时不得报告“合计与逐次之和不符”；
+{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON（最多 12 条）；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；{tw_rule}
+{confirmed_no}. findings 只允许输出经核实**确实成立**的问题；如果核实后不成立、予以撤回或无需修改，必须直接从 findings 数组中删除，严禁输出“此条不成立/予以撤回/无需修改”这类对象；
+{no_finding_no}. 没有发现问题时输出 {{"findings":[]}}。"""
     return system, prompt
 
 
@@ -455,7 +548,24 @@ def _match_document(doc_title: str, docs: list[dict[str, Any]]) -> dict[str, Any
     return None
 
 
-def _parse_findings(answer: str, *, docs: list[dict[str, Any]], masked_digest: str, masked_pages: dict[tuple[str, int], str], session: Any) -> list[dict[str, Any]]:
+_RETRACT_TEXT_RE = re.compile(r"(此条|本条|该条|这(?:一)?条|该问题|上述问题|该项)[^。；\n]{0,12}(不成立|撤回|撤销)")
+_RETRACT_PHRASES = ("予以撤回", "予以撤销", "已撤回", "建议撤回", "作废处理")
+_NO_CHANGE_SUGGESTION_RE = re.compile(r"^(?:无需|无须|不需要|不用)(?:修改|处理|调整)[。.!！\s]*$")
+
+
+def _is_retracted_finding(title: str, reason: str, suggestion: str) -> bool:
+    """识别模型在核实后自行撤回/判定不成立的问题，避免其仍作为问题展示。"""
+    combined = f"{title or ''} {reason or ''}".strip()
+    if any(p in combined for p in _RETRACT_PHRASES):
+        return True
+    if _RETRACT_TEXT_RE.search(combined):
+        return True
+    if _NO_CHANGE_SUGGESTION_RE.match(str(suggestion or "").strip()):
+        return True
+    return False
+
+
+def _parse_findings(answer: str, *, docs: list[dict[str, Any]], masked_digest: str, masked_pages: dict[tuple[str, int], str], session: Any, scope_doc: dict[str, Any] | None = None) -> list[dict[str, Any]]:
     data = _json_from_answer(answer)
     raw = data.get("findings") if isinstance(data, dict) else None
     if not isinstance(raw, list):
@@ -475,6 +585,9 @@ def _parse_findings(answer: str, *, docs: list[dict[str, Any]], masked_digest: s
         category = _normalize_category(item.get("category"))
         doc_title_raw = str(item.get("document_title") or item.get("document") or "").strip()
         doc = _match_document(doc_title_raw, docs)
+        if doc is None and scope_doc is not None:
+            # 单文书聚焦审核时所有问题都归属被审核的那份文书
+            doc = scope_doc
         page: int | None = None
         try:
             if item.get("page") not in (None, ""):
@@ -494,6 +607,9 @@ def _parse_findings(answer: str, *, docs: list[dict[str, Any]], masked_digest: s
         reason = session.restore(reason)
         suggestion = session.restore(suggestion)
         rule_ref = session.restore(rule_ref)
+        if _is_retracted_finding(title, reason, suggestion):
+            # 模型已核实“此条不成立/予以撤回/无需修改”，不能仍写入问题清单
+            continue
         key = (category, title, _strip_punct_ws(evidence))
         if key in seen:
             continue
@@ -516,23 +632,99 @@ def _parse_findings(answer: str, *, docs: list[dict[str, Any]], masked_digest: s
     return findings
 
 
-def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int) -> dict[str, Any]:
-    """对整份病例执行：摘要 → 技能 + RAG → 大模型语义审核 → 证据核验 → 保存问题。"""
+def _purge_retracted_findings(store: V8Store, case_id: int) -> int:
+    """清理历史上已被模型标为“此条不成立/予以撤回/无需修改”的无效问题。"""
+    removed = 0
+    for f in store.list_findings(case_id):
+        if _is_retracted_finding(str(f.get("title") or ""), str(f.get("reason") or ""), str(f.get("suggestion") or "")):
+            store.delete_finding(int(f["id"]))
+            removed += 1
+    return removed
+
+
+def _document_pages_for_audit(paths: V8Paths, store: V8Store, doc: dict[str, Any]) -> list[tuple[int, str]]:
+    """读取文书页文本；旧格式已入库文书在此按新版解析重建 Markdown，避免必须重新上传。"""
+    doc_id = int(doc["id"])
+    rows = store.document_pages_full(doc_id)
+    pages = [(int(r["page_index"]), str(r.get("text") or "")) for r in rows]
+    full_doc = store.get_document(doc_id) or doc
+    note = str(full_doc.get("parse_note") or "")
+    if not rows or MARKDOWN_FORMAT_MARK in note:
+        return pages
+    if not any(str(r.get("pipeline") or "") == "text_pdf" for r in rows):
+        return pages
+    source = Path(str(full_doc.get("stored_path") or ""))
+    if not source.is_absolute():
+        source = paths.data_dir / source
+    if not source.is_file():
+        return pages
+    try:
+        from chartproof.core import pdf
+
+        info = pdf.inspect_pdf(source)
+        if not info.ok:
+            return pages
+        texts = pdf.extract_text(source, info)
+        low_pages = [p.index for p in info.pages if p.status == "low"]
+        if low_pages:
+            import pdfplumber
+
+            from chartproof.core.pdf import _display_box
+
+            with pdfplumber.open(source) as pp:
+                for idx in low_pages:
+                    if idx - 1 >= len(pp.pages):
+                        continue
+                    try:
+                        page_obj = pp.pages[idx - 1]
+                        texts[idx - 1] = pdf.lines_from_chars(page_obj.chars, _display_box(page_obj))
+                    except Exception:  # noqa: BLE001
+                        continue
+        md_texts, table_count = pdf.pages_to_markdown(source, texts)
+        updated: list[tuple[int, str]] = []
+        for row in rows:
+            page_no = int(row["page_index"])
+            if str(row.get("pipeline") or "") != "text_pdf":
+                updated.append((page_no, str(row.get("text") or "")))
+                continue
+            md = md_texts[page_no - 1] if 0 < page_no <= len(md_texts) else ""
+            updated.append((page_no, md if md.strip() else str(row.get("text") or "")))
+        if "已生成 Markdown" in note:
+            new_note = f"{note}，{MARKDOWN_FORMAT_MARK}"
+        else:
+            suffix = f"已生成 Markdown 表格（{table_count} 个）" if table_count else "已生成 Markdown 文本"
+            new_note = f"{note}，{suffix}，{MARKDOWN_FORMAT_MARK}" if note else f"{suffix}，{MARKDOWN_FORMAT_MARK}"
+        store.update_document_pages_and_note(doc_id, updated, new_note)
+        return updated
+    except Exception:  # noqa: BLE001
+        return pages
+
+
+def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, document_id: int | None = None) -> dict[str, Any]:
+    """执行智能审核：全量审核整份病例，或指定 document_id 仅聚焦审核单份文书。"""
     from chartproof.services.deidentify import Deidentifier
     from chartproof.services.timeline import DocPacket, build_case_digest
 
     case = store.get_case(case_id)
     if case is None:
         raise KeyError("病例不存在")
-    docs = store.list_documents(case_id)
-    if not docs:
+    all_docs = store.list_documents(case_id)
+    if not all_docs:
         raise ValueError("该病例还没有上传任何文书")
+    scope_doc: dict[str, Any] | None = None
+    if document_id is not None:
+        scope_doc = store.get_document(int(document_id))
+        if scope_doc is None or int(scope_doc.get("case_id") or 0) != int(case_id):
+            raise ValueError("文书不存在或不属于该病例")
+        docs = [scope_doc]
+    else:
+        docs = all_docs
     packets: list[DocPacket] = []
     doc_codes: list[str] = []
     for doc in docs:
         code = str(doc.get("doc_type") or guess_doc_type(doc.get("title") or "") or "UNK").upper()
         doc_codes.append(code)
-        pages = store.document_page_texts(doc["id"])
+        pages = _document_pages_for_audit(paths, store, doc)
         packets.append(DocPacket(doc_code=code, title=str(doc.get("title") or code), pages=pages))
     digest = build_case_digest(packets)
     settings = client.settings
@@ -546,7 +738,11 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int) -
         }
     ]
     session = Deidentifier(enabled=mask_on, shift_dates=shift_dates).create_session(identities=identities, admission_date=case.get("admission_date"))
-    raw_digest = digest.to_prompt_text(max_timeline_lines=100, max_snippets=20)
+    raw_digest = digest.to_prompt_text(
+        max_timeline_lines=90 if scope_doc is not None else 70,
+        max_snippets=20,
+        max_table_chars=24000 if scope_doc is not None else 12000,
+    )
     masked_digest = session.mask(raw_digest)
     masked_pages = {key: session.mask(text) for key, text in digest.doc_page_texts.items()}
 
@@ -560,21 +756,24 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int) -
         "admission_date": session.mask(str(case.get("admission_date") or "")),
     }
     masked_docs = [{**d, "title": session.mask(str(d.get("title") or ""))} for d in docs]
-    system, prompt = _build_audit_prompt(masked_case, masked_docs, skills, kb_chunks, masked_digest)
+    masked_scope = masked_docs[0] if scope_doc is not None else None
+    system, prompt = _build_audit_prompt(masked_case, masked_docs, skills, kb_chunks, masked_digest, scope_doc=masked_scope)
 
-    run_id = store.create_audit_run(case_id)
-    log_info(paths, f"开始智能审核 case_id={case_id} run_id={run_id} docs={len(docs)} doc_codes={','.join(doc_codes)}")
+    run_id = store.create_audit_run(case_id, document_id=int(scope_doc["id"]) if scope_doc is not None else None)
+    scope_desc = f"单文书聚焦 doc_id={scope_doc['id']} title={scope_doc.get('title')}" if scope_doc is not None else "全量审核"
+    log_info(paths, f"开始智能审核 case_id={case_id} run_id={run_id} scope={scope_desc} docs={len(docs)} doc_codes={','.join(doc_codes)}")
+    label_prefix = f"智能审核（单文书聚焦：{masked_scope['title']}）" if masked_scope is not None else "智能审核（文书技能包 + 本地知识库 RAG）"
     try:
         answer = client.complete(
             prompt,
             system=system,
             call_type="audit",
             case_id=case_id,
-            label="智能审核（文书技能包 + 本地知识库 RAG）",
+            label=label_prefix,
             max_tokens=int(settings.get("max_tokens") or 6000),
         )
         try:
-            findings = _parse_findings(answer["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session)
+            findings = _parse_findings(answer["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc)
         except ValueError:
             retry_prompt = prompt + "\n\n注意：上一次输出无法解析为合法 JSON。本次只允许输出一个 JSON 对象，以 {\"findings\": 开头，不要代码块或解释。"
             retry = client.complete(
@@ -585,8 +784,9 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int) -
                 label="智能审核（格式重试）",
                 max_tokens=int(settings.get("max_tokens") or 6000),
             )
-            findings = _parse_findings(retry["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session)
+            findings = _parse_findings(retry["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc)
             answer = retry
+        purged = _purge_retracted_findings(store, case_id)
         merged = store.merge_findings(case_id, run_id, findings)
         stored = merged["findings"]
         usage = answer.get("usage") or {}
@@ -603,6 +803,9 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int) -
         )
         result = {
             "run_id": run_id,
+            "scope": "document" if scope_doc is not None else "full",
+            "scope_document_id": int(scope_doc["id"]) if scope_doc is not None else None,
+            "scope_document_title": str(scope_doc.get("title") or "") if scope_doc is not None else "",
             "model": answer.get("model") or "",
             "usage": usage,
             "call_id": answer.get("call_id"),
@@ -616,7 +819,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int) -
             "kb_ids": [c.chunk_id for c in kb_chunks],
             "mask_summary": session.mapping_summary(),
         }
-        log_info(paths, f"智能审核完成 case_id={case_id} run_id={run_id} findings_total={len(stored)} matched={merged['matched']} new={merged['added']} retained={merged['retained']} model={result['model']} tokens={usage.get('total_tokens')}")
+        log_info(paths, f"智能审核完成 case_id={case_id} run_id={run_id} findings_total={len(stored)} matched={merged['matched']} new={merged['added']} retained={merged['retained']} purged_retracted={purged} model={result['model']} tokens={usage.get('total_tokens')}")
         return result
     except (LlmError, ValueError) as exc:
         store.finish_audit_run(run_id, status="failed", error=str(exc))

@@ -35,6 +35,32 @@ def _make_pdf(path: Path, pages: list[list[str]]) -> None:
     c.save()
 
 
+def _make_table_pdf(path: Path, headers: list[str], rows: list[list[str]]) -> None:
+    """生成带网格线的表格 PDF（用于测试表格转 Markdown）。"""
+    from reportlab.lib.pagesizes import A4
+    from reportlab.pdfbase import pdfmetrics
+    from reportlab.pdfbase.ttfonts import TTFont
+    from reportlab.pdfgen import canvas
+
+    pdfmetrics.registerFont(TTFont("SimHei", str(FONT_PATH)))
+    c = canvas.Canvas(str(path), pagesize=A4)
+    width, height = A4
+    x0, top = 40, height - 80
+    col_w = (width - 80) / max(len(headers), 1)
+    row_h = 26
+    for r_i, row in enumerate([headers, *rows]):
+        for c_i in range(len(headers)):
+            val = str(row[c_i]) if c_i < len(row) and row[c_i] is not None else ""
+            x = x0 + c_i * col_w
+            y = top - r_i * row_h
+            c.rect(x, y - row_h, col_w, row_h)
+            if val:
+                c.setFont("SimHei", 8)
+                c.drawString(x + 1.5, y - row_h + 8, val)
+    c.showPage()
+    c.save()
+
+
 class FakeClient:
     def __init__(self, answer: str | dict):
         self.settings = {"mask": True, "shift_dates": True, "max_tokens": 4000}
@@ -147,6 +173,109 @@ def test_v8_pdf_import_reads_text_layer_without_ocr(tmp_path):
         # 非 PDF 拒绝
         with pytest.raises(ValueError, match="PDF"):
             import_pdf_bytes(paths, store, case["id"], "a.txt", b"hello")
+    finally:
+        store.close()
+
+
+@needs_cn_font
+def test_v8_pdf_tables_converted_to_markdown_for_llm(tmp_path):
+    """PDF 表格转 Markdown：传给大模型的摘要含列名与逐行数值，能纠正“备注写了用药但剂量滴数在其它列”的误判。"""
+    from chartproof.services.timeline import DocPacket, build_case_digest
+
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "表格测试", "inpatient_no": "TB001", "admission_date": "2026-12-18"})
+        pdf = tmp_path / "催产引产.pdf"
+        _make_table_pdf(
+            pdf,
+            ["日期", "时间", "剂量(单位)", "滴数(滴/分)", "胎心(次/分)", "备注"],
+            [
+                ["2026-12-18", "11:00", "2.5", "8", "143", "遵医嘱静滴催产素。"],
+                ["2026-12-18", "11:20", "2.5", "16", "146", ""],
+            ],
+        )
+        doc = import_pdf_bytes(paths, store, case["id"], "催产引产.pdf", pdf.read_bytes())
+        assert "已生成 Markdown" in doc["parse_note"]
+        page_text = store.document_page_texts(doc["id"])[0][1]
+        assert "|日期|时间|剂量(单位)|滴数(滴/分)|胎心(次/分)|备注|" in page_text
+        assert "|2026-12-18|11:00|2.5|8|143|遵医嘱静滴催产素。|" in page_text
+
+        digest = build_case_digest([DocPacket("CY", "催产引产", store.document_page_texts(doc["id"]))])
+        joined = "\n".join(digest.timeline_lines)
+        assert "剂量(单位)=2.5" in joined and "滴数(滴/分)=8" in joined and "备注=遵医嘱静滴催产素。" in joined
+        prompt_text = digest.to_prompt_text()
+        assert "|剂量(单位)|滴数(滴/分)|" in prompt_text
+
+        fake = FakeClient({"findings": []})
+        run_audit(paths, store, fake, case["id"])
+        sent = fake.prompts[0]
+        assert "剂量(单位)=2.5" in sent and "滴数(滴/分)=8" in sent
+        assert "|剂量(单位)|滴数(滴/分)|" in sent
+        assert "不得只看备注列就判定缺失" in sent
+
+        # 旧版已入库的纯文本页：审核时懒升级为 Markdown 表格，无需重新上传
+        store.update_document_pages_and_note(doc["id"], [(1, "2026-12-18 11:00 2.5 143 未破 遵医嘱静滴催产素。")], parse_note="")
+        fake2 = FakeClient({"findings": []})
+        run_audit(paths, store, fake2, case["id"])
+        assert "剂量(单位)=2.5" in fake2.prompts[0] and "滴数(滴/分)=8" in fake2.prompts[0]
+        assert "已生成 Markdown" in (store.get_document(doc["id"]) or {})["parse_note"]
+    finally:
+        store.close()
+
+
+def test_pdf_table_markdown_merges_group_header_and_wrapped_rows():
+    from chartproof.core.pdf import table_rows_to_markdown
+
+    md = table_rows_to_markdown(
+        [
+            ["日期", "时间", "入量", "", "病情变化及护理记录", "签字"],
+            ["", "", "项目", "实入", "体温℃", ""],
+            ["2026.1 1.28", "17:30", "盐水", "100", "患者神志清，", ""],
+            ["", "", "", "", "病情稳定。", ""],
+        ]
+    )
+    assert "本页全空列：签字" in md
+    assert "|日期|时间|入量-项目|入量-实入|病情变化及护理记录-体温℃|" in md
+    assert "|2026.1 1.28|17:30|盐水|100|患者神志清， 病情稳定。|" in md
+    assert "|签字|" not in md
+
+
+def test_v8_skips_retracted_and_no_change_findings(tmp_path):
+    """模型核实后写明“此条不成立/予以撤回/无需修改”的条目不能进入问题清单，并清理历史遗留。"""
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "撤回测试", "inpatient_no": "R001"})
+        store.add_document(
+            case["id"],
+            title="分娩记录",
+            doc_type="FM",
+            original_name="分娩记录.pdf",
+            stored_path="originals/fm.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "第一产程：6时34分 总产程：7时49分 穿刺处辅料干燥", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        # 数据库里已存在的“撤回”问题（历史遗留）
+        run_id = store.create_audit_run(case["id"])
+        store.replace_findings(
+            case["id"],
+            run_id,
+            [{"severity": "中", "category": "记录缺失", "title": "历史错误：总产程不符", "document_title": "分娩记录", "document_id": None, "page": 1, "evidence": "总产程：7时49分", "reason": "此条不成立，予以撤回。", "suggestion": "无需修改。", "evidence_verified": True}],
+        )
+        fake = FakeClient(
+            {
+                "findings": [
+                    {"severity": "中", "category": "记录缺失", "title": "分娩记录总产程与各产程时限计算不符", "document_title": "分娩记录", "page": 1, "evidence": "总产程：7时49分", "reason": "三段相加与总产程一致；此条不成立，予以撤回。", "suggestion": "无需修改。", "rule_ref": ""},
+                    {"severity": "中", "category": "术语规范", "title": "辅料应为敷料", "document_title": "分娩记录", "page": 1, "evidence": "穿刺处辅料干燥", "reason": "错别字", "suggestion": "改为敷料", "rule_ref": "skill-FM"},
+                ]
+            }
+        )
+        res = run_audit(paths, store, fake, case["id"])
+        rows = store.list_findings(case["id"])
+        assert [f["title"] for f in rows] == ["辅料应为敷料"]
+        assert res["findings_count"] == 1
     finally:
         store.close()
 
@@ -374,6 +503,82 @@ def test_v8_stream_interrupted_without_completion_marker(tmp_path, monkeypatch):
         store.close()
 
 
+def test_v8_stream_reasoning_shown_live_but_excluded_from_answer(tmp_path, monkeypatch):
+    """推理型模型的 reasoning 增量要实时推给前端，但不能混进最终答案 JSON。"""
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        client = LlmClient(paths, store)
+        provider = {"name": "假模型", "model": "fake"}
+        lines = [
+            'data: {"choices":[{"delta":{"reasoning":"先核对表格列名"}}]}\n',
+            'data: {"choices":[{"delta":{"reasoning_content":"再逐列判断"}}]}\n',
+            'data: {"choices":[{"delta":{"content":"{\\"findings\\":[]}"}}]}\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+            "data: [DONE]\n",
+        ]
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                for ln in lines:
+                    yield ln.encode("utf-8")
+
+        monkeypatch.setattr("chartproof_v8.llm.urllib.request.urlopen", lambda request, timeout=None: FakeResp())
+        chunks: list[str] = []
+        text, meta = client._read_stream("http://x/v1/chat/completions", {"model": "fake"}, {}, 30, chunks.append, provider, 100)
+        assert text == '{"findings":[]}'
+        assert meta["finish_reason"] == "stop"
+        live = "".join(chunks)
+        assert "【深度思考】" in live and "先核对表格列名" in live and "再逐列判断" in live
+        assert "【正式输出】" in live and live.endswith('{"findings":[]}')
+    finally:
+        store.close()
+
+
+def test_v8_stream_timeout_is_idle_not_total_duration(tmp_path, monkeypatch):
+    """持续有流式输出时，总时长超过 timeout（例如长推理）不能判超时；只有长时间无新输出才超时。"""
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        client = LlmClient(paths, store)
+        provider = {"name": "假模型", "model": "fake"}
+        lines = [
+            'data: {"choices":[{"delta":{"reasoning":"长推理第一段"}}]}\n',
+            'data: {"choices":[{"delta":{"reasoning":"第二段"}}]}\n',
+            'data: {"choices":[{"delta":{"content":"{\\"findings\\":[]}"}}]}\n',
+            'data: {"choices":[{"delta":{},"finish_reason":"stop"}]}\n',
+            "data: [DONE]\n",
+        ]
+
+        class FakeResp:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *args):
+                return False
+
+            def __iter__(self):
+                for ln in lines:
+                    yield ln.encode("utf-8")
+
+        # timeout=100s，但每 60s 都有新片段，总耗时 240s 仍应成功（旧实现按总时长在 100s 时会误报超时）
+        ticks = iter([0.0, 60.0, 120.0, 180.0, 210.0, 220.0, 230.0, 240.0])
+        monkeypatch.setattr("chartproof_v8.llm.time.monotonic", lambda: next(ticks))
+        monkeypatch.setattr("chartproof_v8.llm.urllib.request.urlopen", lambda request, timeout=None: FakeResp())
+        chunks: list[str] = []
+        text, meta = client._read_stream("http://x/v1/chat/completions", {"model": "fake"}, {}, 100, chunks.append, provider, 100)
+        assert text == '{"findings":[]}' and meta["finish_reason"] == "stop"
+        assert "长推理第一段" in "".join(chunks)
+    finally:
+        store.close()
+
+
 @needs_cn_font
 def test_v8_auto_import_extracts_identity_and_groups_cases(tmp_path):
     paths = _new_paths(tmp_path)
@@ -442,6 +647,86 @@ def test_v8_web_auto_import_endpoint(tmp_path):
         with urllib.request.urlopen(base + "/api/cases", timeout=10) as resp:
             cases = json.loads(resp.read().decode("utf-8"))["cases"]
         assert len(cases) == 2 and {c["inpatient_no"] for c in cases} == {"A9001", "B9002"}
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        app.close()
+
+
+@needs_cn_font
+def test_v8_case_document_upload_separates_other_patient(tmp_path):
+    """病例详情上传：先识别姓名/病案号；与当前患者不一致的文书单独建/归病例，不混入当前病例也不自动审核。"""
+    paths = _new_paths(tmp_path)
+    app = V8App(paths)
+    server = create_server(app, "127.0.0.1", 0)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+    boundary = "----V8PatientCheckBoundary"
+
+    def http(path, method="GET", payload=None, raw=None, headers=None):
+        data = raw
+        hdrs = dict(headers or {})
+        if payload is not None:
+            data = json.dumps(payload).encode("utf-8")
+            hdrs["Content-Type"] = "application/json"
+        req = urllib.request.Request(base + path, data=data, headers=hdrs, method=method)
+        with urllib.request.urlopen(req, timeout=60) as resp:
+            return resp.status, json.loads(resp.read().decode("utf-8"))
+
+    def upload(case_id: int, filename: str, pages: list[list[str]]):
+        pdf = tmp_path / filename
+        _make_pdf(pdf, pages)
+        body = (
+            f"--{boundary}\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{filename}\"\r\nContent-Type: application/pdf\r\n\r\n".encode("utf-8")
+            + pdf.read_bytes()
+            + f"\r\n--{boundary}--\r\n".encode("utf-8")
+        )
+        return http(f"/api/cases/{case_id}/documents", "POST", raw=body, headers={"Content-Type": f"multipart/form-data; boundary={boundary}"})
+
+    try:
+        status, created = http("/api/cases", "POST", {"patient_name": "张三", "inpatient_no": "Z001"})
+        case_id = created["case"]["id"]
+
+        # 1) 姓名/病案号一致：正常归入当前病例
+        status, same = upload(case_id, "待产记录.pdf", [["待产记录", "姓名：张三 病案号：Z001", "2026-12-19 18:00 胎心140 宫缩规律"]])
+        assert status == 200 and same["ok"] and len(same["documents"]) == 1 and not same["reassigned"] and not same["warnings"]
+
+        # 2) 姓名/病案号不同：不归入当前病例，新建独立病例记录并返回提示
+        status, other = upload(case_id, "产程记录.pdf", [["产程记录", "姓名：李四 病案号：L002", "2026-12-20 04:45 宫口全 破膜 羊水清"]])
+        assert status == 200 and other["ok"] and not other["documents"] and len(other["reassigned"]) == 1
+        moved = other["reassigned"][0]
+        assert moved["created_case"] is True
+        other_case_id = moved["case"]["id"]
+        assert other_case_id != case_id
+        assert moved["case"]["patient_name"] == "李四" and moved["case"]["inpatient_no"] == "L002"
+        assert moved["identity"]["patient_name"] == "李四" and moved["identity"]["inpatient_no"] == "L002"
+        # 当前病例仍只有 1 份文书，且两边都没有被自动审核
+        status, detail = http(f"/api/cases/{case_id}")
+        assert len(detail["documents"]) == 1 and detail["last_audit"] is None
+        status, other_detail = http(f"/api/cases/{other_case_id}")
+        assert len(other_detail["documents"]) == 1 and other_detail["last_audit"] is None
+
+        # 3) 再次上传同一其他患者文书：归入该患者已有病例，不重复建病例
+        status, other2 = upload(case_id, "生命体征记录单.pdf", [["生命体征记录单", "姓名：李四 病案号：L002", "2026-12-20 08:00 血压120/80"]])
+        assert status == 200 and len(other2["reassigned"]) == 1
+        assert other2["reassigned"][0]["case"]["id"] == other_case_id and other2["reassigned"][0]["created_case"] is False
+
+        # 4) 同名但病案号不同：视为不同患者，不能按姓名归到当前病例
+        status, same_name = upload(case_id, "血糖记录单.pdf", [["血糖记录单", "姓名：张三 病案号：Z999", "2026-12-20 空腹血糖 5.2"]])
+        assert status == 200 and len(same_name["reassigned"]) == 1
+        assert same_name["reassigned"][0]["case"]["id"] != case_id
+        assert same_name["reassigned"][0]["case"]["inpatient_no"] == "Z999"
+
+        # 5) 未识别到姓名/病案号：仍归入当前病例，但返回人工核对提醒
+        status, unknown = upload(case_id, "其他记录.pdf", [["其他记录", "2026-12-20 08:00 一般护理记录内容"]])
+        assert status == 200 and len(unknown["documents"]) == 1 and not unknown["reassigned"]
+        assert len(unknown["warnings"]) == 1 and "未识别到姓名或病案号" in unknown["warnings"][0]["message"]
+
+        status, cases = http("/api/cases")
+        assert len(cases["cases"]) == 3  # 张三 Z001、李四 L002、张三 Z999
     finally:
         server.shutdown()
         server.server_close()
@@ -626,6 +911,71 @@ def test_v8_reaudit_merges_findings_and_preserves_old_documents(tmp_path):
         store.close()
 
 
+def test_v8_focus_single_document_audit(tmp_path):
+    """聚焦单文书审核：只把目标文书交给模型，问题归属该文书，并记录审核范围。"""
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "聚焦审核患者", "inpatient_no": "F0001", "bed_no": "待01"})
+        doc_a = store.add_document(
+            case["id"],
+            title="危重单",
+            doc_type="BZ",
+            original_name="危重单.pdf",
+            stored_path="originals/bz.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "床号：待01\n2026-11-28 17:30 下病重医嘱，穿刺处辅料干燥。", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        doc_b = store.add_document(
+            case["id"],
+            title="待产记录",
+            doc_type="DC",
+            original_name="待产记录.pdf",
+            stored_path="originals/dc.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "床号：待09\n2026-11-28 18:00 胎心140次/分。", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        fake = FakeClient(
+            {
+                "findings": [
+                    {"severity": "中", "category": "术语规范", "title": "辅料应为敷料", "document_title": "危重单", "page": 1, "evidence": "穿刺处辅料干燥", "reason": "错别字", "suggestion": "改为敷料", "rule_ref": "skill-BZ"},
+                    {"severity": "低", "category": "记录缺失", "title": "未带文书标题的问题", "document_title": "", "page": 1, "evidence": "下病重医嘱", "reason": "测试归属", "suggestion": "", "rule_ref": ""},
+                ]
+            }
+        )
+        result = run_audit(paths, store, fake, case["id"], document_id=doc_a)
+        prompt = fake.prompts[0]
+        assert "穿刺处辅料干燥" in prompt and "胎心140" not in prompt
+        assert "仅聚焦审核文书《危重单》" in prompt and "单文书聚焦审核" in prompt
+        assert result["scope"] == "document" and result["scope_document_id"] == doc_a and result["scope_document_title"] == "危重单"
+        rows = store.list_findings(case["id"])
+        assert len(rows) == 2
+        assert all(r["document_id"] == doc_a and r["document_title"] == "危重单" for r in rows)
+        assert next(r for r in rows if r["title"] == "辅料应为敷料")["evidence_verified"] == 1
+        last = store.last_audit_run(case["id"])
+        assert last and last["status"] == "ok" and last["document_id"] == doc_a and last["document_title"] == "危重单"
+
+        # 不属于该病例的文书不能作为审核范围
+        other_case = store.create_case({"patient_name": "其他患者"})
+        other_doc = store.add_document(
+            other_case["id"],
+            title="其他文书",
+            doc_type="DC",
+            original_name="其他.pdf",
+            stored_path="originals/other.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "其他内容", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        with pytest.raises(ValueError, match="不属于该病例"):
+            run_audit(paths, store, fake, case["id"], document_id=other_doc)
+        assert doc_b != doc_a
+    finally:
+        store.close()
+
+
 @needs_cn_font
 def test_v8_web_api_end_to_end_with_fake_llm(tmp_path):
     paths = _new_paths(tmp_path)
@@ -677,10 +1027,17 @@ def test_v8_web_api_end_to_end_with_fake_llm(tmp_path):
         assert detail["documents"] and not detail["findings"]
         status, page = http(f"/api/documents/{doc_id}/pages/1")
         assert page["page"]["blocks"]
-        # 审核（fake LLM）
+        # 审核（fake LLM）：先全量审核，再按文书聚焦审核
         status, audit = http(f"/api/cases/{case_id}/audit", "POST", {})
         assert status == 200 and audit["ok"] and audit["result"]["findings_count"] == 1
+        assert audit["result"]["scope"] == "full"
         assert fake.prompts and "skill-CC" in fake.prompts[0]
+        status, audit_doc = http(f"/api/cases/{case_id}/audit", "POST", {"document_id": doc_id})
+        assert status == 200 and audit_doc["ok"] and audit_doc["result"]["scope"] == "document" and audit_doc["result"]["scope_document_id"] == doc_id
+        assert "单文书聚焦审核" in fake.prompts[-1]
+        with pytest.raises(urllib.error.HTTPError) as excinfo:
+            http(f"/api/cases/{case_id}/audit", "POST", {"document_id": 99999})
+        assert excinfo.value.code == 400
         status, detail = http(f"/api/cases/{case_id}")
         assert len(detail["findings"]) == 1 and detail["findings"][0]["evidence_verified"] == 1
         # 问题状态更新

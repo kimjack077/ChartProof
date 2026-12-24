@@ -21,6 +21,7 @@ import re
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from collections import deque
 from collections.abc import Callable
@@ -122,8 +123,11 @@ class AiLiveHub:
             item = self._active.get(call_id)
             if item is None:
                 return
-            if len(item["text"]) < 20000:
-                item["text"] += chunk
+            text = item["text"] + chunk
+            if len(text) > 60000:
+                # 超长推理输出保留最近片段并标明已省略前文，避免达到上限后实时区不再刷新、看起来像卡死
+                text = "…（前面内容已省略，以下为最新输出）\n" + text[-55000:]
+            item["text"] = text
 
     def finish(self, call_id: int, *, status: str, usage: Any = None, error: str = "", text: str | None = None) -> None:
         with self._lock:
@@ -154,6 +158,20 @@ class AiLiveHub:
 
 
 AI_LIVE = AiLiveHub()
+
+
+_LOCAL_LLM_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def _open_llm_url(request: urllib.request.Request, timeout: float) -> Any:
+    """访问本机模型网关时强制直连，避免绕经系统代理。"""
+    try:
+        host = (urllib.parse.urlsplit(request.full_url).hostname or "").lower()
+    except ValueError:
+        host = ""
+    if host in _LOCAL_LLM_HOSTS:
+        return urllib.request.build_opener(urllib.request.ProxyHandler({})).open(request, timeout=timeout)
+    return urllib.request.urlopen(request, timeout=timeout)
 
 
 class AiError(RuntimeError):
@@ -358,9 +376,9 @@ class AiService:
         return self._post_messages(provider, messages, timeout=timeout, max_tokens=max_tokens, on_delta=on_delta)
 
     def _reasoning_effort(self, provider: LlmProvider) -> str:
-        """推理型模型（如 SenseNova flash）默认关闭深度思考：否则复杂审核提示会把 max_tokens 全耗在推理上而不输出正文。"""
+        """默认推理强度为 low；SenseNova flash 默认关闭深度思考，避免 max_tokens 全耗在推理上。"""
         if provider.reasoning_effort:
-            return provider.reasoning_effort
+            return "" if provider.reasoning_effort.lower() in ("default", "auto") else provider.reasoning_effort
         if self.settings is not None:
             configured = str(self.settings.get("llm.reasoning_effort") or "").strip()
             if configured:
@@ -368,14 +386,14 @@ class AiService:
         model_base = f"{provider.model} {provider.base_url}".lower()
         if "sensenova" in model_base:
             return "none"
-        return ""
+        return "low"
 
     @staticmethod
     def _post_json(url: str, payload: dict[str, Any], headers: dict[str, str], timeout: int) -> dict[str, Any]:
         data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(url, data=data, headers=headers, method="POST")
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as resp:
+            with _open_llm_url(request, timeout) as resp:
                 return json.loads(resp.read().decode("utf-8"))
         except urllib.error.HTTPError as exc:
             detail = ""
@@ -423,8 +441,17 @@ class AiService:
         parts: list[str] = []
         usage: dict[str, Any] = {}
         finish: Any = None
+        reasoning_started = False
+        content_started = False
+
+        def _emit(text_piece: str) -> None:
+            try:
+                on_delta(text_piece)
+            except Exception:  # noqa: BLE001
+                pass
+
         try:
-            with urllib.request.urlopen(request, timeout=timeout) as resp:
+            with _open_llm_url(request, timeout) as resp:
                 for raw_line in resp:
                     line = raw_line.decode("utf-8", "ignore").strip()
                     if not line or line.startswith(":"):
@@ -449,17 +476,24 @@ class AiService:
                         if choice.get("finish_reason"):
                             finish = choice.get("finish_reason")
                         delta = choice.get("delta") or {}
+                        reasoning = delta.get("reasoning_content") or delta.get("reasoning") or delta.get("thinking")
+                        if reasoning:
+                            reasoning_piece = reasoning if isinstance(reasoning, str) else str(reasoning)
+                            if not reasoning_started:
+                                reasoning_started = True
+                                _emit("【深度思考】\n")
+                            _emit(reasoning_piece)
                         piece = delta.get("content")
-                        if piece is None:
+                        if piece is None and not reasoning:
                             message = choice.get("message") or {}
                             piece = message.get("content")
                         if piece:
                             text_piece = piece if isinstance(piece, str) else str(piece)
+                            if reasoning_started and not content_started:
+                                content_started = True
+                                _emit("\n\n【正式输出】\n")
                             parts.append(text_piece)
-                            try:
-                                on_delta(text_piece)
-                            except Exception:  # noqa: BLE001
-                                pass
+                            _emit(text_piece)
         except urllib.error.HTTPError as exc:
             detail = ""
             try:

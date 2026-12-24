@@ -18,12 +18,15 @@
   const FINDING_STATUS = { pending: "待确认", accepted: "已确认问题", dismissed: "已忽略（误报）" };
   const FB_STATUS = { pending: "待处理", processed: "已处理", dismissed: "已忽略" };
   const FB_TYPES = ["误报", "漏检", "判定不准", "规则缺失", "其他"];
+  const CASE_PAGE_SIZE = { list: 10, card: 12 };
 
   const state = {
     view: "cases",
     caseId: null,
     overview: null,
     cases: [],
+    caseView: (function () { try { return localStorage.getItem("v8.caseView") === "card" ? "card" : "list"; } catch (e) { return "list"; } })(),
+    casePage: 1,
     caseData: null,
     selectedDocId: null,
     pageIndex: 1,
@@ -55,6 +58,20 @@
     if (!v) return "—";
     return String(v).replace("T", " ").slice(0, 19);
   }
+  function fmtTimeShort(v) {
+    if (!v) return "—";
+    return String(v).replace("T", " ").slice(0, 16);
+  }
+  function fmtRecentTime(v) {
+    if (!v) return "—";
+    const s = String(v).replace("T", " ");
+    const year = String(new Date().getFullYear());
+    return s.slice(0, 4) === year ? s.slice(5, 16) : s.slice(0, 16);
+  }
+  function fmtDate(v) {
+    if (!v) return "—";
+    return String(v).slice(0, 10);
+  }
   function normalize(s) {
     return String(s || "").replace(/[\s，。；：、（）()\[\],.;:!?！？"'“”‘’]/g, "");
   }
@@ -68,6 +85,25 @@
     openModal({
       title: title || "操作失败",
       body: `<div class="modal-warn">${esc(String(message || "未知错误"))}</div><div class="muted xs">错误明细已写入数据目录 logs/v8.log，可在“模型日志”页底部查看最近运行日志。</div>`,
+      footer: `<button class="btn btn-primary" data-action="close-modal">知道了</button>`,
+    });
+  }
+  function showOtherPatientDocsModal(reassigned, currentCase) {
+    const curName = currentCase && currentCase.patient_name ? `「${currentCase.patient_name}」` : "当前患者";
+    const items = reassigned.map((r) => {
+      const identity = r.identity || {};
+      const c = r.case || {};
+      const doc = r.document || {};
+      const name = identity.patient_name || c.patient_name || "未识别姓名";
+      const no = identity.inpatient_no || c.inpatient_no || "未识别病案号";
+      const action = r.created_case ? "已新建独立病例记录" : "已归入对应患者的已有病例记录";
+      return `<li><strong>${esc(doc.title || doc.original_name || "未命名文书")}</strong>：识别为患者 <strong>${esc(name)}</strong>（病案号 ${esc(no)}），与当前患者不一致，${action} <strong>${esc(c.case_code || "")}</strong>。</li>`;
+    }).join("");
+    openModal({
+      title: "发现其他患者的文书",
+      body: `<div class="modal-warn">以下文书的姓名/病案号与当前患者${esc(curName)}不一致，<strong>没有归到当前患者名下，也不会与当前病例一起审核</strong>：</div>
+        <ul class="modal-list">${items}</ul>
+        <div class="modal-note">这些文书已单独保存，可在工作台病例列表进入对应病例查看和审核。</div>`,
       footer: `<button class="btn btn-primary" data-action="close-modal">知道了</button>`,
     });
   }
@@ -309,26 +345,102 @@
   }
 
   // ------------------------------------------------------------------ 工作台
-  function renderCases() {
-    const o = state.overview || {};
-    const cases = state.cases || [];
-    const rows = cases.map((c) => `
+  function caseRowHTML(c) {
+    const pending = c.findings_pending || 0;
+    return `
       <div class="case-card">
-        <div>
-          <div class="case-title">${esc(c.case_code)}　${esc(c.patient_name || "（未填姓名）")}</div>
-          <div class="case-meta">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · ${c.documents || 0} 份文书 · 最后审核 ${esc(fmtTime(c.last_audit_at))}</div>
-          <div class="case-stats" style="margin-top:6px;">
+        <div style="min-width:0;">
+          <div class="case-title">${esc(c.patient_name || "（未填姓名）")} <span class="case-code mono">${esc(c.case_code || "")}</span></div>
+          <div class="case-meta">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · 科室 ${esc(c.department || "—")} · 入院 ${esc(fmtDate(c.admission_date))} · ${c.documents || 0} 份文书 · 最后审核 ${esc(fmtTimeShort(c.last_audit_at))}</div>
+          <div class="case-stats">
             ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
-            ${badge(`待确认 ${c.findings_pending || 0}`, (c.findings_pending || 0) ? "badge-warn" : "badge-ok")}
+            ${badge(`待确认 ${pending}`, pending ? "badge-warn" : "badge-ok")}
             ${badge(`已确认 ${c.findings_accepted || 0}`, "badge-info")}
             ${badge(`已忽略 ${c.findings_dismissed || 0}`, "badge-muted")}
           </div>
         </div>
-        <div class="row">
+        <div class="row" style="flex-shrink:0;">
           <button class="btn btn-primary btn-sm" data-action="open-case" data-id="${c.id}">进入审核</button>
           <button class="btn btn-danger btn-sm" data-action="delete-case" data-id="${c.id}">删除</button>
         </div>
-      </div>`).join("");
+      </div>`;
+  }
+
+  function caseCardHTML(c) {
+    const pending = c.findings_pending || 0;
+    return `
+      <div class="pcase">
+        <div class="pcase-head">
+          <span class="pcase-name">${esc(c.patient_name || "（未填姓名）")}</span>
+          <span class="pcase-code mono">${esc(c.case_code || "")}</span>
+          <span class="spacer"></span>
+          ${badge(pending ? `${pending} 待确认` : "无待确认", pending ? "badge-warn" : "badge-ok")}
+        </div>
+        <div class="pcase-info">
+          <div><span class="k">住院号</span><span class="v">${esc(c.inpatient_no || "—")}</span></div>
+          <div><span class="k">床号</span><span class="v">${esc(c.bed_no || "—")}</span></div>
+          <div><span class="k">科室</span><span class="v">${esc(c.department || "—")}</span></div>
+          <div><span class="k">入院日期</span><span class="v">${esc(fmtDate(c.admission_date))}</span></div>
+          <div><span class="k">文书数</span><span class="v">${c.documents || 0} 份</span></div>
+          <div><span class="k">最后审核</span><span class="v" title="${esc(fmtTime(c.last_audit_at))}">${esc(fmtRecentTime(c.last_audit_at))}</span></div>
+        </div>
+        <div class="pcase-stats">
+          ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
+          ${badge(`待确认 ${pending}`, pending ? "badge-warn" : "badge-ok")}
+          ${badge(`已确认 ${c.findings_accepted || 0}`, "badge-info")}
+          ${badge(`已忽略 ${c.findings_dismissed || 0}`, "badge-muted")}
+        </div>
+        <div class="pcase-foot">
+          <span class="muted xs">创建 ${esc(fmtDate(c.created_at))}</span>
+          <span class="row" style="gap:5px;">
+            <button class="btn btn-primary btn-xs" data-action="open-case" data-id="${c.id}">进入审核</button>
+            <button class="btn btn-danger btn-xs" data-action="delete-case" data-id="${c.id}">删除</button>
+          </span>
+        </div>
+      </div>`;
+  }
+
+  function pagerNumbers(page, totalPages) {
+    if (totalPages <= 7) return Array.from({ length: totalPages }, (_, i) => i + 1);
+    const pages = [...new Set([1, totalPages, page - 1, page, page + 1])]
+      .filter((n) => n >= 1 && n <= totalPages)
+      .sort((a, b) => a - b);
+    const out = [];
+    pages.forEach((n, i) => {
+      if (i && n - pages[i - 1] > 1) out.push(null);
+      out.push(n);
+    });
+    return out;
+  }
+
+  function casePagerHTML(total, page, totalPages) {
+    if (!total) return "";
+    const nums = pagerNumbers(page, totalPages).map((n) => (n === null
+      ? '<span class="pager-gap">…</span>'
+      : `<button class="pager-btn ${n === page ? "active" : ""}" data-action="case-page" data-page="${n}">${n}</button>`)).join("");
+    return `<div class="pager">
+      <span class="muted xs">共 ${total} 个病例 · 第 ${page} / ${totalPages} 页</span>
+      <div class="pager-btns">
+        <button class="btn btn-xs" data-action="case-page" data-page="${page - 1}" ${page <= 1 ? "disabled" : ""}>上一页</button>
+        ${nums}
+        <button class="btn btn-xs" data-action="case-page" data-page="${page + 1}" ${page >= totalPages ? "disabled" : ""}>下一页</button>
+      </div>
+    </div>`;
+  }
+
+  function renderCases() {
+    const o = state.overview || {};
+    const cases = state.cases || [];
+    const cardMode = state.caseView === "card";
+    const pageSize = CASE_PAGE_SIZE[cardMode ? "card" : "list"];
+    const totalPages = Math.max(1, Math.ceil(cases.length / pageSize));
+    if (state.casePage > totalPages) state.casePage = totalPages;
+    if (state.casePage < 1) state.casePage = 1;
+    const start = (state.casePage - 1) * pageSize;
+    const pageCases = cases.slice(start, start + pageSize);
+    const listHtml = cardMode
+      ? `<div class="case-grid">${pageCases.map(caseCardHTML).join("")}</div>`
+      : pageCases.map(caseRowHTML).join("");
     mainEl.innerHTML = `
       <div class="page-head">
         <div><h1 class="page-title">工作台</h1><div class="page-sub">本地知识库 + 大语言模型：直接导入护理文书 PDF，自动识别患者信息并创建病例，立即开始智能质检。</div></div>
@@ -340,7 +452,7 @@
       <label class="upload-zone" id="uploadZone" for="homePdfUpload">
         <input id="homePdfUpload" type="file" multiple accept=".pdf,application/pdf" style="display:none">
         <div class="uz-title">直接拖入护理文书 PDF，或点击这里选择文件开始检查</div>
-        <div class="uz-sub">系统会自动识别 PDF 里的患者姓名、住院号、床号、入院日期，自动建立或归并病例，并立即调用本地知识库 + 大模型质检；识别有误可在病例页点击“编辑患者信息”修改。</div>
+        <div class="uz-sub">系统会自动识别 PDF 里的患者姓名、住院号、床号、入院日期，自动建立或归并病例；新病例立即调用本地知识库 + 大模型质检，归并到已有病例的文书由你在病例页选择“审核此文书”或“全量智能审核”。识别有误可在病例页点击“编辑患者信息”修改。</div>
       </label>
       <div class="stat-grid">
         <div class="stat-card primary"><div class="stat-num">${o.cases || 0}</div><div class="stat-label">病例数</div></div>
@@ -362,11 +474,41 @@
           </div>
         </div>
       </div>
-      <div class="card">
-        <div class="card-title">病例列表 <span class="muted xs">（${cases.length}）</span></div>
-        ${rows || '<div class="empty-hint">还没有病例。<br>直接在上方拖入或选择 PDF 文件，系统会自动识别患者信息、建立病例并开始智能质检。</div>'}
+      <div class="card" id="caseListCard">
+        <div class="row-between" style="margin-bottom:10px;">
+          <div class="card-title" style="margin:0;">病例列表 <span class="muted xs">（${cases.length}）</span></div>
+          <div class="row" style="gap:8px;">
+            <span class="muted xs">最近创建在前</span>
+            <div class="view-toggle" role="group" aria-label="切换病例展示样式">
+              <button class="${cardMode ? "" : "active"}" data-action="case-view" data-view="list" title="列表：一行显示一个病例，信息紧凑">☰ 列表</button>
+              <button class="${cardMode ? "active" : ""}" data-action="case-view" data-view="card" title="卡片：网格展示最近病例信息，可翻页">▦ 卡片</button>
+            </div>
+          </div>
+        </div>
+        ${cases.length ? `${listHtml}${casePagerHTML(cases.length, state.casePage, totalPages)}` : '<div class="empty-hint">还没有病例。<br>直接在上方拖入或选择 PDF 文件，系统会自动识别患者信息、建立病例并开始智能质检。</div>'}
       </div>`;
     bindHomeUpload();
+  }
+
+  function setCaseView(view) {
+    const next = view === "card" ? "card" : "list";
+    if (state.caseView === next) return;
+    state.caseView = next;
+    state.casePage = 1;
+    try { localStorage.setItem("v8.caseView", next); } catch (e) { /* ignore */ }
+    renderCases();
+  }
+
+  function changeCasePage(page) {
+    const cases = state.cases || [];
+    const pageSize = CASE_PAGE_SIZE[state.caseView === "card" ? "card" : "list"];
+    const totalPages = Math.max(1, Math.ceil(cases.length / pageSize));
+    const target = Math.max(1, Math.min(totalPages, Number(page) || 1));
+    if (target === state.casePage) return;
+    state.casePage = target;
+    renderCases();
+    const card = document.getElementById("caseListCard");
+    if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
   }
 
   function bindHomeUpload() {
@@ -423,6 +565,49 @@
   }
 
   // ------------------------------------------------------------------ 病例详情
+  function findingHitBlocks(page, finding) {
+    const blocks = page.blocks || [];
+    const hits = new Set();
+    if (!finding || !blocks.length) return hits;
+    const raw = String(finding.evidence || "").trim();
+    if (!raw) return hits;
+    // 表格行证据（例如“11-29 11:00 | 35.8 | 95 | 19 | 111/64”）：按纵坐标聚成行，选命中最多的一行高亮
+    if (raw.includes("|")) {
+      const tokens = raw.split(/[|\s]+/).map((t) => normalize(t)).filter((t) => t.length >= 2);
+      if (tokens.length >= 2) {
+        const rows = [];
+        blocks.forEach((b, idx) => {
+          if (!Array.isArray(b.bbox) || b.bbox.length !== 4) return;
+          const box = b.bbox.map(Number);
+          const mid = (box[1] + box[3]) / 2;
+          const h = Math.max(box[3] - box[1], 0.004);
+          let row = rows.find((r) => Math.abs(r.mid - mid) <= Math.max(h, r.h) * 1.2);
+          if (!row) { row = { mid, h, items: [] }; rows.push(row); }
+          row.items.push({ idx, norm: normalize(b.text) });
+          row.h = Math.max(row.h, h);
+        });
+        let best = null;
+        let bestScore = 0;
+        rows.forEach((row) => {
+          const matched = new Set();
+          tokens.forEach((tk) => {
+            const found = row.items.find((it) => it.norm && (it.norm === tk || (tk.length >= 4 && (it.norm.includes(tk) || tk.includes(it.norm)))));
+            if (found) matched.add(found.idx);
+          });
+          if (matched.size > bestScore) { bestScore = matched.size; best = matched; }
+        });
+        if (best && bestScore >= 2) { best.forEach((idx) => hits.add(idx)); return hits; }
+      }
+    }
+    // 普通证据：包含匹配（放宽到 3 个字符，覆盖 35.8 这类小数）
+    const quote = normalize(raw);
+    blocks.forEach((b, idx) => {
+      const lineNorm = normalize(b.text);
+      if (quote && lineNorm && lineNorm.length >= 3 && (lineNorm.includes(quote) || quote.includes(lineNorm))) hits.add(idx);
+    });
+    return hits;
+  }
+
   function previewHTML() {
     const pd = state.pageDetail;
     if (!pd || !pd.page || !state.caseData) {
@@ -436,12 +621,11 @@
     const options = [];
     for (let i = 1; i <= pageCount; i++) options.push(`<option value="${i}" ${i === page.page_index ? "selected" : ""}>第 ${i} 页 / 共 ${pageCount} 页</option>`);
     const finding = state.highlightFindingId ? (state.caseData.findings || []).find((f) => f.id === state.highlightFindingId) : null;
-    const quote = finding ? normalize(finding.evidence) : "";
-    const blocksHtml = (page.blocks || []).map((b) => {
+    const hitBlocks = findingHitBlocks(page, finding);
+    const blocksHtml = (page.blocks || []).map((b, idx) => {
       const box = Array.isArray(b.bbox) && b.bbox.length === 4 ? b.bbox.map(Number) : null;
       if (!box) return "";
-      const lineNorm = normalize(b.text);
-      const hit = quote && lineNorm && lineNorm.length >= 4 && (lineNorm.includes(quote) || quote.includes(lineNorm));
+      const hit = hitBlocks.has(idx);
       const style = `left:${box[0] * 100}%;top:${box[1] * 100}%;width:${Math.max((box[2] - box[0]) * 100, 0.5)}%;height:${Math.max((box[3] - box[1]) * 100, 0.5)}%;`;
       return `<div class="block-box${hit ? " hit" : ""}" style="${style}" title="${esc(b.text)}"></div>`;
     }).join("");
@@ -456,9 +640,9 @@
     return `
       <div class="panel${state.fullscreen ? " preview-fullscreen" : ""}" id="centerPanel">
         <div class="panel-head">
-          <span style="overflow:hidden;text-overflow:ellipsis;white-space:nowrap;">${esc(curDoc.doc_type ? `[${curDoc.doc_type}] ` : "")}${esc(curDoc.title || "")}</span>
-          <span class="row" style="gap:6px;">
-            <span class="muted xs" style="font-weight:400;">${esc(curDoc.parse_note || "")}</span>
+          <span class="head-title" title="${esc(curDoc.title || "")}">${esc(curDoc.doc_type ? `[${curDoc.doc_type}] ` : "")}${esc(curDoc.title || "")}</span>
+          <span class="row head-side" style="gap:6px;">
+            <span class="muted xs parse-note" style="font-weight:400;" title="${esc(curDoc.parse_note || "")}">${esc(curDoc.parse_note || "")}</span>
             ${badge(pipelineLabel, page.pipeline === "text_pdf" ? "badge-ok" : "badge-warn")}
           </span>
         </div>
@@ -541,9 +725,10 @@
     const data = state.caseData || {};
     const findings = data.findings || [];
     const last = data.last_audit;
+    const scopeLabel = last && last.document_id ? `聚焦文书《${esc(last.document_title || "已删除文书")}》` : "全量审核";
     return last && last.status === "ok"
-      ? `最近审核：模型 ${esc(last.model || "—")} ｜ 当前问题 ${findings.length} 条 ｜ tokens ${last.total_tokens || 0} ｜ 使用技能 ${(last.skills_json || []).length} 个 ｜ 知识条款 ${(last.kb_ids_json || []).length} 条`
-      : last && last.status === "failed" ? `最近审核失败：${esc(last.error_message || "未知错误")}` : "尚未审核：点击右上角“开始智能审核”，将按文书技能包 + 本地知识库检索后交给大模型分析。";
+      ? `最近审核：${scopeLabel} ｜ 模型 ${esc(last.model || "—")} ｜ 当前问题 ${findings.length} 条 ｜ tokens ${last.total_tokens || 0} ｜ 使用技能 ${(last.skills_json || []).length} 个 ｜ 知识条款 ${(last.kb_ids_json || []).length} 条`
+      : last && last.status === "failed" ? `最近审核失败：${esc(last.error_message || "未知错误")}` : "尚未审核：点击右上角“全量智能审核”或文书上的“审核此文书”，将按文书技能包 + 本地知识库检索后交给大模型分析。";
   }
 
   function findingsHeaderHTML() {
@@ -590,7 +775,7 @@
     const list = filteredFindings();
     const emptyHint = state.docFindingFilter !== "all"
       ? "该文书下没有符合条件的问题。<br>可切换“全部文书”查看全部问题的集合。"
-      : "当前筛选下没有问题。<br>如尚未审核，请点击上方“开始智能审核”。";
+      : "当前筛选下没有问题。<br>如尚未审核，请点击上方“全量智能审核”或文书上的“审核此文书”。";
     return list.map((f) => findingCardHTML(f, f.id === state.highlightFindingId)).join("") || `<div class="empty-hint">${emptyHint}</div>`;
   }
 
@@ -604,22 +789,30 @@
     const c = data.case;
     const docs = data.documents || [];
     const findings = data.findings || [];
-    const last = data.last_audit;
     const pending = findings.filter((f) => f.status === "pending").length;
     const docItems = docs.map((d) => {
       const docCount = docFindings(d.id).length;
       return `
       <div class="doc-item ${d.id === state.selectedDocId ? "active" : ""}" data-doc-id="${d.id}">
-        <button class="doc-select-btn" data-action="select-doc" data-id="${d.id}" title="查看该文书原文及对应问题">
-          <div class="doc-title">${esc(d.title || "")}</div>
-          <div class="doc-sub"><span>${d.page_count || 0} 页</span><span class="doc-finding-count">${docCount} 条问题</span></div>
-          <div class="doc-sub"><span>${esc(d.parse_note || "")}</span></div>
+        <button class="doc-select-btn" data-action="select-doc" data-id="${d.id}" title="${esc(d.parse_note || "查看该文书原文及对应问题")}">
+          <div class="doc-title">${esc(d.title || "未命名文书")}</div>
+          <div class="doc-sub">
+            <span class="doc-type-tag${d.doc_type ? "" : " unset"}" title="自动识别的文书类别，可在下方“编辑类别”修改">${esc(docTypeName(d.doc_type))}</span>
+            <span>${d.page_count || 0} 页</span>
+            <span class="doc-finding-count">${docCount} 条问题</span>
+          </div>
         </button>
-        <div class="doc-type-row">
-          <select class="select inline-input" data-change="doc-type" data-id="${d.id}">${docTypeOptions(d.doc_type, true)}</select>
+        <div class="doc-actions">
+          <button class="btn btn-xs btn-primary" data-action="audit-doc" data-id="${d.id}" title="只审核这份文书，不审核其他文书，节省 tokens">审核此文书</button>
+          <button class="linklike" data-action="edit-doc-type" data-id="${d.id}" title="自动识别的类别有误时，可在这里重新选择">编辑类别</button>
+          <span class="spacer"></span>
           <button class="btn btn-xs btn-ghost" data-action="delete-doc" data-id="${d.id}">删除</button>
         </div>
       </div>`;
+    }).join("");
+    const docQuickOptions = docs.map((d) => {
+      const count = docFindings(d.id).length;
+      return `<option value="${d.id}" ${d.id === state.selectedDocId ? "selected" : ""}>${esc(docTypeName(d.doc_type))}｜${esc(d.title || "未命名文书")}（${d.page_count || 0}页 ${count}问题）</option>`;
     }).join("");
     mainEl.innerHTML = `
       <div class="case-head">
@@ -633,7 +826,8 @@
             <div class="muted xs" style="margin-top:3px;">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · 科室 ${esc(c.department || "—")} · 入院日期 ${esc(c.admission_date || "—")}　<span class="linklike" data-action="edit-case-info">识别有误？编辑患者信息</span></div>
           </div>
           <div class="row">
-            <button class="btn btn-primary" data-action="audit-case">${last ? "重新智能审核" : "开始智能审核"}</button>
+            <button class="btn btn-primary" data-action="audit-case" title="审核本病例全部文书（消耗 tokens 较多）">全量智能审核</button>
+            <button class="btn" data-action="audit-current-doc" ${state.selectedDocId ? "" : "disabled"} title="只审核当前聚焦的这份文书，节省 tokens">审核当前文书</button>
             <button class="btn" data-action="upload-pdf">＋ 上传 PDF</button>
             <button class="btn btn-sm" data-action="edit-case-info">编辑患者信息</button>
             <input id="pdfUpload" type="file" multiple accept=".pdf,application/pdf" style="display:none">
@@ -641,10 +835,13 @@
         </div>
       </div>
       <div class="detail-grid${state.focusDoc ? " focus-mode" : ""}">
-        <div class="panel">
-          <div class="panel-head"><span>文书 <span class="count">${docs.length}</span></span></div>
+        <div class="panel doc-panel">
+          <div class="panel-head"><span>文书 <span class="count">${docs.length}</span></span><button class="linklike" data-action="upload-pdf" title="上传 HIS 导出的护理文书 PDF（支持一次多选）">＋ 上传</button></div>
           <div class="panel-body">
-            <button class="btn btn-sm btn-primary" data-action="upload-pdf" style="width:100%;margin-bottom:8px;">＋ 上传 PDF 文书</button>
+            ${docs.length ? `<div class="doc-quick">
+              <label class="doc-quick-label" for="docQuickSelect">快速选择文书（按识别类别）</label>
+              <select class="select inline-input doc-quick-select" id="docQuickSelect" data-change="doc-select" title="直接选择文书，无需先点击下方卡片">${docQuickOptions}</select>
+            </div>` : `<button class="btn btn-sm btn-primary" data-action="upload-pdf" style="width:100%;margin-bottom:8px;">＋ 上传 PDF 文书</button>`}
             <div class="doc-list">
               ${docItems || '<div class="empty-hint">还没有文书。<br>上传 HIS 导出的护理文书 PDF（支持一次多选）。</div>'}
             </div>
@@ -700,6 +897,37 @@
     }
     document.querySelectorAll(".doc-item").forEach((el) => {
       el.classList.toggle("active", Number(el.dataset.docId) === Number(state.selectedDocId));
+    });
+    syncDocQuickSelect();
+  }
+
+  function syncDocQuickSelect() {
+    const sel = document.getElementById("docQuickSelect");
+    if (sel && state.selectedDocId) sel.value = String(state.selectedDocId);
+  }
+
+  function openDocTypeModal(docId) {
+    const docs = (state.caseData && state.caseData.documents) || [];
+    const doc = docs.find((d) => Number(d.id) === Number(docId));
+    if (!doc) { toast("文书不存在，请刷新页面后重试", "err"); return; }
+    openModal({
+      title: "编辑文书类别",
+      body: `
+        <div class="modal-note">系统自动识别该文书的类别为 <strong>${esc(docTypeName(doc.doc_type))}</strong>。如识别不准确，可在这里重新选择；保存后只修改类别标记，不会改动文书内容。</div>
+        <div class="field"><label>文书</label><input class="input" value="${esc(doc.title || "未命名文书")}" disabled></div>
+        <div class="field" style="margin-top:10px;"><label>文书类别</label><select class="select" id="dtSelect">${docTypeOptions(doc.doc_type, true)}</select></div>`,
+      footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="dtSave">保存类别</button>`,
+      onMount: (mask) => {
+        mask.querySelector("#dtSave").addEventListener("click", async () => {
+          try {
+            await apiJson(`/api/documents/${doc.id}`, "PATCH", { doc_type: mask.querySelector("#dtSelect").value || null });
+            closeModal();
+            toast("文书类别已更新");
+            await loadCaseData(state.caseId);
+            renderCasePage();
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
     });
   }
 
@@ -780,7 +1008,7 @@
     openModal({
       title: "编辑患者信息",
       body: `
-        <div class="modal-note">这些信息由 PDF 自动识别，识别有误可在这里修改。修改后如需按新信息重新质检，请点击“重新智能审核”。</div>
+        <div class="modal-note">这些信息由 PDF 自动识别，识别有误可在这里修改。修改后如需按新信息重新质检，请点击“全量智能审核”或文书上的“审核此文书”。</div>
         <div class="form-grid">
           <div class="field"><label>患者姓名</label><input class="input" id="ciName" value="${esc(c.patient_name || "")}"></div>
           <div class="field"><label>住院号</label><input class="input" id="ciNo" value="${esc(c.inpatient_no || "")}"></div>
@@ -814,19 +1042,22 @@
     const fd = new FormData();
     Array.from(files).forEach((f) => fd.append("files", f, f.name));
     try {
-      const res = await withBusy("正在解析 PDF、自动识别患者信息并建立病例，随后调用大模型质检（实时输出见下方）…", async () => {
+      const res = await withBusy("正在解析 PDF、自动识别患者信息并建立病例（新病例自动质检；归并到已有病例的文书由你选择审核）…", async () => {
         const resp = await fetch("/api/import", { method: "POST", body: fd });
         const data = await resp.json().catch(() => null);
         if (!resp.ok || (data && data.ok === false)) throw new Error((data && data.error) || "导入失败");
         const auditErrors = [];
-        for (const cid of data.case_ids || []) {
+        let skipped = 0;
+        for (const entry of data.cases || []) {
+          // 归并到已有病例时不自动全量审核，避免消耗大量 tokens，由用户在病例页选择审核哪份文书
+          if (!entry.created_case) { skipped += 1; continue; }
           try {
-            await apiJson(`/api/cases/${cid}/audit`, "POST", {});
+            await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", {});
           } catch (err) {
             auditErrors.push(err.message);
           }
         }
-        return { data, auditErrors };
+        return { data, auditErrors, skipped };
       });
       const data = res.data;
       const errs = data.errors || [];
@@ -834,9 +1065,10 @@
         const docCount = data.cases.reduce((n, c) => n + ((c.documents || []).length), 0);
         await loadOverview();
         state.cases = (await api("/api/cases")).cases || [];
-        toast(`已导入 ${docCount} 份 PDF，自动建立/归并 ${data.cases.length} 个病例`);
+        toast(`已导入 ${docCount} 份 PDF，自动建立/归并 ${data.cases.length} 个病例${res.skipped ? "；归并到已有病例的文书未自动审核，请选择“审核此文书”或“全量智能审核”" : ""}`);
         if (data.cases.length === 1) {
-          state.selectedDocId = null;
+          const firstNew = (data.cases[0].documents || [])[0];
+          state.selectedDocId = firstNew ? firstNew.id : null;
           state.pageIndex = 1;
           state.highlightFindingId = null;
           state.findingFilter = "all";
@@ -862,45 +1094,63 @@
     const fd = new FormData();
     Array.from(files).forEach((file) => fd.append("files", file, file.name));
     try {
-      const res = await withBusy("正在解析 PDF 文字层（文字型 PDF 不调用 OCR）…", async () => {
+      const res = await withBusy("正在解析 PDF、识别姓名与病案号并核对患者归属（文字型 PDF 不调用 OCR）…", async () => {
         const resp = await fetch(`/api/cases/${state.caseId}/documents`, { method: "POST", body: fd });
         const data = await resp.json().catch(() => null);
         if (!resp.ok || (data && data.ok === false)) throw new Error((data && data.error) || "上传失败");
         return data;
       });
+      const attached = res.documents || [];
+      const reassigned = res.reassigned || [];
+      const warnings = res.warnings || [];
       const errCount = (res.errors || []).length;
-      if (res.documents && res.documents.length) {
-        state.selectedDocId = res.documents[0].id;
+      if (attached.length) {
+        state.selectedDocId = attached[0].id;
         state.pageIndex = 1;
       }
       await loadCaseData(state.caseId);
       renderCasePage();
-      toast(`已上传 ${res.documents ? res.documents.length : 0} 份 PDF${errCount ? `，${errCount} 个失败` : ""}，请点击“重新智能审核”更新问题清单`);
+      if (reassigned.length) showOtherPatientDocsModal(reassigned, state.caseData && state.caseData.case);
+      if (attached.length) {
+        toast(`已上传 ${attached.length} 份 PDF${errCount ? `，${errCount} 个失败` : ""}，请点击新文书的“审核此文书”或“全量智能审核”更新问题清单`);
+      } else if (reassigned.length) {
+        toast(`已识别并分离 ${reassigned.length} 份其他患者的文书，未归入当前病例`);
+      }
+      if (warnings.length) toast(warnings.map((w) => `${w.name}：${w.message}`).join("；"), "err");
       if (errCount) toast((res.errors || []).map((e) => `${e.name}：${e.error}`).join("；"), "err");
     } catch (err) {
       toast(err.message, "err");
     }
   }
 
-  async function runCaseAudit() {
+  async function runCaseAudit(documentId) {
     if (!state.caseId) return;
+    const docId = documentId ? Number(documentId) : null;
+    const doc = docId ? ((state.caseData && state.caseData.documents) || []).find((d) => Number(d.id) === docId) : null;
+    if (docId && !doc) { toast("文书不存在，请刷新页面后重试", "err"); return; }
+    const docTitle = doc ? (doc.title || "未命名文书") : "";
     try {
-      const res = await withBusy("正在组装病例摘要、技能包与知识库条款并调用大模型（实时输出见下方）…", () =>
-        apiJson(`/api/cases/${state.caseId}/audit`, "POST", {})
+      const res = await withBusy(
+        doc
+          ? `正在聚焦审核《${docTitle}》并调用大模型（实时输出见下方）…`
+          : "正在组装全量病例摘要、技能包与知识库条款并调用大模型（实时输出见下方）…",
+        () => apiJson(`/api/cases/${state.caseId}/audit`, "POST", doc ? { document_id: doc.id } : {})
       );
       const r = res.result || {};
       const newCount = r.new_findings_count != null ? r.new_findings_count : (r.findings_count || 0);
       const matchedCount = r.matched_findings_count || 0;
-      toast(`审核完成：本次新增 ${newCount} 条${matchedCount ? `、命中已有 ${matchedCount} 条` : ""}，当前共 ${r.findings_count || 0} 条问题，消耗 tokens ${(r.usage || {}).total_tokens || 0}`);
+      const scopeText = doc ? `《${docTitle}》审核完成` : "全量审核完成";
+      toast(`${scopeText}：本次新增 ${newCount} 条${matchedCount ? `、命中已有 ${matchedCount} 条` : ""}，当前共 ${r.findings_count || 0} 条问题，消耗 tokens ${(r.usage || {}).total_tokens || 0}`);
       state.highlightFindingId = null;
       state.findingFilter = "all";
-      state.docFindingFilter = "all";
+      state.docFindingFilter = doc ? doc.id : "all";
+      if (doc) state.selectedDocId = doc.id;
       state.pageIndex = 1;
       await loadCaseData(state.caseId);
       renderCasePage();
     } catch (err) {
       toast(err.message, "err");
-      showErrorModal("智能审核失败", err.message);
+      showErrorModal(doc ? `《${docTitle}》智能审核失败` : "全量智能审核失败", err.message);
     }
   }
 
@@ -1447,6 +1697,8 @@
     try {
       if (action === "retry-route") await handleRoute();
       else if (action === "new-case") openNewCaseModal();
+      else if (action === "case-view") setCaseView(el.dataset.view);
+      else if (action === "case-page") changeCasePage(parseInt(el.dataset.page, 10));
       else if (action === "open-case") { state.selectedDocId = null; state.pageIndex = 1; state.highlightFindingId = null; navigate(`#/case/${id}`); }
       else if (action === "delete-case") {
         const ok = await confirmDialog("删除病例", "将删除该病例及其文书、问题、反馈记录（原始 PDF 文件保留在数据目录）。确定删除吗？", "删除", true);
@@ -1458,8 +1710,14 @@
       else if (action === "go-kb") navigate("#/kb");
       else if (action === "go-llm") navigate("#/llm");
       else if (action === "audit-case") await runCaseAudit();
+      else if (action === "audit-doc") { e.stopPropagation(); await runCaseAudit(id); }
+      else if (action === "audit-current-doc") {
+        if (state.selectedDocId) await runCaseAudit(state.selectedDocId);
+        else toast("请先在文书列表中选择要审核的文书", "err");
+      }
       else if (action === "upload-pdf") { const input = document.getElementById("pdfUpload"); if (input) input.click(); }
       else if (action === "select-doc") await selectDocument(id, 1);
+      else if (action === "edit-doc-type") { e.stopPropagation(); openDocTypeModal(id); }
       else if (action === "delete-doc") {
         const ok = await confirmDialog("删除文书", "确定删除这份文书及其页面文本吗？该文书对应的审核问题也会一并清除。", "删除", true);
         if (ok) {
@@ -1527,13 +1785,9 @@
       el.value = "";
       return;
     }
-    if (el.dataset.change === "doc-type") {
-      try {
-        await apiJson(`/api/documents/${el.dataset.id}`, "PATCH", { doc_type: el.value || null });
-        toast("文书类型已保存");
-        await loadCaseData(state.caseId);
-        renderCasePage();
-      } catch (err) { toast(err.message, "err"); }
+    if (el.dataset.change === "doc-select") {
+      const docId = parseInt(el.value, 10);
+      if (docId) await selectDocument(docId, 1);
     } else if (el.dataset.change === "page-select") {
       await gotoPage(parseInt(el.value, 10) || 1);
     } else if (el.dataset.change === "finding-doc-filter") {

@@ -22,7 +22,6 @@ from .audit import (
     auto_import_pdf,
     ensure_page_image,
     generate_feedback_draft,
-    import_pdf_bytes,
     run_audit,
 )
 from .config import ROOT, V8Paths, load_llm_defaults, load_settings
@@ -359,22 +358,59 @@ class V8App:
             if not files:
                 raise ApiError(400, "请选择至少一个 PDF 文件")
             docs = []
+            reassigned = []
+            warnings = []
             errors = []
             with self.lock:
                 for filename, payload in files:
                     try:
-                        docs.append(import_pdf_bytes(self.paths, self.store, case_id, filename, payload))
+                        result = auto_import_pdf(self.paths, self.store, filename, payload, fallback_case_id=case_id)
                     except Exception as exc:  # noqa: BLE001
                         errors.append({"name": filename, "error": str(exc)})
-            return json_response({"ok": bool(docs), "documents": docs, "errors": errors})
+                        continue
+                    doc = result["document"]
+                    if result.get("reassigned"):
+                        reassigned.append(
+                            {
+                                "document": doc,
+                                "case": result["case"],
+                                "identity": result["identity"],
+                                "created_case": bool(result.get("created_case")),
+                            }
+                        )
+                    else:
+                        docs.append(doc)
+                        if result.get("identity_unverified"):
+                            warnings.append(
+                                {
+                                    "document_id": doc["id"],
+                                    "name": filename,
+                                    "message": "未识别到姓名或病案号，已按当前病例保存，请人工核对文书归属",
+                                }
+                            )
+            return json_response(
+                {
+                    "ok": bool(docs) or bool(reassigned),
+                    "documents": docs,
+                    "reassigned": reassigned,
+                    "warnings": warnings,
+                    "errors": errors,
+                }
+            )
         m = re.fullmatch(r"/api/cases/(\d+)/audit", path)
         if m:
             case_id = _int(m.group(1), 0) or 0
             if self.store.get_case(case_id) is None:
                 raise ApiError(404, "病例不存在")
+            body = req.read_json()
+            doc_id: int | None = None
+            if body.get("document_id") not in (None, ""):
+                doc_id = _int(body.get("document_id"), None)
+                if doc_id is None:
+                    raise ApiError(400, "文书参数不正确")
             with self.lock:
                 try:
-                    result = run_audit(self.paths, self.store, self.client, case_id)
+                    result = run_audit(self.paths, self.store, self.client, case_id, document_id=doc_id)
                 except LlmError as exc:
                     log_error(self.paths, f"智能审核失败 case_id={case_id}", exc)
                     raise ApiError(502, str(exc)) from exc
@@ -540,6 +576,8 @@ class V8App:
         m = re.fullmatch(r"/api/cases/(\d+)", path)
         if m:
             case_id = _int(m.group(1), 0) or 0
+            if self.store.get_case(case_id) is None:
+                raise ApiError(404, "病例不存在")
             with self.lock:
                 self.store.update_case(case_id, req.read_json())
             return json_response({"ok": True, "case": self.store.get_case(case_id)})

@@ -38,6 +38,8 @@ MIN_LETTER_RATIO = 0.50  # 上一条中“字母为主”的字母占比阈值
 # ---- 行合并参数（临时值）----
 ROW_TOLERANCE = 0.5  # 字符中心（横排看垂直、竖排看水平）相差不超过该倍字号视为同一行
 SPLIT_GAP_EM = 1.5  # 同一行内相邻字符间距超过该倍字号则拆成两行（表格列、大空格）
+SPACE_GAP_EM = 0.32  # 同一段内相邻可见字符间距超过该倍字号时补一个空格（被丢弃的叠印空格留下的间距）
+SPACE_OVERLAP_RATIO = 0.25  # 空白占位与可见字符重叠超过其宽度该比例时视为叠印占位并丢弃
 MIN_VERIFY_CHARS = 4  # 比对文字层时忽略过短的行
 DEFAULT_DPI = 200
 JPEG_QUALITY = 90
@@ -393,7 +395,7 @@ def lines_from_chars(chars: Sequence[dict[str, Any]], box: tuple[float, float, f
         for row in _cluster(buckets.get(angle, [])):
             centre = statistics.fmean(g.cross for g in row)
             for segment in _split(row):
-                text = "".join(g.text for g in segment).strip()
+                text = _segment_text(segment)
                 if not text:
                     continue
                 solid = [g for g in segment if not g.text.isspace()] or segment  # 空白字符不撑大行框
@@ -467,11 +469,31 @@ def _cluster(glyphs: list[_Glyph]) -> list[list[_Glyph]]:
 
 
 def _split(row: list[_Glyph]) -> list[list[_Glyph]]:
-    """行内按阅读方向排序，并在间距（算上中间的空白字符）超过 SPLIT_GAP_EM 倍字号处拆开。"""
+    """行内按阅读方向排序，并在间距（算上中间的空白字符）超过 SPLIT_GAP_EM 倍字号处拆开。
+
+    HIS 导出的 PDF 常用一长串空格充当填写下划线，真实文字又叠印在这些空格上；
+    与可见字符明显重叠的空白占位会被丢弃，否则会得到“2 0 2 6 - 1 2”这类被拆散的内容。
+    """
+    ordered = sorted(row, key=lambda g: g.u0)
+    visible = [g for g in ordered if not g.text.isspace()]
+    used: list[_Glyph] = []
+    for glyph in ordered:
+        if glyph.text.isspace():
+            width = max(glyph.u1 - glyph.u0, 1e-6)
+            overlap = 0.0
+            for v in visible:
+                if v.u1 <= glyph.u0:
+                    continue
+                if v.u0 >= glyph.u1:
+                    break
+                overlap = max(overlap, min(glyph.u1, v.u1) - max(glyph.u0, v.u0))
+            if overlap > SPACE_OVERLAP_RATIO * width:
+                continue
+        used.append(glyph)
     segments: list[list[_Glyph]] = [[]]
     last: _Glyph | None = None  # 当前段最后一个非空白字符
     pending: list[_Glyph] = []  # 尚未归段的空白字符
-    for glyph in sorted(row, key=lambda g: g.u0):
+    for glyph in used:
         if glyph.text.isspace():
             pending.append(glyph)
             continue
@@ -483,6 +505,325 @@ def _split(row: list[_Glyph]) -> list[list[_Glyph]]:
         segments[-1].append(glyph)
         last = glyph
     return [segment for segment in segments if segment]
+
+
+def _segment_text(segment: list[_Glyph]) -> str:
+    """拼接同段字符；被丢弃的叠印空格留下的间距超过 SPACE_GAP_EM 倍字号时补回一个空格。"""
+    parts: list[str] = []
+    prev: _Glyph | None = None
+    for glyph in segment:
+        if glyph.text.isspace():
+            parts.append(" ")
+            prev = glyph
+            continue
+        if prev is not None and not prev.text.isspace() and glyph.u0 - prev.u1 > SPACE_GAP_EM * max(glyph.size, prev.size):
+            parts.append(" ")
+        parts.append(glyph.text)
+        prev = glyph
+    return "".join(parts).strip()
+
+
+# ---- 表格转 Markdown（GFM 管道表格）----
+
+
+def _markdown_cell(value: Any, *, header: bool = False) -> str:
+    """规范化单元格文本：合并换行/空白，转义竖线与反斜杠；表头去掉汉字间多余空格。"""
+    text = str(value if value is not None else "")
+    text = re.sub(r"\s+", " ", text.replace("\r", " ").replace("\n", " ")).strip()
+    if header:
+        text = re.sub(r"(?<=[\u4e00-\u9fff])\s+(?=[\u4e00-\u9fff（(])", "", text)
+    return text.replace("\\", "\\\\").replace("|", "\\|")
+
+
+def _norm_label(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value if value is not None else ""))
+
+
+def table_rows_to_markdown(rows: Sequence[Sequence[Any]]) -> str:
+    """把 pdfplumber 的表格行列表转成 GFM Markdown 表格。
+
+    - 表头优先取含“日期/时间”列名的那一行，并合并紧随其后的多行表头/分组表头；
+    - 表头之前的表单字段行保留为表格上方的说明文字；
+    - 无时间戳且只有一个非空单元格的续行并入上一数据行（还原表格中折行的备注/病情记录）。
+    """
+    raw_rows = [list(row) for row in rows or [] if row is not None]
+    raw_rows = [r for r in raw_rows if any(str(c if c is not None else "").strip() for c in r)]
+    if len(raw_rows) < 2:
+        return ""
+    width = max(len(r) for r in raw_rows)
+    if width < 2 or width > 24:  # 超过 24 列多为体温单等图表网格，不转表格，保留原文本
+        return ""
+    header_start = -1
+    for i, r in enumerate(raw_rows[:12]):
+        labels = [_norm_label(c) for c in r]
+        if sum(1 for x in labels if x) < 2:
+            continue
+        if any(x in ("日期", "时间", "序号") for x in labels):
+            header_start = i
+            break
+    if header_start < 0:
+        # 整页被外框识别成一张大表时，真正的表头（如“产后时间/血压/心率…”）可能位于页面中后部：
+        # 向下寻找“多个短标签 + 下一行有对应数据”的行作为表头，前面的表单字段行保留为表前文字。
+        best_i, best_n = -1, 1
+        for i in range(min(len(raw_rows) - 1, 40)):
+            r = raw_rows[i]
+            cells = [_norm_label(c) for c in r if str(c if c is not None else "").strip()]
+            n = len(cells)
+            if n <= best_n or n < 2:
+                continue
+            if any(len(cell) > 14 for cell in cells):
+                continue
+            if any(re.search(r"\d{4}\s*[-/.年]\s*\d{1,2}", cell) for cell in cells):
+                continue
+            nxt = raw_rows[i + 1]
+            if sum(1 for c in nxt if str(c if c is not None else "").strip()) < 2:
+                continue
+            best_i, best_n = i, n
+        if best_i < 0:
+            return ""
+        header_start = best_i
+    first_labels = [_norm_label(c) for c in raw_rows[header_start]]
+    dt_cols = {j for j, x in enumerate(first_labels) if x in ("日期", "时间")}
+    header_end = header_start
+    if dt_cols:
+        for i in range(header_start + 1, min(header_start + 3, len(raw_rows))):
+            r = raw_rows[i]
+            labels = [_norm_label(c) for c in r]
+            if sum(1 for x in labels if x) < 2:
+                break
+            if any(str(r[j] if j < len(r) and r[j] is not None else "").strip() for j in dt_cols):
+                break
+            header_end = i
+    header_rows = raw_rows[header_start:header_end + 1]
+
+    # 第一行表头把跨列合并单元格的文字向右填充，再与后续子表头逐列合并
+    first_row = header_rows[0]
+    first_filled = [str(first_row[j] if j < len(first_row) and first_row[j] is not None else "").strip() for j in range(width)]
+    last = ""
+    for j in range(width):
+        if first_filled[j]:
+            last = first_filled[j]
+        elif last:
+            first_filled[j] = last
+    headers: list[str] = []
+    for j in range(width):
+        parts: list[str] = []
+        for h_idx, hrow in enumerate(header_rows):
+            val = first_filled[j] if h_idx == 0 else str(hrow[j] if j < len(hrow) and hrow[j] is not None else "").strip()
+            cleaned = _markdown_cell(val, header=True)
+            if cleaned and cleaned not in parts:
+                parts.append(cleaned)
+        headers.append("-".join(parts))
+
+    caption_lines: list[str] = []
+    for r in raw_rows[:header_start]:
+        label = " ".join(_markdown_cell(c) for c in r[:width] if _markdown_cell(c))
+        if label:
+            caption_lines.append(label)
+
+    dt_idx = [j for j, h in enumerate(headers) if any(part.strip() in ("日期", "时间", "日期时间") for part in h.split("-"))]
+    data_rows: list[list[str]] = []
+    prev: list[str] | None = None
+    for r in raw_rows[header_end + 1:]:
+        row = [str(r[j] if j < len(r) and r[j] is not None else "").strip() for j in range(width)]
+        if not any(row):
+            continue
+        nonempty = [j for j, v in enumerate(row) if v]
+        has_dt = any(row[j] for j in dt_idx) if dt_idx else False
+        if prev is not None and dt_idx and not has_dt and len(nonempty) == 1 and nonempty[0] not in dt_idx:
+            j = nonempty[0]
+            prev[j] = f"{prev[j]} {row[j]}".strip() if prev[j] else row[j]
+            continue
+        data_rows.append(row)
+        prev = row
+    if not data_rows:
+        return ""
+
+    last_col = 0
+    for r in [headers, *data_rows]:
+        for j in range(width - 1, -1, -1):
+            if str(r[j] if j < len(r) else "").strip():
+                last_col = max(last_col, j)
+                break
+    width = last_col + 1
+    if width < 2:
+        return ""
+    headers = [h or f"列{j + 1}" for j, h in enumerate(headers[:width])]
+    # 整页全空的列不逐行输出空占位，改为在表格上方注明全空列名（保留“该列全空”信息）
+    keep_cols = [j for j in range(width) if any(str(row[j] if j < len(row) else "").strip() for row in data_rows)]
+    dropped_cols = [j for j in range(width) if j not in keep_cols]
+    if len(keep_cols) < 2:  # 有效列太少时不压缩，避免把表格退化成单列
+        keep_cols = list(range(width))
+        dropped_cols = []
+    empty_labels: list[str] = []
+    kept_labels = {headers[j] for j in keep_cols}
+    for j in dropped_cols:
+        label = headers[j] or f"列{j + 1}"
+        if label not in kept_labels and label not in empty_labels:
+            empty_labels.append(label)
+    headers = [headers[j] for j in keep_cols]
+    data_rows = [[row[j] if j < len(row) else "" for j in keep_cols] for row in data_rows]
+    width = len(keep_cols)
+    lines = list(caption_lines)
+    if empty_labels:
+        lines.append("本页全空列：" + "、".join(empty_labels))
+    # 紧凑管道表格（单元格两侧不加空格），可显著减少 13~14 列稀疏 HIS 表格的字符量
+    lines.append("|" + "|".join(headers) + "|")
+    lines.append("|" + "|".join("---" for _ in range(width)) + "|")
+    for row in data_rows:
+        cells = [_markdown_cell(row[j] if j < len(row) else "") for j in range(width)]
+        lines.append("|" + "|".join(c or " " for c in cells) + "|")
+    return "\n".join(lines)
+
+
+def _is_cjk_letter(ch: str) -> bool:
+    cp = ord(ch)
+    return 0x4E00 <= cp <= 0x9FFF or 0x3400 <= cp <= 0x4DBF or 0xF900 <= cp <= 0xFAFF
+
+
+def _cell_text(chars: Sequence[dict[str, Any]], bbox: Sequence[float]) -> str:
+    """取落在单元格内的字符并按行合并，避免 pdfplumber 把叠印空格保留成“2 0 2 6”这类拆散文本。"""
+    x0, top, x1, bottom = (float(v) for v in bbox)
+    inside = [
+        c
+        for c in chars
+        if x0 - 0.5 <= (float(c["x0"]) + float(c["x1"])) / 2 <= x1 + 0.5
+        and top - 0.5 <= (float(c["top"]) + float(c["bottom"])) / 2 <= bottom + 0.5
+    ]
+    if not inside:
+        return ""
+    lines = lines_from_chars(inside, (x0, top, x1, bottom))
+    # 先按行分组：同一行内被大空格拆开的片段属于不同字段，上下相邻的行可能是折行或分栏字段
+    rows: list[tuple[float, list[str]]] = []
+    for line in lines:
+        part = line.text.strip()
+        if not part:
+            continue
+        line_top = float(line.bbox[1]) if line.bbox else 0.0
+        if rows and abs(line_top - rows[-1][0]) <= 0.01:
+            rows[-1][1].append(part)
+        else:
+            rows.append((line_top, [part]))
+    text = ""
+    prev_multi = False
+    for _, parts in rows:
+        row_text = parts[0]
+        for part in parts[1:]:
+            # 同一行内：单字相邻（如“全 身”分散对齐）直接拼接，其余字段间补空格
+            if len(parts[parts.index(part) - 1]) == 1 and len(part) == 1 and _is_cjk_letter(row_text[-1]) and _is_cjk_letter(part[0]):
+                row_text += part
+            else:
+                row_text += " " + part
+        multi_field = len(parts) > 1 and not all(len(p) == 1 for p in parts)
+        if not text:
+            text = row_text
+        elif prev_multi:
+            # 上一行是多个并排字段：下一行属于新字段，补空格分隔
+            text += " " + row_text
+        elif _is_cjk_letter(text[-1]) and _is_cjk_letter(row_text[0]) and len(text) >= 4 and len(row_text) >= 2:
+            # 长句折行（如“妊娠合并高血”+“压、…”）：两侧都是汉字且不是“是/否”这类单字选项时直接拼接
+            text += row_text
+        else:
+            text += " " + row_text
+        prev_multi = multi_field
+    return text
+
+
+def _table_rows_from_chars(table: Any, page_chars: Sequence[dict[str, Any]]) -> list[list[str | None]]:
+    """按表格单元格框从页面字符重建每行文本（合并单元格的从属格返回 None）。"""
+    tx0, ty0, tx1, ty1 = (float(v) for v in table.bbox)
+    table_chars = [
+        c
+        for c in page_chars
+        if tx0 - 0.5 <= (float(c["x0"]) + float(c["x1"])) / 2 <= tx1 + 0.5
+        and ty0 - 0.5 <= (float(c["top"]) + float(c["bottom"])) / 2 <= ty1 + 0.5
+    ]
+    rows: list[list[str | None]] = []
+    for row in table.rows:
+        cells: list[str | None] = []
+        for bbox in row.cells:
+            cells.append(_cell_text(table_chars, bbox) if bbox else None)
+        rows.append(cells)
+    return rows
+
+
+def pages_to_markdown(path: str | Path, lines_by_page: Sequence[Sequence[TextLine]]) -> tuple[list[str], int]:
+    """把每页文字行转为 Markdown：识别出的表格输出为 GFM 管道表格，表格外文字保持原顺序。
+
+    返回 (每页 Markdown 文本列表, 识别到的表格总数)。没有识别到表格的页面保持逐行纯文本。
+    """
+    path = Path(path)
+    out = ["\n".join(line.text for line in lines) for lines in lines_by_page]
+    total_tables = 0
+    if not any(lines_by_page):
+        return out, 0
+    with _plumber(path) as (pdf, _error):
+        if pdf is None:
+            return out, 0
+        for page_index, lines in enumerate(lines_by_page, start=1):
+            if not lines or page_index > len(pdf.pages):
+                continue
+            page = pdf.pages[page_index - 1]
+            try:
+                bx0, by0, bx1, by1 = _display_box(page)
+                bw, bh = max(bx1 - bx0, 1e-6), max(by1 - by0, 1e-6)
+                tables: list[tuple[tuple[float, float, float, float], str]] = []
+                try:
+                    found = page.find_tables()
+                except Exception:
+                    found = []
+                for table in found:
+                    try:
+                        tbox = tuple(float(v) for v in table.bbox)
+                        md = ""
+                        try:
+                            md = table_rows_to_markdown(_table_rows_from_chars(table, page.chars))
+                        except Exception:
+                            md = ""
+                        if not md:
+                            md = table_rows_to_markdown(table.extract())
+                    except Exception:
+                        continue
+                    if md:
+                        tables.append((tbox, md))  # type: ignore[arg-type]
+                if not tables:
+                    continue
+
+                free: list[TextLine] = []
+                for line in lines:
+                    x1, y1, x2, y2 = line.bbox
+                    cx = bx0 + ((x1 + x2) / 2) * bw
+                    cy = by0 + ((y1 + y2) / 2) * bh
+                    if not any(tx0 - 2 <= cx <= tx1 + 2 and ty0 - 2 <= cy <= ty1 + 2 for (tx0, ty0, tx1, ty1), _ in tables):
+                        free.append(line)
+                items: list[tuple[float, int, str]] = []
+                for seq, line in enumerate(free):
+                    items.append((by0 + line.bbox[1] * bh, line.index if line.index else seq, line.text))
+                offset = len(free) + 1000
+                for k, (tbox, md) in enumerate(tables):
+                    items.append((tbox[1], offset + k, md))
+                items.sort(key=lambda item: (item[0], item[1]))
+                parts: list[str] = []
+                for _, _, value in items:
+                    if "\n" in value and "\n|" in value and "|---" in value:
+                        if parts and parts[-1] != "":
+                            parts.append("")
+                        parts.append(value)
+                        parts.append("")
+                    else:
+                        parts.append(value)
+                text = "\n".join(parts).strip()
+                if text:
+                    out[page_index - 1] = text
+                    total_tables += len(tables)
+            except Exception:
+                continue
+            finally:
+                try:
+                    page.close()
+                except Exception:
+                    pass
+    return out, total_tables
 
 
 # ---- 渲染 ----
@@ -593,6 +934,8 @@ __all__ = [
     "diagnose",
     "verify_text_layer",
     "lines_from_chars",
+    "table_rows_to_markdown",
+    "pages_to_markdown",
     "judge_text_layer",
     "text_stats",
     "cjk_ratio",
