@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import threading
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -333,6 +334,135 @@ def test_v8_local_llm_config_override(tmp_path):
     assert providers[0]["model"] == "group/deepseek-glm"
     assert providers[0]["base_url"] == "http://127.0.0.1:3425/v1"
     assert providers[0]["api_key"] == "magpie"
+
+
+def test_v8_default_cloud_providers_and_key_config(tmp_path):
+    """默认云端模型清单随包提供且不含密钥；用户填写/清除/恢复 API Key 与自定义模型配置。"""
+    from chartproof_v8 import config as v8config
+
+    paths = _new_paths(tmp_path)
+    paths.ensure_dirs()
+    default_raw = json.loads(v8config.DEFAULT_LLM_DEFAULTS.read_text(encoding="utf-8"))
+    assert [p["model"] for p in default_raw["providers"]] == ["deepseek-flash", "DeepSeek-V4.1-Flash", "deepseek-v4-1-flash-1214"]
+    assert all(not p.get("api_key") for p in default_raw["providers"])
+    configs = v8config.provider_configs(paths)
+    assert [c["key"] for c in configs] == ["primary", "fallback", "backup"]
+    assert all(c["has_key"] is False for c in configs)
+    assert v8config.provider_config_source(paths) == "default"
+
+    # 上级密钥文件存在时：本机填写的密钥优先；空字符串可清除并屏蔽上级同名密钥
+    parent_key = tmp_path / "config" / "llm.key"
+    parent_key.parent.mkdir(parents=True, exist_ok=True)
+    parent_key.write_text(json.dumps({"primary": "parent-key", "fallback": "parent-fallback"}), encoding="utf-8")
+    assert [c["has_key"] for c in v8config.provider_configs(paths)] == [True, True, False]
+    v8config.save_api_keys(paths, {"backup": "backup-key"}, ["primary"])
+    assert [c["has_key"] for c in v8config.provider_configs(paths)] == [False, True, True]
+    providers = v8config.build_providers(paths)
+    assert [p["key"] for p in providers] == ["fallback", "backup"]
+    assert providers[1]["api_key"] == "backup-key"
+    local_keys = json.loads((paths.config_dir / "llm.key").read_text(encoding="utf-8"))
+    assert local_keys == {"backup": "backup-key", "primary": ""}
+
+    # 保存自定义模型清单（不含密钥）与密钥；来源变为 custom
+    v8config.save_provider_configs(
+        paths,
+        [
+            {"key": "primary", "name": "SenseNova（商汤）", "base_url": "https://token.sensenova.cn/v1/", "model": "sensenova-6.9-flash"},
+            {"key": "custom-1", "name": "本地测试模型", "base_url": "http://127.0.0.1:3425/v1", "model": "group/deepseek-glm"},
+        ],
+    )
+    v8config.save_api_keys(paths, {"primary": "new-primary-key", "custom-1": "magpie"}, [])
+    configs = v8config.provider_configs(paths)
+    assert [c["key"] for c in configs] == ["primary", "custom-1"]
+    assert [c["has_key"] for c in configs] == [True, True]
+    assert configs[0]["base_url"] == "https://token.sensenova.cn/v1"
+    assert v8config.provider_config_source(paths) == "custom"
+    raw_saved = (paths.config_dir / "llm_defaults.json").read_text(encoding="utf-8")
+    assert "new-primary-key" not in raw_saved and "magpie" not in raw_saved
+    providers = v8config.build_providers(paths)
+    assert [p["model"] for p in providers] == ["sensenova-6.9-flash", "group/deepseek-glm"]
+    assert providers[0]["api_key"] == "new-primary-key"
+    v8config.reset_provider_configs(paths)
+    assert v8config.provider_config_source(paths) == "default"
+    configs = v8config.provider_configs(paths)
+    assert [c["key"] for c in configs] == ["primary", "fallback", "backup"]
+    assert [c["has_key"] for c in configs] == [True, True, True]
+    with pytest.raises(ValueError):
+        v8config.save_provider_configs(paths, [])
+    with pytest.raises(ValueError):
+        v8config.save_provider_configs(paths, [{"key": "x", "name": "坏配置", "base_url": "ftp://x", "model": "m"}])
+
+
+def test_v8_web_llm_provider_config_api(tmp_path):
+    paths = _new_paths(tmp_path)
+    app = V8App(paths)
+    server = create_server(app, "127.0.0.1", 0)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def call(path, method="GET", payload=None):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read().decode("utf-8"))
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read().decode("utf-8"))
+
+    try:
+        status, settings = call("/api/settings")
+        assert status == 200 and settings["provider_source"] == "default"
+        configs = settings["all_provider_configs"]
+        assert [c["key"] for c in configs] == ["primary", "fallback", "backup"]
+        assert all(c["has_key"] is False for c in configs)
+        assert "api_key" not in json.dumps(settings, ensure_ascii=False)
+        assert "sk-secret-test-123" not in json.dumps(settings, ensure_ascii=False)
+
+        # 只在页面填写一个可用模型的 API Key，响应不能回传明文
+        status, res = call("/api/llm/providers", "PUT", {"keys": {"primary": "sk-secret-test-123"}})
+        assert status == 200 and res["ok"]
+        assert "sk-secret-test-123" not in json.dumps(res, ensure_ascii=False)
+        assert [c["has_key"] for c in res["settings"]["all_provider_configs"]] == [True, False, False]
+
+        # 自定义模型 + 密钥一起保存
+        status, res = call(
+            "/api/llm/providers",
+            "PUT",
+            {
+                "providers": [
+                    {"key": "primary", "name": "SenseNova（商汤）", "base_url": "https://token.sensenova.cn/v1", "model": "sensenova-6.9-flash"},
+                    {"key": "custom-1", "name": "本地模型", "base_url": "http://127.0.0.1:3425/v1", "model": "group/deepseek-glm"},
+                ],
+                "keys": {"custom-1": "magpie"},
+            },
+        )
+        assert status == 200 and res["settings"]["provider_source"] == "custom"
+        assert [c["key"] for c in res["settings"]["all_provider_configs"]] == ["primary", "custom-1"]
+        assert [c["has_key"] for c in res["settings"]["all_provider_configs"]] == [True, True]
+        body_text = json.dumps(res, ensure_ascii=False)
+        assert "magpie" not in body_text and "sk-secret-test-123" not in body_text
+
+        # 清除某个模型的密钥
+        status, res = call("/api/llm/providers", "PUT", {"clear_keys": ["primary"]})
+        assert status == 200
+        assert [c["has_key"] for c in res["settings"]["all_provider_configs"]] == [False, True]
+
+        # 恢复内置默认云端模型
+        status, res = call("/api/llm/providers", "PUT", {"reset_providers": True})
+        assert status == 200 and res["settings"]["provider_source"] == "default"
+        assert [c["key"] for c in res["settings"]["all_provider_configs"]] == ["primary", "fallback", "backup"]
+
+        # 非法模型配置返回明确 400 错误
+        status, err = call("/api/llm/providers", "PUT", {"providers": [{"key": "bad", "name": "坏", "base_url": "ftp://x/v1", "model": "m"}]})
+        assert status == 400 and "Base URL" in err["error"]
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        app.close()
 
 
 def test_v8_delete_document_and_case_cleanup(tmp_path):

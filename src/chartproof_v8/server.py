@@ -24,7 +24,16 @@ from .audit import (
     generate_feedback_draft,
     run_audit,
 )
-from .config import ROOT, V8Paths, load_llm_defaults, load_settings
+from .config import (
+    ROOT,
+    V8Paths,
+    load_settings,
+    provider_config_source,
+    provider_configs,
+    reset_provider_configs,
+    save_api_keys,
+    save_provider_configs,
+)
 from .llm import CALL_TYPE_LABELS, LlmClient, LlmError
 from .log import log_error, log_warning, recent_log_lines
 from .store import DOC_TYPE_NAMES, DOC_TYPES, V8Store
@@ -246,25 +255,7 @@ class V8App:
             snap = self.client.live_snapshot()
             return json_response({"ok": True, **snap})
         if path == "/api/settings":
-            settings = load_settings(self.paths)
-            providers = self.client.providers()
-            return json_response(
-                {
-                    "settings": settings,
-                    "status": self.client.status(),
-                    "providers": [
-                        {"key": p["key"], "name": p["name"], "model": p["model"], "has_key": bool(p.get("api_key"))}
-                        for p in providers
-                    ],
-                    "all_provider_configs": [
-                        {"key": str(p.get("key") or ""), "name": str(p.get("name") or ""), "model": str(p.get("model") or "")}
-                        for p in load_llm_defaults(self.paths)
-                    ],
-                    "data_dir": str(self.paths.data_dir),
-                    "doc_types": [{"code": code, "name": name} for code, name in DOC_TYPES],
-                    "call_type_labels": CALL_TYPE_LABELS,
-                }
-            )
+            return json_response(self._settings_payload())
         if path == "/api/llm/calls":
             limit = max(1, min(1000, _int(query.get("limit"), 500) or 500))
             rows = self.store.list_llm_calls(limit=limit)
@@ -288,6 +279,28 @@ class V8App:
         raise ApiError(404, "接口不存在")
 
     # ------------------------------------------------------------------ 写操作公共
+    def _settings_payload(self) -> dict[str, Any]:
+        settings = load_settings(self.paths)
+        providers = self.client.providers()
+        configs = provider_configs(self.paths)
+        return {
+            "settings": settings,
+            "status": self.client.status(),
+            # 当前实际生效（已配置密钥）的模型
+            "providers": [
+                {"key": p["key"], "name": p["name"], "model": p["model"], "base_url": p.get("base_url") or "", "has_key": True}
+                for p in providers
+            ],
+            # 配置文件中全部模型（含未填密钥），不返回任何密钥明文
+            "all_provider_configs": configs,
+            "provider_source": provider_config_source(self.paths),
+            "provider_config_path": str(self.paths.config_dir / "llm_defaults.json"),
+            "key_file": str(self.paths.config_dir / "llm.key"),
+            "data_dir": str(self.paths.data_dir),
+            "doc_types": [{"code": code, "name": name} for code, name in DOC_TYPES],
+            "call_type_labels": CALL_TYPE_LABELS,
+        }
+
     def _read_upload(self, req: "RequestHandler") -> tuple[dict[str, str], list[tuple[str, bytes]]]:
         content_type = req.headers.get("Content-Type") or ""
         if "multipart/form-data" not in content_type:
@@ -524,6 +537,24 @@ class V8App:
 
     # ------------------------------------------------------------------ PUT
     def _put(self, path: str, query: dict[str, str], req: "RequestHandler") -> tuple[int, bytes, str, dict[str, Any]]:
+        if path == "/api/llm/providers":
+            body = req.read_json()
+            with self.lock:
+                try:
+                    if body.get("reset_providers"):
+                        reset_provider_configs(self.paths)
+                    elif "providers" in body:
+                        save_provider_configs(self.paths, body.get("providers") or [])
+                    keys = body.get("keys") if isinstance(body.get("keys"), dict) else {}
+                    clear_keys = body.get("clear_keys") if isinstance(body.get("clear_keys"), list) else []
+                    save_api_keys(
+                        self.paths,
+                        {str(k): str(v) for k, v in keys.items() if isinstance(v, str) and v.strip()},
+                        [str(k) for k in clear_keys],
+                    )
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, "settings": self._settings_payload()})
         return self._update_skill_or_kb(path, req.read_json())
 
     def _update_skill_or_kb(self, path: str, body: dict[str, Any]) -> tuple[int, bytes, str, dict[str, Any]]:

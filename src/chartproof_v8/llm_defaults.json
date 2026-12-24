@@ -1,0 +1,24 @@
+{
+  "format": "chartproof-v8-llm-providers",
+  "note": "内置云端默认模型清单（不包含任何 API Key）。密钥请在系统“模型日志 → 模型接口与 API Key”页面填写，仅保存在本机数据目录 config/llm.key。",
+  "providers": [
+    {
+      "key": "primary",
+      "name": "SenseNova（商汤）",
+      "base_url": "https://token.sensenova.cn/v1",
+      "model": "deepseek-flash"
+    },
+    {
+      "key": "fallback",
+      "name": "AMD（DeepSeek）",
+      "base_url": "https://developer.amd.com.cn/radeon/api/v1",
+      "model": "DeepSeek-V4.1-Flash"
+    },
+    {
+      "key": "backup",
+      "name": "TokenFuture（DeepSeek）",
+      "base_url": "https://tokenfuture.si/v1",
+      "model": "deepseek-v4-1-flash-1214"
+    }
+  ]
+}

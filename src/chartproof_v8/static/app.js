@@ -1566,6 +1566,26 @@
   }
 
   // ------------------------------------------------------------------ 模型日志与设置
+  function providerRowHTML(p) {
+    const hasKey = !!p.has_key;
+    return `
+      <div class="provider-row" data-provider-row data-key="${esc(p.key || "")}">
+        <div class="provider-head">
+          <span class="badge badge-muted mono">${esc(p.key || "")}</span>
+          ${hasKey ? badge("密钥已配置", "badge-ok") : badge("未填密钥", "badge-warn")}
+          <span class="spacer"></span>
+          <button class="btn btn-xs btn-ghost" data-action="provider-remove">删除此模型</button>
+        </div>
+        <div class="provider-fields">
+          <div class="field"><label>显示名称</label><input class="input provider-name" value="${esc(p.name || "")}" placeholder="如：SenseNova（商汤）"></div>
+          <div class="field"><label>模型 ID</label><input class="input provider-model" value="${esc(p.model || "")}" placeholder="如：deepseek-flash"></div>
+          <div class="field provider-span2"><label>Base URL（OpenAI 兼容接口）</label><input class="input provider-base-url" value="${esc(p.base_url || "")}" placeholder="https://.../v1"></div>
+          <div class="field provider-span2"><label>API Key ${hasKey ? "（已配置，留空表示不修改）" : "（未配置，填写后即可调用）"}</label><input class="input provider-api-key" type="password" autocomplete="new-password" placeholder="${hasKey ? "已配置；如需更换请重新输入" : "请输入 API Key"}"></div>
+        </div>
+        ${hasKey ? `<div class="row" style="margin-top:6px;"><button class="btn btn-xs" data-action="provider-clear-key">清除已保存密钥</button></div>` : ""}
+      </div>`;
+  }
+
   function renderLlmPage() {
     const s = state.settings || {};
     const callsData = state.llmCalls || {};
@@ -1585,18 +1605,31 @@
         <td><button class="btn btn-xs" data-action="llm-call-detail" data-id="${c.id}">详情</button></td>
       </tr>`).join("");
     const sum = callsData.summary || {};
-    const providers = (s.providers || []).map((p) => `${esc(p.name)}（${esc(p.model)}${p.has_key ? "" : "，无密钥"}）`).join("　") || "未配置可用模型";
+    const providerConfigs = s.all_provider_configs || [];
+    const providerSummary = providerConfigs.map((p) => `${esc(p.name)}（${esc(p.model)}${p.has_key ? "" : "，未填密钥"}）`).join("　") || "未配置模型，请在上方新增";
+    const sourceText = s.provider_source === "custom" ? "本机自定义配置（config/llm_defaults.json）" : s.provider_source === "env" ? "环境变量配置（CHART_PROOF_V8_LLM_DEFAULTS）" : "内置默认云端模型";
     mainEl.innerHTML = `
       <div class="page-head">
-        <div><h1 class="page-title">模型日志与设置</h1><div class="page-sub">查看大模型调用过程与 token 消耗；调整模型开关、超时与脱敏选项。</div></div>
+        <div><h1 class="page-title">模型日志与设置</h1><div class="page-sub">配置模型接口与 API Key、查看调用日志与 token 消耗，并调整脱敏与超时选项。</div></div>
         <div class="row"><button class="btn" data-action="llm-reload">刷新</button></div>
+      </div>
+      <div class="card" style="margin-bottom:12px;">
+        <div class="card-title">模型接口与 API Key <span class="muted xs">云端默认模型已内置；按需填写自己的 API Key</span></div>
+        <div class="modal-note">系统已内置云端默认模型清单（不含任何密钥）。请为需要使用的模型填写 API Key 并保存；审核时会按列表中已配置密钥的模型顺序自动调用与切换。API Key 仅保存在本机数据目录 <span class="mono">config/llm.key</span>，不会显示在页面、写入数据库、调用日志或备份中。</div>
+        <div class="provider-list" id="providerConfigList">${providerConfigs.map((p) => providerRowHTML(p)).join("") || '<div class="empty-hint">还没有模型配置，请点击下方“新增自定义模型”。</div>'}</div>
+        <div class="row" style="margin-top:10px;">
+          <button class="btn btn-sm" data-action="provider-add">＋ 新增自定义模型</button>
+          <button class="btn btn-primary btn-sm" data-action="save-llm-providers">保存模型与 API Key</button>
+          <button class="btn btn-sm" data-action="reset-llm-providers">恢复默认云端模型</button>
+        </div>
+        <div class="muted xs" style="margin-top:6px;">当前配置来源：${esc(sourceText)}　·　本机模型配置文件：<span class="mono">${esc(s.provider_config_path || "")}</span></div>
       </div>
       <div class="card" style="margin-bottom:12px;">
         <div class="card-title">大模型设置 ${badge(s.status || "—", settings.llm_enabled ? "badge-purple" : "badge-ok")}</div>
         <div class="kv" style="margin-bottom:10px;">
-          <div class="k">可用模型</div><div class="v">${providers}</div>
+          <div class="k">可用模型</div><div class="v">${providerSummary}</div>
           <div class="k">数据目录</div><div class="v mono xs">${esc(s.data_dir || "")}</div>
-          <div class="k">密钥位置</div><div class="v xs">本地 <span class="mono">config/llm.key</span>（或环境变量）；不写入数据库与调用日志</div>
+          <div class="k">密钥位置</div><div class="v xs">本机 <span class="mono">${esc(s.key_file || "config/llm.key")}</span>（或环境变量）；不写入数据库与调用日志</div>
         </div>
         <div class="row" style="gap:16px;margin-bottom:10px;">
           <label class="checkbox"><input type="checkbox" id="setLlmEnabled" ${settings.llm_enabled ? "checked" : ""}> 启用大模型辅助</label>
@@ -1663,6 +1696,75 @@
         timeout: parseInt(document.getElementById("setLlmTimeout").value, 10) || 120,
       });
       toast("设置已保存");
+      await loadOverview();
+      await loadLlmPage();
+      renderLlmPage();
+    } catch (err) { toast(err.message, "err"); }
+  }
+
+  function collectProviderConfigs() {
+    const rows = Array.from(document.querySelectorAll("#providerConfigList [data-provider-row]"));
+    if (!rows.length) throw new Error("至少需要保留一个模型配置");
+    const providers = [];
+    const keys = {};
+    rows.forEach((row) => {
+      const key = row.dataset.key || "";
+      const name = row.querySelector(".provider-name").value.trim();
+      const model = row.querySelector(".provider-model").value.trim();
+      const baseUrl = row.querySelector(".provider-base-url").value.trim();
+      if (!model || !baseUrl) throw new Error("请完整填写每个模型的 Base URL 和模型 ID");
+      if (!/^https?:\/\//i.test(baseUrl)) throw new Error("Base URL 需要以 http:// 或 https:// 开头");
+      providers.push({ key, name: name || model, base_url: baseUrl, model });
+      const apiKey = row.querySelector(".provider-api-key").value.trim();
+      if (apiKey) keys[key] = apiKey;
+    });
+    return { providers, keys };
+  }
+
+  function addProviderRow() {
+    const list = document.getElementById("providerConfigList");
+    if (!list) return;
+    const used = new Set(Array.from(list.querySelectorAll("[data-provider-row]")).map((el) => el.dataset.key || ""));
+    let n = 1;
+    let key = "";
+    do { key = `custom-${n++}`; } while (used.has(key));
+    const holder = document.createElement("div");
+    holder.innerHTML = providerRowHTML({ key, name: "", base_url: "", model: "", has_key: false });
+    const row = holder.firstElementChild;
+    const empty = list.querySelector(".empty-hint");
+    if (empty) empty.remove();
+    list.appendChild(row);
+    const first = row.querySelector(".provider-name");
+    if (first) first.focus();
+  }
+
+  async function saveLlmProviders() {
+    try {
+      const payload = collectProviderConfigs();
+      await apiJson("/api/llm/providers", "PUT", payload);
+      toast("模型与 API Key 已保存");
+      await loadOverview();
+      await loadLlmPage();
+      renderLlmPage();
+    } catch (err) { toast(err.message, "err"); }
+  }
+
+  async function clearProviderKey(key) {
+    try {
+      await apiJson("/api/llm/providers", "PUT", { clear_keys: [key] });
+      toast("已清除该模型的 API Key");
+      await loadOverview();
+      await loadLlmPage();
+      renderLlmPage();
+    } catch (err) { toast(err.message, "err"); }
+  }
+
+  async function resetLlmProviders() {
+    const ok = await confirmDialog("恢复默认云端模型", "将删除本机自定义模型清单，恢复内置的云端默认模型列表（已保存的 API Key 不会删除）。确定继续吗？", "恢复默认", false);
+    if (!ok) return;
+    try {
+      await apiJson("/api/llm/providers", "PUT", { reset_providers: true });
+      toast("已恢复默认云端模型列表");
       await loadOverview();
       await loadLlmPage();
       renderLlmPage();
@@ -1765,6 +1867,23 @@
         state.kbKeyword = ""; state.kbDocType = "";
         await loadKb(); renderKb();
       } else if (action === "save-llm-settings") await saveLlmSettings();
+      else if (action === "provider-add") addProviderRow();
+      else if (action === "provider-remove") {
+        const row = el.closest("[data-provider-row]");
+        if (row) {
+          row.remove();
+          const list = document.getElementById("providerConfigList");
+          if (list && !list.querySelector("[data-provider-row]")) {
+            list.innerHTML = '<div class="empty-hint">还没有模型配置，请点击下方“新增自定义模型”。</div>';
+          }
+        }
+      }
+      else if (action === "provider-clear-key") {
+        const row = el.closest("[data-provider-row]");
+        if (row && row.dataset.key) await clearProviderKey(row.dataset.key);
+      }
+      else if (action === "save-llm-providers") await saveLlmProviders();
+      else if (action === "reset-llm-providers") await resetLlmProviders();
       else if (action === "test-llm") await testLlm();
       else if (action === "llm-reload") { await loadOverview(); await loadLlmPage(); renderLlmPage(); }
       else if (action === "llm-call-detail") await showLlmCallDetail(id);

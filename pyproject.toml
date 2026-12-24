@@ -48,6 +48,7 @@ chartproof = [
     "presets/templates/*.json",
 ]
 "chartproof.web" = ["static/*"]
+chartproof_v8 = ["llm_defaults.json", "static/*"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

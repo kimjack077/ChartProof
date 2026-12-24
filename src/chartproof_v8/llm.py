@@ -261,7 +261,7 @@ class LlmClient:
             raise LlmError("大模型辅助未开启，请在“模型与设置”中开启")
         providers = self.providers()
         if not providers:
-            raise LlmError("没有可用的模型配置：请在 config/llm.key 或环境变量中提供 API Key")
+            raise LlmError("没有可用的模型配置：请先在“模型日志 → 模型接口与 API Key”页面填写 API Key，或配置本机 config/llm.key / 环境变量")
         settings = self.settings
         timeout = int(settings.get("timeout") or 120)
         tokens = int(max_tokens or settings.get("max_tokens") or 6000)
