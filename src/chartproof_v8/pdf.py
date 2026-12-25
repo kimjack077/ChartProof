@@ -4,9 +4,9 @@
   加密、损坏、空文件、非 PDF 给出中文失败原因。
 - extract_text：只对 status == "ok" 的页直接提取文字行（不经 OCR），其余页返回空列表。
 - render_page / render_pages：PyMuPDF（MuPDF）渲染为 BGR 数组 / JPEG 文件；无法导入 PyMuPDF 时回退到 pypdfium2。
-  HIS 导出的 PDF 常引用未内嵌的宋体（SimSun）+ Identity-H 编码：预览时按原始记录字体将这类未内嵌字体临时替换为
-  内嵌楷体（KaiTi）后再用 pdfium 渲染，汉字为楷体、英文/数字沿用楷体自带字形，避免缺字、乱码与 LOA 等字母重叠；
-  找不到楷体字体文件或替换失败时回退到 MuPDF 自带 CJK 回退字体，保证仍可显示中文。
+  HIS 导出的 PDF 常引用未内嵌的中文字体（SimSun 等）+ Identity-H 编码：预览时统一将这类未内嵌中文字体临时替换为
+  内嵌仿宋（FangSong）后再用 pdfium 渲染，汉字为仿宋、英文/数字沿用仿宋自带字形，避免缺字、乱码与 LOA 等字母重叠；
+  找不到仿宋字体文件或替换失败时回退到 MuPDF 自带 CJK 回退字体，保证仍可显示中文。
 - verify_text_layer：可选增强，抽样比对文字层与 OCR 结果的字符相似度。
 坐标统一为归一化 bbox [x1, y1, x2, y2]（0..1，原点左上），已按 /Rotate 与 CropBox 换算到显示页面。
 阈值均为临时值，待真实 HIS 样本到位后校准。
@@ -916,32 +916,35 @@ def pages_to_markdown(path: str | Path, lines_by_page: Sequence[Sequence[TextLin
 
 # ---- 渲染 ----
 
-KAITI_FONT_ENV = "CHART_PROOF_V8_KAITI_FONT"
-_KAITI_FONT_NAMES = ("simkai.ttf", "KaiTi.ttf", "kaiti.ttf", "STKAITI.TTF", "LXGWWenKai-Regular.ttf")
-_NON_EMBEDDED_SONG_RE = re.compile(r"simsun|nsimsun|song|宋体", re.IGNORECASE)
+FANGSONG_FONT_ENV = "CHART_PROOF_V8_FANGSONG_FONT"
+_FANGSONG_FONT_NAMES = ("simfang.ttf", "FangSong.ttf", "fangsong.ttf", "FangSong_GB2312.ttf", "STFANGSO.TTF")
+_NON_EMBEDDED_CJK_RE = re.compile(
+    r"simsun|nsimsun|song|宋体|kaiti|楷体|fangsong|仿宋|simhei|黑体|yahei|微软雅黑|dengxian|等线|stsong|stkaiti|stfangsong",
+    re.IGNORECASE,
+)
 
 
-def kaiti_font_path() -> Path | None:
-    """定位楷体字体文件：环境变量 → 系统字体目录 → 仓库根目录 fonts/。找不到时返回 None（走原有回退渲染）。"""
+def fangsong_font_path() -> Path | None:
+    """定位仿宋字体文件：环境变量 → 系统字体目录 → 仓库根目录 fonts/。找不到时返回 None（走原有回退渲染）。"""
     candidates: list[Path] = []
-    env_path = (os.environ.get(KAITI_FONT_ENV) or "").strip()
+    env_path = (os.environ.get(FANGSONG_FONT_ENV) or "").strip()
     if env_path:
         candidates.append(Path(env_path))
     if sys.platform.startswith("win"):
         windir = os.environ.get("WINDIR") or r"C:\Windows"
-        candidates.extend([Path(windir) / "Fonts" / "simkai.ttf", Path(windir) / "Fonts" / "STKAITI.TTF"])
+        candidates.extend([Path(windir) / "Fonts" / "simfang.ttf", Path(windir) / "Fonts" / "STFANGSO.TTF"])
     else:
         home = Path.home()
         font_dirs = [home / ".local" / "share" / "fonts", home / ".fonts", Path("/usr/share/fonts"), Path("/usr/local/share/fonts")]
-        candidates.extend([d / name for d in font_dirs for name in _KAITI_FONT_NAMES])
+        candidates.extend([d / name for d in font_dirs for name in _FANGSONG_FONT_NAMES])
         for d in font_dirs:
             try:
                 if d.is_dir():
-                    for name in _KAITI_FONT_NAMES:
+                    for name in _FANGSONG_FONT_NAMES:
                         candidates.extend(d.rglob(name))
             except OSError:
                 continue
-    candidates.append(Path(__file__).resolve().parents[2] / "fonts" / "simkai.ttf")
+    candidates.append(Path(__file__).resolve().parents[2] / "fonts" / "simfang.ttf")
     for path in candidates:
         try:
             if path.is_file() and path.stat().st_size > 10000:
@@ -952,7 +955,7 @@ def kaiti_font_path() -> Path | None:
 
 
 def _parse_ttf_font(data: bytes) -> tuple[dict[int, int], dict[str, Any]]:
-    """轻量解析 TrueType（cmap Unicode→GID 与基础度量），仅用于预览时内嵌楷体，不依赖 fontTools。"""
+    """轻量解析 TrueType（cmap Unicode→GID 与基础度量），仅用于预览时内嵌仿宋，不依赖 fontTools。"""
     if len(data) < 12 or data[:4] not in (b"\x00\x01\x00\x00", b"true"):
         raise ValueError("不是 TrueType 字体")
     num_tables = struct.unpack(">H", data[4:6])[0]
@@ -1068,7 +1071,7 @@ def _parse_tounicode_cmap(text: str) -> dict[int, str]:
 
 
 def _patch_nonembedded_simsun_fonts(doc: Any, ttf_bytes: bytes, gid_map: dict[int, int], metrics: dict[str, Any]) -> int:
-    """把文档中未内嵌的 SimSun/宋体 Type0 字体替换为内嵌楷体（保持原 CID 与 /W 宽度），返回替换数量。"""
+    """把文档中未内嵌的中文 Type0 字体统一替换为内嵌仿宋（保持原 CID 与 /W 宽度），返回替换数量。"""
     patched = 0
     seen: set[int] = set()
     for page in doc:
@@ -1077,7 +1080,7 @@ def _patch_nonembedded_simsun_fonts(doc: Any, ttf_bytes: bytes, gid_map: dict[in
             if xref in seen:
                 continue
             seen.add(xref)
-            if typ != "Type0" or not _NON_EMBEDDED_SONG_RE.search(base):
+            if typ != "Type0" or not _NON_EMBEDDED_CJK_RE.search(base):
                 continue
             desc_m = re.search(r"(\d+) 0 R", doc.xref_get_key(xref, "DescendantFonts")[1])
             tu_m = re.search(r"(\d+) 0 R", doc.xref_get_key(xref, "ToUnicode")[1])
@@ -1119,7 +1122,7 @@ def _patch_nonembedded_simsun_fonts(doc: Any, ttf_bytes: bytes, gid_map: dict[in
             doc.update_stream(map_xref, bytes(cid_map), compress=False)
             doc.xref_set_key(desc_xref, "CIDToGIDMap", f"{map_xref} 0 R")
             doc.xref_set_key(fd_xref, "FontFile2", f"{font_xref} 0 R")
-            doc.xref_set_key(fd_xref, "FontName", "/KaiTi")
+            doc.xref_set_key(fd_xref, "FontName", "/FangSong")
             doc.xref_set_key(fd_xref, "Ascent", str(metrics["ascent"]))
             doc.xref_set_key(fd_xref, "Descent", str(metrics["descent"]))
             doc.xref_set_key(fd_xref, "CapHeight", str(metrics["cap_height"]))
@@ -1129,14 +1132,14 @@ def _patch_nonembedded_simsun_fonts(doc: Any, ttf_bytes: bytes, gid_map: dict[in
 
 
 @lru_cache(maxsize=4)
-def _kaiti_render_pdf(path_str: str, mtime_ns: int, size: int) -> bytes | None:
-    """为含未内嵌 SimSun 字体的 PDF 生成临时替换楷体的内存副本；不修改原 PDF。"""
+def _fangsong_render_pdf(path_str: str, mtime_ns: int, size: int) -> bytes | None:
+    """为含未内嵌中文字体的 PDF 生成临时替换仿宋的内存副本；不修改原 PDF。"""
     del mtime_ns, size  # 仅用于缓存键，源文件变化时自动失效
     try:
         import pymupdf
     except ImportError:
         return None
-    font_path = kaiti_font_path()
+    font_path = fangsong_font_path()
     if font_path is None:
         return None
     try:
@@ -1162,26 +1165,26 @@ def _kaiti_render_pdf(path_str: str, mtime_ns: int, size: int) -> bytes | None:
         doc.close()
 
 
-def _kaiti_pdf_bytes(path: Path) -> bytes | None:
+def _fangsong_pdf_bytes(path: Path) -> bytes | None:
     try:
         st = path.stat()
     except OSError:
         return None
-    return _kaiti_render_pdf(str(path), st.st_mtime_ns, st.st_size)
+    return _fangsong_render_pdf(str(path), st.st_mtime_ns, st.st_size)
 
 
 def render_page(path: str | Path, page_index: int, *, dpi: int = DEFAULT_DPI) -> np.ndarray:
     """渲染单页为 BGR 数组（page_index 从 1 开始）。
 
-    医院 HIS 导出的 PDF 常有未内嵌的宋体（SimSun，Identity-H 编码），预览时优先将这类字体替换为内嵌楷体
-    （KaiTi）后用 pdfium 渲染；找不到楷体字体或替换失败时回退到 PyMuPDF（MuPDF）自带 CJK 回退字体。
+    医院 HIS 导出的 PDF 常有未内嵌的中文字体（SimSun 等，Identity-H 编码），预览时统一将这类字体替换为内嵌仿宋
+    （FangSong）后用 pdfium 渲染；找不到仿宋字体或替换失败时回退到 PyMuPDF（MuPDF）自带 CJK 回退字体。
     未安装 PyMuPDF 时回退到 pypdfium2。
     """
     path_obj = Path(path)
-    kaiti_data = _kaiti_pdf_bytes(path_obj)
-    if kaiti_data is not None:
+    fangsong_data = _fangsong_pdf_bytes(path_obj)
+    if fangsong_data is not None:
         try:
-            with pdfium.PdfDocument(kaiti_data) as doc:
+            with pdfium.PdfDocument(fangsong_data) as doc:
                 return _render(doc, page_index, dpi)
         except IndexError:
             raise
@@ -1209,10 +1212,10 @@ def render_pages(
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
     path_obj = Path(path)
-    kaiti_data = _kaiti_pdf_bytes(path_obj)
-    if kaiti_data is not None:
+    fangsong_data = _fangsong_pdf_bytes(path_obj)
+    if fangsong_data is not None:
         try:
-            with pdfium.PdfDocument(kaiti_data) as doc:
+            with pdfium.PdfDocument(fangsong_data) as doc:
                 wanted = range(1, len(doc) + 1) if indices is None else sorted({int(i) for i in indices})
                 for index in wanted:
                     image = _render(doc, index, dpi)
