@@ -1234,6 +1234,32 @@ def test_v8_auto_import_extracts_identity_and_groups_cases(tmp_path):
 
 
 @needs_cn_font
+def test_v8_auto_import_groups_newborn_and_mother_by_base_inpatient_no(tmp_path):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        p1 = tmp_path / "出生记录.pdf"
+        _make_pdf(p1, [["出生记录", "姓名：测试丙之女 病案号：T3003_1 入院日期：2026-12-20", "2026-12-20 20:28 新生儿体重3200g"]])
+        p2 = tmp_path / "待产记录.pdf"
+        _make_pdf(p2, [["待产记录", "姓名：测试丙 病案号：T3003 入院日期：2026-11-28", "2026-11-28 18:00 胎心140 宫缩规律"]])
+        p3 = tmp_path / "新生儿记录.pdf"
+        _make_pdf(p3, [["新生儿记录", "姓名：测试丙之子 病案号：T3003_2", "2026-12-20 21:00 生命体征平稳"]])
+        # 先上传带 _1 分支的新生儿记录，再上传无下划线的孕妇主记录（入院日期不同），应归为同一病例并修正姓名/病案号
+        r1 = auto_import_pdf(paths, store, p1.name, p1.read_bytes())
+        assert r1["created_case"] is True and r1["case"]["patient_name"] == "测试丙之女"
+        case_id = r1["case"]["id"]
+        r2 = auto_import_pdf(paths, store, p2.name, p2.read_bytes())
+        assert r2["created_case"] is False and r2["case"]["id"] == case_id
+        assert r2["case"]["patient_name"] == "测试丙" and r2["case"]["inpatient_no"] == "T3003"
+        # 同一主号下另一分支 _2 也归入同一病例
+        r3 = auto_import_pdf(paths, store, p3.name, p3.read_bytes())
+        assert r3["created_case"] is False and r3["case"]["id"] == case_id
+        assert len(store.list_cases()) == 1 and len(store.list_documents(case_id)) == 3
+    finally:
+        store.close()
+
+
+@needs_cn_font
 def test_v8_web_auto_import_endpoint(tmp_path):
     paths = _new_paths(tmp_path)
     app = V8App(paths)

@@ -200,39 +200,56 @@ def _extract_identity(pages: list[dict[str, Any]]) -> dict[str, str]:
     return info
 
 
+_NEWBORN_NAME_SUFFIX_RE = re.compile(r"(?:之子|之女)$")
+
+
 def _main_inpatient_no(value: Any) -> str:
-    """仅剥离明确的母婴副号（如 T1001_1/_2），不能误伤 ZY2026-001 这类本身含连字符的住院号。"""
+    """剥离病案号尾部的下划线分支（如 1008833_1、1008833_2、1008833_12），得到完整初始建档主号。
+
+    不处理连字符，避免误伤 ZY2026-001 这类本身含连字符的住院号。
+    """
     text = str(value or "").strip()
-    return re.sub(r"_[1-9]\d?$", "", text)
+    return re.sub(r"(?:_\d+)+$", "", text)
 
 
-def _norm_admission_date(value: Any) -> str:
-    return str(value or "").strip()[:10]
+def _has_branch_suffix(value: Any) -> bool:
+    return bool(re.search(r"(?:_\d+)+$", str(value or "").strip()))
+
+
+def _normalize_patient_name(value: Any) -> str:
+    """姓名归一：去掉空格，并把“某某之子/某某之女”还原为孕妇姓名“某某”。"""
+    text = re.sub(r"\s+", "", str(value or "").strip())
+    return _NEWBORN_NAME_SUFFIX_RE.sub("", text)
 
 
 def _find_import_case(store: V8Store, identity: dict[str, str]) -> dict[str, Any] | None:
-    """按(住院号+入院日期)/姓名匹配已有病例；双方都有病案号但不同或入院日期明显不同则视为不同就诊。"""
+    """匹配已有病例：以病案号主号为最关键依据，其次按归一后的姓名匹配。
+
+    归类规则：
+    1. 病案号去掉尾部下划线分支（_1/_2/...）后主号一致即为同一患者病例，不因入院日期或“某某之子/女”姓名差异拆分；
+    2. “某某之子/某某之女”代表孕妇“某某”，姓名比较前统一去掉“之子/之女”后缀；
+    3. 双方都有病案号且主号不同视为不同患者，不再按姓名归并；
+    4. 一方缺病案号时可按归一姓名匹配；同名候选唯一才归并，多个同名病例不静默选择。
+    """
     inpatient = _main_inpatient_no(identity.get("inpatient_no"))
-    name = str(identity.get("patient_name") or "").strip()
-    admission = _norm_admission_date(identity.get("admission_date"))
-    same_name_cases: list[dict[str, Any]] = []
+    raw_inpatient = str(identity.get("inpatient_no") or "").strip()
+    name_key = _normalize_patient_name(identity.get("patient_name"))
+    name_candidates: list[dict[str, Any]] = []
     for case in store.list_cases():
-        case_inpatient = _main_inpatient_no(case.get("inpatient_no"))
-        case_admission = _norm_admission_date(case.get("admission_date"))
+        case_raw_inpatient = str(case.get("inpatient_no") or "").strip()
+        case_inpatient = _main_inpatient_no(case_raw_inpatient)
         if inpatient and case_inpatient:
-            if inpatient != case_inpatient:
-                continue
-            # 同一病案号跨年度/不同入院日期再次入院不能合并成一次就诊记录
-            if admission and case_admission and admission != case_admission:
-                continue
-            return case
-        if not inpatient and name and str(case.get("patient_name") or "").strip() == name:
-            if admission and case_admission and admission != case_admission:
-                continue
-            same_name_cases.append(case)
-    # 只有姓名没有病案号：仅当同名候选唯一时才自动归并，多个同名病例不静默选择
-    if not inpatient and len(same_name_cases) == 1:
-        return same_name_cases[0]
+            if inpatient == case_inpatient:
+                return case
+            continue
+        # 双方都有病案号但主号不同（或无法提取主号）：视为不同患者，不能按姓名归并
+        if raw_inpatient and case_raw_inpatient:
+            continue
+        case_name_key = _normalize_patient_name(case.get("patient_name"))
+        if name_key and case_name_key and name_key == case_name_key:
+            name_candidates.append(case)
+    if len(name_candidates) == 1:
+        return name_candidates[0]
     return None
 
 
@@ -247,17 +264,23 @@ def _resolve_identity_case(store: V8Store, identity: dict[str, str]) -> tuple[di
         existing = str(case.get(key) or "").strip()
         if incoming and not existing:
             changes[key] = incoming
-    incoming_name = str(identity.get("patient_name") or "").strip()
-    existing_name = str(case.get("patient_name") or "").strip()
-    if (
-        incoming_name
-        and not incoming_name.endswith(("之女", "之子"))
-        and existing_name.endswith(("之女", "之子"))
-        and _main_inpatient_no(identity.get("inpatient_no")) == _main_inpatient_no(case.get("inpatient_no"))
-    ):
-        changes["patient_name"] = incoming_name
-        if identity.get("inpatient_no"):
-            changes["inpatient_no"] = identity["inpatient_no"]
+    incoming_name = re.sub(r"\s+", "", str(identity.get("patient_name") or "").strip())
+    existing_name = re.sub(r"\s+", "", str(case.get("patient_name") or "").strip())
+    incoming_no = str(identity.get("inpatient_no") or "").strip()
+    existing_no = str(case.get("inpatient_no") or "").strip()
+    main_incoming = _main_inpatient_no(incoming_no)
+    main_existing = _main_inpatient_no(existing_no)
+    same_person = bool(
+        (main_incoming and main_existing and main_incoming == main_existing)
+        or (_normalize_patient_name(incoming_name) and _normalize_patient_name(incoming_name) == _normalize_patient_name(existing_name))
+    )
+    if same_person:
+        # 优先保留主患者（不带 之子/之女）的姓名，避免病例长期显示为“某某之子/女”
+        if incoming_name and not _NEWBORN_NAME_SUFFIX_RE.search(incoming_name) and (not existing_name or _NEWBORN_NAME_SUFFIX_RE.search(existing_name)):
+            changes["patient_name"] = incoming_name
+        # 同一主号下优先使用无下划线的完整初始建档病案号，替代 _1/_2 分支号
+        if incoming_no and not _has_branch_suffix(incoming_no) and _has_branch_suffix(existing_no) and main_incoming and main_incoming == main_existing:
+            changes["inpatient_no"] = incoming_no
     if changes:
         store.update_case(case["id"], changes)
         case = store.get_case(case["id"]) or case

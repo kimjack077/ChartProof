@@ -16,8 +16,10 @@ from chartproof_v8.audit import (
     _find_import_case,
     _main_inpatient_no,
     _match_document,
+    _normalize_patient_name,
     _parse_findings,
     _parse_identity_text,
+    _resolve_identity_case,
     auto_import_pdf_batch,
     retrieve_kb,
     run_audit,
@@ -124,16 +126,38 @@ def test_inpatient_no_suffix_and_admission_date_matching(tmp_path):
     assert _main_inpatient_no("ZY2026-001") == "ZY2026-001"
     assert _main_inpatient_no("ZY2026-002") == "ZY2026-002"
     assert _main_inpatient_no("T1001_1") == "T1001"
+    assert _main_inpatient_no("T1001_2") == "T1001"
+    assert _main_inpatient_no("1008833_12") == "1008833"
+    assert _normalize_patient_name("刘芳之子") == "刘芳"
+    assert _normalize_patient_name("刘芳之女") == "刘芳"
+    assert _normalize_patient_name("刘 芳") == "刘芳"
+
     _paths, store = _new_store(tmp_path)
     try:
         case = store.create_case({"patient_name": "甲", "inpatient_no": "MRN100", "admission_date": "2025-11-01"})
-        # 同病案号不同入院日期（跨年二次入院）必须新建病例，不能并进旧病例
-        assert _find_import_case(store, {"patient_name": "甲", "inpatient_no": "MRN100", "admission_date": "2026-11-01"}) is None
-        assert _find_import_case(store, {"patient_name": "甲", "inpatient_no": "MRN100", "admission_date": "2025-11-01"})["id"] == case["id"]
-        # 同名无号：候选唯一时可归并，出现多个同名病例时不得静默择一
+        # 同病案号主号（含 _1/_2 分支、不同入院日期）都属于同一患者病例，不能因入院日期不同拆开
+        assert _find_import_case(store, {"patient_name": "甲", "inpatient_no": "MRN100", "admission_date": "2026-11-01"})["id"] == case["id"]
+        assert _find_import_case(store, {"patient_name": "甲之女", "inpatient_no": "MRN100_1", "admission_date": "2026-11-02"})["id"] == case["id"]
+        # 姓名“某某之子/之女”按孕妇“某某”归并（即使一方缺病案号）
+        assert _find_import_case(store, {"patient_name": "甲之子"})["id"] == case["id"]
+        merged, created = _resolve_identity_case(store, {"patient_name": "甲之子", "inpatient_no": "MRN100_1", "admission_date": "2026-11-02"})
+        assert created is False and merged["id"] == case["id"]
+        assert merged["patient_name"] == "甲" and merged["inpatient_no"] == "MRN100"
+
+        # 已有病例为“某某之女”，后收到孕妇本人记录时纠正为孕妇姓名与完整初始病案号
+        child_case = store.create_case({"patient_name": "王芳之女", "inpatient_no": "MRN200_1"})
+        merged2, created2 = _resolve_identity_case(store, {"patient_name": "王芳", "inpatient_no": "MRN200", "admission_date": "2026-12-01"})
+        assert created2 is False and merged2["id"] == child_case["id"]
+        assert merged2["patient_name"] == "王芳" and merged2["inpatient_no"] == "MRN200"
+
+        # 同名但病案号主号不同：仍视为不同患者
+        assert _find_import_case(store, {"patient_name": "甲", "inpatient_no": "MRN999"}) is None
+        # 无病案号时同名候选唯一可归并；多个同名病例不得静默择一
         store.create_case({"patient_name": "王芳", "inpatient_no": "MRN111"})
         store.create_case({"patient_name": "王芳", "inpatient_no": "MRN222"})
         assert _find_import_case(store, {"patient_name": "王芳"}) is None
+        only_case = store.create_case({"patient_name": "孙七", "inpatient_no": "MRN333"})
+        assert _find_import_case(store, {"patient_name": "孙七之女"})["id"] == only_case["id"]
     finally:
         store.close()
 
