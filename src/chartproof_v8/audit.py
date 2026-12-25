@@ -1694,7 +1694,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             call_type="audit",
             case_id=case_id,
             label=label_prefix,
-            max_tokens=int(settings.get("max_tokens") or 32768),
+            max_tokens=int(settings.get("max_tokens") or 131072),
             cancel_event=cancel_event,
         )
         valid_rule_refs = (
@@ -1712,7 +1712,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
                 call_type="audit",
                 case_id=case_id,
                 label="智能审核（格式重试）",
-                max_tokens=int(settings.get("max_tokens") or 32768),
+                max_tokens=int(settings.get("max_tokens") or 131072),
                 cancel_event=cancel_event,
             )
             findings = _parse_findings(retry["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs)

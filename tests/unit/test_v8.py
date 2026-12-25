@@ -395,12 +395,17 @@ def test_v8_default_cloud_providers_and_key_config(tmp_path):
     with pytest.raises(ValueError):
         v8config.save_provider_configs(paths, [{"key": "x", "name": "坏配置", "base_url": "ftp://x", "model": "m"}])
 
-    # 旧版设置文件（无 settings_version 且 max_tokens=旧默认 6000）升级到新默认；用户在新版明确保存后保留
+    # 旧版设置文件（无 settings_version 且 max_tokens=旧默认 6000）升级到新默认 131072；v2 的旧默认 32768 同样升级
     paths.settings_file.write_text(json.dumps({"llm_enabled": True, "timeout": 60, "max_tokens": 6000}), encoding="utf-8")
     loaded = v8config.load_settings(paths)
-    assert loaded["max_tokens"] == 32768 and loaded["timeout"] == 60
+    assert loaded["max_tokens"] == 131072 and loaded["timeout"] == 60 and loaded["settings_version"] == 3
+    paths.settings_file.write_text(json.dumps({"settings_version": 2, "llm_enabled": True, "timeout": 60, "max_tokens": 32768}), encoding="utf-8")
+    assert v8config.load_settings(paths)["max_tokens"] == 131072
+    # 用户在新版（v3）明确保存的自定义值（含调小）保留
     v8config.save_settings(paths, {"max_tokens": 8000})
     assert v8config.load_settings(paths)["max_tokens"] == 8000
+    paths.settings_file.write_text(json.dumps({"settings_version": 3, "llm_enabled": True, "timeout": 60, "max_tokens": 32768}), encoding="utf-8")
+    assert v8config.load_settings(paths)["max_tokens"] == 32768
 
 
 def test_v8_web_llm_provider_config_api(tmp_path):
@@ -579,6 +584,7 @@ def test_v8_full_audit_includes_all_pages_and_configured_max_tokens(tmp_path):
         assert last and last["pages_total"] == 20 and last["pages_included"] == 20
         llm = LlmClient(paths, store)
         assert llm.update_settings({"max_tokens": 65536})["max_tokens"] == 65536
+        assert llm.update_settings({"max_tokens": 200000})["max_tokens"] == 131072
         assert llm.update_settings({"max_tokens": 10})["max_tokens"] == 1024
     finally:
         store.close()

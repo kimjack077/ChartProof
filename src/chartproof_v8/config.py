@@ -339,12 +339,12 @@ def build_providers(paths: V8Paths) -> list[dict[str, Any]]:
 
 
 DEFAULT_SETTINGS = {
-    "settings_version": 2,
+    "settings_version": 3,
     "llm_enabled": True,
     "timeout": 120,
     "mask": True,
     "shift_dates": True,
-    "max_tokens": 32768,
+    "max_tokens": 131072,
 }
 
 
@@ -354,15 +354,22 @@ def load_settings(paths: V8Paths) -> dict[str, Any]:
         try:
             stored = json.loads(paths.settings_file.read_text(encoding="utf-8"))
             if isinstance(stored, dict):
-                # 兼容旧版设置文件：旧版没有 max_tokens 设置入口且默认 6000，升级到新默认值
+                try:
+                    stored_version = int(stored.get("settings_version") or 0)
+                except (TypeError, ValueError):
+                    stored_version = 0
                 try:
                     legacy_tokens = int(stored.get("max_tokens") or 0)
                 except (TypeError, ValueError):
                     legacy_tokens = 0
-                if "settings_version" not in stored and legacy_tokens <= 6000:
-                    stored = {k: v for k, v in stored.items() if k != "max_tokens"}
+                # 历史默认值升级：无版本号的旧版默认 6000、v2 默认 32768，在 v3 统一升级为 131072；
+                # v3 已保存的用户自定义值（包括刻意调小）按用户值保留
+                if stored_version < 3:
+                    legacy_threshold = 6000 if stored_version == 0 else 32768
+                    if legacy_tokens <= legacy_threshold:
+                        stored = {k: v for k, v in stored.items() if k != "max_tokens"}
                 data.update(stored)
-                data["settings_version"] = max(2, int(data.get("settings_version") or 2))
+                data["settings_version"] = max(3, stored_version)
         except (OSError, ValueError):
             pass
     return data
@@ -371,7 +378,7 @@ def load_settings(paths: V8Paths) -> dict[str, Any]:
 def save_settings(paths: V8Paths, changes: dict[str, Any]) -> dict[str, Any]:
     data = load_settings(paths)
     data.update(changes)
-    data["settings_version"] = 2
+    data["settings_version"] = 3
     paths.config_dir.mkdir(parents=True, exist_ok=True)
     paths.settings_file.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
     return data

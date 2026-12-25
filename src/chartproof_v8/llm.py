@@ -115,7 +115,7 @@ class LlmClient:
                 raise ValueError("超时时间必须是数字") from exc
         if "max_tokens" in changes:
             try:
-                allowed["max_tokens"] = max(1024, min(131072, int(changes.get("max_tokens") or 32768)))
+                allowed["max_tokens"] = max(1024, min(131072, int(changes.get("max_tokens") or 131072)))
             except (TypeError, ValueError) as exc:
                 raise ValueError("输出 token 上限必须是数字") from exc
         if "mask" in changes:
@@ -388,7 +388,7 @@ class LlmClient:
             raise LlmError("没有可用的模型配置：请先在“模型日志 → 模型接口与 API Key”页面填写 API Key，或配置本机 config/llm.key / 环境变量")
         settings = self.settings
         timeout = int(settings.get("timeout") or 120)
-        tokens = int(max_tokens or settings.get("max_tokens") or 32768)
+        tokens = int(max_tokens or settings.get("max_tokens") or 131072)
         messages: list[dict[str, Any]] = []
         if system:
             messages.append({"role": "system", "content": system})

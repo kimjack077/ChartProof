@@ -2071,7 +2071,7 @@
           <label class="checkbox"><input type="checkbox" id="setLlmMask" ${settings.mask !== false ? "checked" : ""}> 发送前脱敏患者标识</label>
           <label class="checkbox"><input type="checkbox" id="setLlmShift" ${settings.shift_dates !== false ? "checked" : ""}> 日期保序平移（【D0】【D1】…）</label>
           <div class="field" style="width:150px;"><label>单次超时（秒）</label><input class="input" id="setLlmTimeout" type="number" min="10" max="600" value="${esc(settings.timeout || 120)}"></div>
-          <div class="field" style="width:190px;"><label>输出 max_tokens 上限</label><input class="input" id="setLlmMaxTokens" type="number" min="1024" max="131072" value="${esc(settings.max_tokens || 32768)}"></div>
+          <div class="field" style="width:190px;"><label>输出 max_tokens 上限</label><input class="input" id="setLlmMaxTokens" type="number" min="1024" max="131072" value="${esc(settings.max_tokens || 131072)}"></div>
         </div>
         <div class="row">
           <button class="btn btn-primary" data-action="save-llm-settings">保存设置</button>
@@ -2137,7 +2137,7 @@
         mask: document.getElementById("setLlmMask").checked,
         shift_dates: document.getElementById("setLlmShift").checked,
         timeout: parseInt(document.getElementById("setLlmTimeout").value, 10) || 120,
-        max_tokens: parseInt((document.getElementById("setLlmMaxTokens") || {}).value, 10) || 32768,
+        max_tokens: parseInt((document.getElementById("setLlmMaxTokens") || {}).value, 10) || 131072,
       });
       toast("设置已保存");
       // 只局部刷新状态徽标与顶栏，不重绘上方模型列表，避免丢弃未保存的模型修改
