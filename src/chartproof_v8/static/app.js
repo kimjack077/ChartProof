@@ -81,7 +81,7 @@
     return String(v).slice(0, 10);
   }
   function normalize(s) {
-    return String(s || "").replace(/[\s，。；：、（）()\[\],.;:!?！？"'“”‘’]/g, "");
+    return String(s || "").replace(/[\s，。；：、（）()\[\],.;:!?！？"'“”‘’|｜]/g, "");
   }
   function toast(msg, type) {
     const text = String(msg || "").trim();
@@ -726,49 +726,200 @@
   }
 
   // ------------------------------------------------------------------ 病例详情
+  const TABLE_HEADER_KEYWORDS = ["日期", "时间", "备注", "签名", "项目", "内容", "单位", "宫缩", "胎心", "胎动", "血压", "体温", "脉搏", "呼吸", "入量", "出量", "尿量", "姓名", "床号", "性别", "年龄"];
+
+  function stripEvidenceCitations(value) {
+    let s = String(value || "").trim();
+    // 摘要包时间线前缀：[2026-12-20 08:00 | BZ P1]
+    s = s.replace(/^\[\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}[^\]]*\]\s*/, "");
+    // 文书标签前缀：[TW]、【DC】、BZ P22：
+    s = s.replace(/^[\[【]\s*[A-Za-z0-9_#]+\s*(?:P\s*\d+)?\s*[\]】]\s*/, "");
+    // 文书标题 + 页码前缀：待产记录2 第1页： / 2pdf 第1页： / 危重单 P22：
+    s = s.replace(/^[^|；;\n：:]{1,60}?\s*(?:P\s*\d+|第\s*\d+\s*页)\s*[：:]\s*/, "");
+    return s.trim();
+  }
+
+  function rowGroupBlocks(blocks, items) {
+    const rows = [];
+    items.forEach((item) => {
+      if (!item.box || item.box.length !== 4) return;
+      const mid = (item.box[1] + item.box[3]) / 2;
+      const h = Math.max(item.box[3] - item.box[1], 0.004);
+      let row = rows.find((r) => Math.abs(r.mid - mid) <= Math.max(h, r.h) * 1.2);
+      if (!row) { row = { mid, h, items: [] }; rows.push(row); }
+      row.items.push(item);
+      row.h = Math.max(row.h, h);
+    });
+    return rows;
+  }
+
+  function matchPipeTokens(blocks, tokens) {
+    const matched = [];
+    blocks.forEach((b, idx) => {
+      if (!Array.isArray(b.bbox) || b.bbox.length !== 4) return;
+      const norm = normalize(b.text);
+      if (!norm) return;
+      const hit = tokens.some((tk) => norm === tk || (tk.length >= 4 && (norm.includes(tk) || tk.includes(norm))));
+      if (hit) matched.push({ idx, norm, box: b.bbox.map(Number) });
+    });
+    let best = null;
+    let bestScore = 0;
+    rowGroupBlocks(blocks, matched).forEach((row) => {
+      if (row.items.length > bestScore) { bestScore = row.items.length; best = row; }
+    });
+    return bestScore >= Math.min(2, tokens.length) && best ? best.items.map((it) => it.idx) : [];
+  }
+
+  function headerOnlyTokens(tokens, core) {
+    if (!tokens.length || /\d/.test(core)) return false;
+    const hasLabel = tokens.some((tk) => TABLE_HEADER_KEYWORDS.some((k) => tk === k || tk.includes(k)));
+    return hasLabel && tokens.every((tk) => tk.length <= 14);
+  }
+
+  function highlightHeaderColumns(blocks, tokens, finding, hits) {
+    const titleKey = normalize(finding.title || "");
+    const reasonKey = normalize(finding.reason || "");
+    if (!titleKey && !reasonKey) return;
+    const structural = new Set(["日期", "时间", "备注", "签名", "项目", "内容", "单位"]);
+    const headerItems = [];
+    blocks.forEach((b, idx) => {
+      if (!Array.isArray(b.bbox) || b.bbox.length !== 4) return;
+      const norm = normalize(b.text);
+      if (!norm) return;
+      const hit = tokens.some((tk) => norm === tk || (tk.length >= 4 && norm.includes(tk)) || (norm.length >= 2 && tk.includes(norm)));
+      if (!hit) return;
+      // 标题点名的列优先（如“宫缩记录不完整”→宫缩列）；标题未点名再看原因，并跳过纯结构性列名避免“持续时间”误中“时间”列
+      let mentioned = titleKey.includes(norm) || TABLE_HEADER_KEYWORDS.some((k) => norm.includes(k) && titleKey.includes(k));
+      if (!mentioned && !structural.has(norm)) mentioned = reasonKey.includes(norm);
+      if (mentioned) headerItems.push({ idx, norm, box: b.bbox.map(Number) });
+    });
+    // 证据只抄了表头行时：不框表头，改为标注问题涉及列在表头下方的数据单元格
+    headerItems.forEach(({ box: hbox }) => {
+      const hw = Math.max(hbox[2] - hbox[0], 0.001);
+      const hh = Math.max(hbox[3] - hbox[1], 0.008);
+      blocks.forEach((cand, idx) => {
+        if (!cand || !Array.isArray(cand.bbox) || cand.bbox.length !== 4) return;
+        const norm = normalize(cand.text);
+        if (!norm || /^第?\d+页$/.test(norm)) return; // 跳过空白块与页脚页码
+        const box = cand.bbox.map(Number);
+        if (box[1] < hbox[3] + hh * 1.1) return; // 跳过表头同行及紧邻的单位/子表头行
+        const overlap = Math.min(hbox[2], box[2]) - Math.max(hbox[0], box[0]);
+        if (overlap <= 0) return;
+        const cw = Math.max(box[2] - box[0], 0.001);
+        if (overlap >= Math.min(hw, cw) * 0.35) hits.add(idx);
+      });
+    });
+  }
+
+  function containsTextToken(haystack, token) {
+    if (!haystack || !token || !haystack.includes(token)) return false;
+    // 纯数字/小数块避免命中更长数字中的子串（如“22”误命中“122/93”里的 22）
+    if (!/^[0-9./-]+$/.test(token)) return true;
+    let start = 0;
+    while (true) {
+      const pos = haystack.indexOf(token, start);
+      if (pos < 0) return false;
+      const before = pos > 0 ? haystack[pos - 1] : "";
+      const after = haystack[pos + token.length] || "";
+      if (!/[0-9]/.test(before) && !/[0-9]/.test(after)) return true;
+      start = pos + 1;
+    }
+  }
+
+  function matchQuoteBlocks(blocks, quote) {
+    if (!quote) return [];
+    const counts = new Map();
+    blocks.forEach((b) => {
+      const n = normalize(b && b.text);
+      if (n) counts.set(n, (counts.get(n) || 0) + 1);
+    });
+    const minLen = Math.max(2, Math.min(4, quote.length * 0.15));
+    const matched = [];
+    blocks.forEach((b, idx) => {
+      if (!Array.isArray(b.bbox) || b.bbox.length !== 4) return;
+      const norm = normalize(b.text);
+      if (!norm || norm.length < minLen) return;
+      if (norm.includes(quote) || containsTextToken(quote, norm)) matched.push({ idx, norm, box: b.bbox.map(Number) });
+    });
+    if (!matched.length) return [];
+    const rows = rowGroupBlocks(blocks, matched);
+    // 优先保留含“唯一文本块”的行，避免日期等在同页重复出现的短块把无关行也高亮
+    let keep = rows.filter((row) => row.items.some((it) => counts.get(it.norm) === 1));
+    if (!keep.length) {
+      keep = [rows.reduce((best, row) => {
+        const score = row.items.reduce((s, it) => s + it.norm.length, 0);
+        return !best || score > best.score ? { row, score } : best;
+      }, null).row];
+    }
+    return keep.flatMap((row) => row.items.map((it) => it.idx));
+  }
+
+  function verticalQuoteHits(blocks, quotes) {
+    if (!quotes.length) return [];
+    const cols = [];
+    blocks.forEach((b, idx) => {
+      if (!Array.isArray(b.bbox) || b.bbox.length !== 4) return;
+      const norm = normalize(b.text);
+      if (norm.length !== 1) return;
+      const box = b.bbox.map(Number);
+      const cx = (box[0] + box[2]) / 2;
+      let col = cols.find((c) => Math.abs(c.cx - cx) <= 0.012);
+      if (!col) { col = { cx, items: [] }; cols.push(col); }
+      col.items.push({ idx, norm, y: box[1] });
+    });
+    const hits = [];
+    cols.forEach((col) => {
+      col.items.sort((a, b) => a.y - b.y);
+      quotes.forEach((q) => {
+        let i = 0;
+        while (i < col.items.length) {
+          let text = "";
+          let best = null;
+          for (let j = i; j < col.items.length; j++) {
+            const next = text + col.items[j].norm;
+            if (next.length > q.length || !q.includes(next)) break;
+            text = next;
+            if (j > i) best = col.items.slice(i, j + 1);
+          }
+          if (best && best.length >= 3) {
+            best.forEach((it) => hits.push(it.idx));
+            i += best.length;
+          } else {
+            i += 1;
+          }
+        }
+      });
+    });
+    return hits;
+  }
+
   function findingHitBlocks(page, finding) {
     const blocks = page.blocks || [];
     const hits = new Set();
     if (!finding || !blocks.length) return hits;
     const raw = String(finding.evidence || "").trim();
     if (!raw) return hits;
-    // 表格行证据（例如“11-29 11:00 | 35.8 | 95 | 19 | 111/64”）：按纵坐标聚成行，选命中最多的一行高亮
-    if (raw.includes("|")) {
-      const tokens = raw.split(/[|\s]+/).map((t) => normalize(t)).filter((t) => t.length >= 2);
+    const segments = raw.split(/[；;\n]+/).map(stripEvidenceCitations).filter(Boolean);
+    const quotes = [];
+    segments.forEach((core) => {
+      const tokens = (core.includes("|") || core.includes("｜"))
+        ? core.split(/[|｜]/).map((t) => normalize(t)).filter((t) => t.length >= 2)
+        : [];
       if (tokens.length >= 2) {
-        const rows = [];
-        blocks.forEach((b, idx) => {
-          if (!Array.isArray(b.bbox) || b.bbox.length !== 4) return;
-          const box = b.bbox.map(Number);
-          const mid = (box[1] + box[3]) / 2;
-          const h = Math.max(box[3] - box[1], 0.004);
-          let row = rows.find((r) => Math.abs(r.mid - mid) <= Math.max(h, r.h) * 1.2);
-          if (!row) { row = { mid, h, items: [] }; rows.push(row); }
-          row.items.push({ idx, norm: normalize(b.text) });
-          row.h = Math.max(row.h, h);
-        });
-        let best = null;
-        let bestScore = 0;
-        rows.forEach((row) => {
-          const matched = new Set();
-          tokens.forEach((tk) => {
-            const found = row.items.find((it) => it.norm && (it.norm === tk || (tk.length >= 4 && (it.norm.includes(tk) || tk.includes(it.norm)))));
-            if (found) matched.add(found.idx);
-          });
-          if (matched.size > bestScore) { bestScore = matched.size; best = matched; }
-        });
-        if (best && bestScore >= 2) { best.forEach((idx) => hits.add(idx)); return hits; }
+        if (headerOnlyTokens(tokens, core)) {
+          // 表头行不能代表具体记录：改为定位问题涉及列的数据单元格，不再框表头
+          highlightHeaderColumns(blocks, tokens, finding, hits);
+          return;
+        }
+        const rowHits = matchPipeTokens(blocks, tokens);
+        if (rowHits.length) { rowHits.forEach((idx) => hits.add(idx)); return; }
       }
-    }
-    // 普通证据：包含匹配（放宽到 3 个字符，覆盖 35.8 这类小数）
-    // 反向包含要求被匹配的文本块占证据足够比例，避免长证据命中“第1页”这类页脚短词
-    const quote = normalize(raw);
-    blocks.forEach((b, idx) => {
-      const lineNorm = normalize(b.text);
-      if (!quote || !lineNorm || lineNorm.length < 3) return;
-      const reverseOk = quote.includes(lineNorm) && lineNorm.length >= Math.max(6, quote.length * 0.35);
-      if (lineNorm.includes(quote) || reverseOk) hits.add(idx);
+      const quote = normalize(core);
+      if (!quote) return;
+      quotes.push(quote);
+      matchQuoteBlocks(blocks, quote).forEach((idx) => hits.add(idx));
     });
+    verticalQuoteHits(blocks, quotes).forEach((idx) => hits.add(idx));
     return hits;
   }
 
@@ -1078,6 +1229,23 @@
     if (keepStageScroll) {
       const ns = fresh.querySelector(".preview-stage");
       if (ns) ns.scrollTop = oldScroll;
+    }
+    const scrollToHit = () => {
+      const hit = fresh.querySelector(".block-box.hit");
+      const stage = fresh.querySelector(".preview-stage");
+      if (!hit || !stage) return;
+      const hr = hit.getBoundingClientRect();
+      const sr = stage.getBoundingClientRect();
+      if (!hr.height) return;
+      if (hr.top < sr.top || hr.bottom > sr.bottom) {
+        stage.scrollTop = Math.max(0, stage.scrollTop + (hr.top - sr.top) - Math.max(16, (stage.clientHeight - hr.height) / 2));
+      }
+    };
+    const previewImg = fresh.querySelector(".preview-frame img");
+    if (previewImg && !(previewImg.complete && previewImg.naturalWidth > 0)) {
+      previewImg.addEventListener("load", () => requestAnimationFrame(scrollToHit), { once: true });
+    } else {
+      requestAnimationFrame(scrollToHit);
     }
     document.querySelectorAll(".doc-item").forEach((el) => {
       el.classList.toggle("active", Number(el.dataset.docId) === Number(state.selectedDocId));

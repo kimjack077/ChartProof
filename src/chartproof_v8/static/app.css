@@ -245,7 +245,7 @@ a { color: var(--primary); text-decoration: none; }
 .overlay { position: absolute; inset: 0; pointer-events: none; }
 .block-box { position: absolute; border: 1px solid transparent; border-radius: 2px; }
 .block-box:hover { border-color: rgba(14, 165, 233, 0.6); }
-.block-box.hit { border: 2px solid #f59e0b; background: rgba(251, 191, 36, 0.22); }
+.block-box.hit { border: 2px solid #dc2626; background: rgba(239, 68, 68, 0.16); border-radius: 3px; box-shadow: 0 0 0 2px rgba(220, 38, 38, 0.16); z-index: 2; }
 .preview-evidence { padding: 8px 10px; border-top: 1px solid var(--border); background: #fffbeb; font-size: 12px; color: #78350f; }
 .preview-empty { color: #e2e8f0; padding: 30px 14px; text-align: center; font-size: 12.5px; }
 
