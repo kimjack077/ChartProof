@@ -18,7 +18,7 @@
   const FINDING_STATUS = { pending: "待确认", accepted: "已确认问题", dismissed: "已忽略（误报）" };
   const FB_STATUS = { pending: "待处理", processed: "已处理", dismissed: "已忽略" };
   const FB_TYPES = ["误报", "漏检", "判定不准", "规则缺失", "其他"];
-  const CASE_PAGE_SIZE = { list: 10, card: 12 };
+  const CASE_PAGE_SIZE = { list: 15, card: 24 };
 
   const state = {
     view: "cases",
@@ -166,6 +166,21 @@
       opts.push(`<option value="${code}" ${String(selected || "").toUpperCase() === code ? "selected" : ""}>${esc(name)}（${code}）</option>`);
     });
     return opts.join("");
+  }
+  function caseRisk(c) {
+    const total = Number(c.findings_total || 0);
+    const pending = Number(c.findings_pending || 0);
+    const highPending = Number(c.findings_high_pending || 0);
+    if (!c.last_audit_at) return { key: "unreviewed", label: "未审核", desc: "尚未完成 AI 分析" };
+    if (pending > 0 && highPending > 0) {
+      return { key: "high", label: "高风险", desc: `存在 ${highPending} 条待确认的高严重度问题` };
+    }
+    if (pending === 0 && total > 0) return { key: "done", label: "已处理", desc: "所有问题均已确认或已忽略" };
+    if (pending > 0) return { key: "low", label: "低风险", desc: `仅有非高严重度待确认问题（${pending} 条）` };
+    return { key: "low", label: "低风险", desc: "AI 分析未发现问题" };
+  }
+  function riskTag(risk) {
+    return `<span class="risk-tag risk-${risk.key}" title="${esc(risk.desc)}">${esc(risk.label)}</span>`;
   }
   function caseAuditBadge(c) {
     const pending = c.findings_pending || 0;
@@ -384,8 +399,6 @@
       }
       mode.title = o.llm_status || "";
     }
-    const dir = document.getElementById("dataDirTop");
-    if (dir) dir.textContent = state.overview.data_dir || "";
   }
   async function handleRoute() {
     const route = parseHash();
@@ -489,11 +502,12 @@
   // ------------------------------------------------------------------ 工作台
   function caseRowHTML(c) {
     const pending = c.findings_pending || 0;
+    const risk = caseRisk(c);
     return `
-      <div class="case-card">
+      <div class="case-card risk-${risk.key}">
         <div style="min-width:0;">
-          <div class="case-title">${esc(c.patient_name || "（未填姓名）")} <span class="case-code mono">${esc(c.case_code || "")}</span></div>
-          <div class="case-meta">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · 科室 ${esc(c.department || "—")} · 入院 ${esc(fmtDate(c.admission_date))} · ${c.documents || 0} 份文书 · 最后审核 ${esc(fmtTimeShort(c.last_audit_at))}</div>
+          <div class="case-title">${esc(c.patient_name || "（未填姓名）")} <span class="case-code mono">${esc(c.case_code || "")}</span> ${riskTag(risk)}</div>
+          <div class="case-meta">住院号 ${esc(c.inpatient_no || "—")} · ${c.documents || 0} 份文书 · 最后审核 ${esc(fmtTimeShort(c.last_audit_at))}</div>
           <div class="case-stats">
             ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
             ${caseAuditBadge(c)}
@@ -510,19 +524,17 @@
 
   function caseCardHTML(c) {
     const pending = c.findings_pending || 0;
+    const risk = caseRisk(c);
     return `
-      <div class="pcase">
+      <div class="pcase risk-${risk.key}">
         <div class="pcase-head">
           <span class="pcase-name">${esc(c.patient_name || "（未填姓名）")}</span>
           <span class="pcase-code mono">${esc(c.case_code || "")}</span>
           <span class="spacer"></span>
-          ${caseAuditBadge(c)}
+          ${riskTag(risk)}
         </div>
         <div class="pcase-info">
           <div><span class="k">住院号</span><span class="v">${esc(c.inpatient_no || "—")}</span></div>
-          <div><span class="k">床号</span><span class="v">${esc(c.bed_no || "—")}</span></div>
-          <div><span class="k">科室</span><span class="v">${esc(c.department || "—")}</span></div>
-          <div><span class="k">入院日期</span><span class="v">${esc(fmtDate(c.admission_date))}</span></div>
           <div><span class="k">文书数</span><span class="v">${c.documents || 0} 份</span></div>
           <div><span class="k">最后审核</span><span class="v" title="${esc(fmtTime(c.last_audit_at))}">${esc(fmtRecentTime(c.last_audit_at))}</span></div>
         </div>
@@ -606,19 +618,6 @@
         <div class="stat-card ${o.findings_pending ? "warn" : ""}"><div class="stat-num">${o.findings_pending || 0}</div><div class="stat-label">待确认问题</div></div>
         <div class="stat-card ${o.feedback_pending ? "danger" : ""}"><div class="stat-num">${o.feedback_pending || 0}</div><div class="stat-label">待处理反馈</div></div>
         <div class="stat-card purple"><div class="stat-num">${o.total_tokens || 0}</div><div class="stat-label">累计大模型 tokens</div></div>
-      </div>
-      <div class="card" style="margin-bottom:12px;background:linear-gradient(135deg,#ecfdf5,#f0f9ff);">
-        <div class="row-between">
-          <div>
-            <div style="font-weight:700;margin-bottom:3px;">${esc(o.llm_status || "大模型状态未知")}</div>
-            <div class="muted xs">技能包 ${o.skills_enabled ?? 0}/${o.skills || 0} 个启用 · 知识库 ${o.knowledge_enabled ?? 0}/${o.knowledge || 0} 条启用 · 越用越懂本科室口径：每次反馈都可生成知识/技能草稿并存入版本历史。</div>
-          </div>
-          <div class="row">
-            <button class="btn btn-sm" data-action="go-skills">查看技能包</button>
-            <button class="btn btn-sm" data-action="go-kb">查看知识库</button>
-            <button class="btn btn-sm" data-action="go-llm">模型与日志</button>
-          </div>
-        </div>
       </div>
       <div class="card" id="caseListCard">
         <div class="row-between" style="margin-bottom:10px;">

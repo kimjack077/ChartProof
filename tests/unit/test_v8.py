@@ -157,6 +157,36 @@ def test_v8_store_case_document_findings_feedback_calls(tmp_path):
 
 
 @needs_cn_font
+def test_v8_case_stats_tracks_high_severity_pending(tmp_path):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case = store.create_case({"patient_name": "风险分类患者"})
+        doc_id = store.add_document(
+            case["id"], title="待产记录", doc_type="DC", original_name="risk.pdf", stored_path="risk.pdf",
+            page_count=1, parse_note="",
+            pages=[{"page_index": 1, "text": "2026-12-20 08:00 胎心140", "blocks": [], "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        run_id = store.create_audit_run(case["id"])
+        findings = store.replace_findings(case["id"], run_id, [
+            {"severity": "高", "category": "临床逻辑", "title": "高危问题", "evidence": "胎心140", "reason": "r", "document_id": doc_id, "page": 1},
+            {"severity": "中", "category": "术语规范", "title": "中危问题", "evidence": "胎心140", "reason": "r", "document_id": doc_id, "page": 1},
+        ])
+        stats = store.case_stats(case["id"])
+        assert stats["findings_high"] == 1 and stats["findings_high_pending"] == 1 and stats["findings_pending"] == 2
+        high = next(f for f in findings if f["severity"] == "高")
+        store.update_finding_status(high["id"], "accepted")
+        stats2 = store.case_stats(case["id"])
+        assert stats2["findings_high"] == 1 and stats2["findings_high_pending"] == 0 and stats2["findings_pending"] == 1
+        store.update_finding_status(next(f["id"] for f in findings if f["severity"] == "中"), "dismissed")
+        stats3 = store.case_stats(case["id"])
+        assert stats3["findings_pending"] == 0 and stats3["findings_high_pending"] == 0
+        store.finish_audit_run(run_id, status="ok", model="fake")
+        assert store.case_stats(case["id"])["last_audit_at"]
+    finally:
+        store.close()
+
+
 def test_v8_pdf_import_reads_text_layer_without_ocr(tmp_path):
     paths = _new_paths(tmp_path)
     store = V8Store(paths)

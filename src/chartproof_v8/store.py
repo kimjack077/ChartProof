@@ -1074,8 +1074,18 @@ class V8Store:
 
     def case_stats(self, case_id: int) -> dict[str, Any]:
         docs = self._one("SELECT COUNT(*) AS n FROM document WHERE case_id = ?", (case_id,)) or {"n": 0}
-        findings = self._rows("SELECT status, COUNT(*) AS n FROM finding WHERE case_id = ? GROUP BY status", (case_id,))
-        counts = {r["status"]: r["n"] for r in findings}
+        findings = self._rows("SELECT severity, status, COUNT(*) AS n FROM finding WHERE case_id = ? GROUP BY severity, status", (case_id,))
+        counts: dict[str, int] = {}
+        high_total = 0
+        high_pending = 0
+        for r in findings:
+            n = int(r["n"] or 0)
+            status = str(r["status"] or "pending")
+            counts[status] = counts.get(status, 0) + n
+            if str(r["severity"] or "") in ("高", "严重"):
+                high_total += n
+                if status == "pending":
+                    high_pending += n
         total = sum(counts.values())
         last_any = self._one("SELECT status, finished_at, created_at FROM audit_run WHERE case_id = ? ORDER BY id DESC LIMIT 1", (case_id,))
         last_ok = self._one("SELECT finished_at, created_at FROM audit_run WHERE case_id = ? AND status = 'ok' ORDER BY id DESC LIMIT 1", (case_id,))
@@ -1086,6 +1096,8 @@ class V8Store:
             "findings_pending": counts.get("pending", 0),
             "findings_accepted": counts.get("accepted", 0),
             "findings_dismissed": counts.get("dismissed", 0),
+            "findings_high": high_total,
+            "findings_high_pending": high_pending,
             "last_audit_at": last_audit_at,
             "last_audit_status": (last_any or {}).get("status") or "",
         }
