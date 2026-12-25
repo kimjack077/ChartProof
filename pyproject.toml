@@ -16,13 +16,15 @@ dependencies = [
     "pymupdf>=1.24",
     "pdfplumber>=0.11",
     "openpyxl>=3.1",
+    "reportlab>=4",
+    "rapidocr>=3",
+    "onnxruntime>=1.17",
 ]
 
 [project.optional-dependencies]
 dev = [
     "pytest>=8",
     "ruff>=0.5",
-    "reportlab>=4",
 ]
 
 [project.scripts]

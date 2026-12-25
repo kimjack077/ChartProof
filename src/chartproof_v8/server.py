@@ -37,6 +37,7 @@ from .config import (
 )
 from .llm import CALL_TYPE_LABELS, LlmCancelled, LlmClient, LlmError
 from .log import log_error, log_warning, recent_log_lines
+from .rectification import build_rectification_preview, export_rectification
 from .store import DOC_TYPE_NAMES, DOC_TYPES, V8Store, builtin_knowledge_ids, builtin_skill_ids
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
@@ -603,6 +604,31 @@ class V8App:
                 note=f"回滚到 v{version}",
             )
             return json_response({"ok": True, "entry": entry})
+        if path == "/api/rectification/preview":
+            body = req.read_json()
+            with self.lock:
+                try:
+                    payload = build_rectification_preview(self.paths, self.store, body.get("case_ids") or [], body.get("statuses"))
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response(payload)
+        if path == "/api/rectification/pdf":
+            body = req.read_json()
+            with self.lock:
+                try:
+                    data, content_type, filename = export_rectification(
+                        self.paths,
+                        self.store,
+                        str(body.get("mode") or "zip"),
+                        body.get("groups"),
+                    )
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            headers = {
+                "Content-Disposition": f"attachment; filename=\"rectification\"; filename*=UTF-8''{urllib.parse.quote(filename)}",
+                "Cache-Control": "no-store",
+            }
+            return 200, data, content_type, headers
         if path == "/api/settings/test":
             result = self.client.test_connection()
             return json_response(result)

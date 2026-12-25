@@ -40,6 +40,11 @@
     highlightFindingId: null,
     findingFilter: "all",
     docFindingFilter: "all",
+    rcCases: [],
+    rcCaseIds: [],
+    rcStatuses: { accepted: true, pending: false, dismissed: false },
+    rcKeyword: "",
+    rcPreview: null,
     feedback: [],
     feedbackFilter: "",
     skills: [],
@@ -205,6 +210,33 @@
   }
   function apiJson(path, method, body) {
     return api(path, { method: method || "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  }
+  async function downloadBinary(path, body, fallbackName) {
+    const res = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+    if (!res.ok) {
+      let message = `请求失败（${res.status}）`;
+      try {
+        const data = await res.json();
+        if (data && data.error) message = data.error;
+      } catch (e) { /* ignore */ }
+      throw new Error(message);
+    }
+    const blob = await res.blob();
+    let name = fallbackName || "download";
+    const cd = res.headers.get("Content-Disposition") || "";
+    const m = /filename\*\s*=\s*UTF-8''([^;]+)/i.exec(cd);
+    if (m) {
+      try { name = decodeURIComponent(m[1]); } catch (e) { /* ignore */ }
+    }
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+    return name;
   }
 
   // ------------------------------------------------------------------ 弹窗
@@ -375,7 +407,7 @@
     const raw = location.hash.replace(/^#\/?/, "");
     const parts = raw.split("/").filter(Boolean);
     if (parts[0] === "case" && parts[1]) return { view: "case", caseId: parseInt(parts[1], 10) || null };
-    const views = ["cases", "feedback", "skills", "kb", "llm"];
+    const views = ["cases", "rectification", "feedback", "skills", "kb", "llm"];
     return { view: views.includes(parts[0]) ? parts[0] : "cases", caseId: null };
   }
   function navigate(hash) {
@@ -422,6 +454,9 @@
       if (state.view === "cases") {
         state.cases = (await api("/api/cases")).cases || [];
         renderCases();
+      } else if (state.view === "rectification") {
+        await loadRectification();
+        renderRectification();
       } else if (state.view === "case") {
         await loadCaseData(state.caseId);
         renderCasePage();
@@ -2464,6 +2499,252 @@
     } catch (err) { toast(err.message, "err"); }
   }
 
+  // ------------------------------------------------------------------ 整改文档
+  const RC_STATUS_OPTIONS = [
+    ["accepted", "已确认问题", "默认纳入"],
+    ["pending", "待确认问题", "可选纳入"],
+    ["dismissed", "已忽略（误报）", "一般无需纳入"],
+  ];
+  const RC_SOURCE_LABELS = {
+    row: "行签名列",
+    bottom: "底部签名",
+    row_fallback: "行签名列（兜底）",
+    bottom_fallback: "底部签名（兜底）",
+    cross_doc_row: "跨文书行签名",
+    cross_doc_bottom: "跨文书底部签名",
+    unknown: "未识别",
+  };
+  function rcSelectedStatuses() {
+    return RC_STATUS_OPTIONS.map(([key]) => key).filter((key) => state.rcStatuses[key]);
+  }
+  function rcCaseCount(c, statuses) {
+    const map = { accepted: "findings_accepted", pending: "findings_pending", dismissed: "findings_dismissed" };
+    return (statuses || []).reduce((sum, key) => sum + Number(c[map[key]] || 0), 0);
+  }
+  async function loadRectification() {
+    state.rcCases = (await api("/api/cases")).cases || [];
+    const existing = new Set(state.rcCases.map((c) => Number(c.id)));
+    state.rcCaseIds = (state.rcCaseIds || []).map((x) => Number(x)).filter((id) => existing.has(id));
+  }
+  function rcNormalizePreview() {
+    const preview = state.rcPreview;
+    if (!preview) return;
+    const merged = new Map();
+    (preview.groups || []).forEach((g) => {
+      const name = String(g.signer || "").trim() || "未识别签名";
+      const key = name.replace(/\s+/g, "");
+      if (!merged.has(key)) {
+        merged.set(key, { ...g, signer: name, unknown: name === "未识别签名", findings: [], sources: [] });
+      }
+      const target = merged.get(key);
+      target.findings.push(...(g.findings || []));
+      const sourceSet = new Set([...(target.sources || []), ...(g.sources || [])]);
+      target.sources = Array.from(sourceSet);
+    });
+    const groups = Array.from(merged.values()).map((g) => {
+      const cases = new Set(g.findings.map((f) => f.case_id));
+      const scores = g.findings
+        .filter((f) => !["unknown", "row_fallback", "bottom_fallback"].includes(String(f.signer_source || "")))
+        .map((f) => Number(f.signer_score || 0));
+      const confidence = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : Number(g.confidence || 0);
+      return { ...g, unknown: g.signer === "未识别签名", finding_count: g.findings.length, case_count: cases.size, confidence: Math.round(confidence * 1000) / 1000, sources: g.sources.filter((s) => s !== "unknown" || g.signer === "未识别签名") };
+    });
+    groups.sort((a, b) => {
+      if (a.unknown !== b.unknown) return a.unknown ? 1 : -1;
+      if (b.finding_count !== a.finding_count) return b.finding_count - a.finding_count;
+      return a.signer.localeCompare(b.signer, "zh-CN");
+    });
+    preview.groups = groups;
+    preview.summary = {
+      ...(preview.summary || {}),
+      case_count: new Set(groups.flatMap((g) => g.findings.map((f) => f.case_id))).size,
+      finding_count: groups.reduce((n, g) => n + g.finding_count, 0),
+      group_count: groups.length,
+      unknown_findings: groups.filter((g) => g.unknown).reduce((n, g) => n + g.finding_count, 0),
+    };
+  }
+  function rcGroupHtml(g, idx, groups) {
+    const others = groups.filter((o, i) => i !== idx && o.signer !== g.signer);
+    const mergeOptions = others.length
+      ? `<select class="select rc-merge-select" data-change="rc-merge" data-idx="${idx}" title="把本组问题合并到其他责任人">
+          <option value="">合并到其他责任人…</option>
+          ${others.map((o) => `<option value="${esc(o.signer)}">${esc(o.signer)}（${o.finding_count} 条）</option>`).join("")}
+        </select>`
+      : "";
+    const confidenceBadge = g.confidence
+      ? badge(`OCR ${Math.round(Number(g.confidence) * 100)}%`, Number(g.confidence) >= 0.75 ? "badge-ok" : "badge-warn")
+      : "";
+    const findingsHtml = (g.findings || []).map((f) => {
+      const evidence = String(f.evidence || "");
+      const shortEvidence = evidence.length > 240 ? evidence.slice(0, 240) + "…" : evidence;
+      return `<div class="rc-finding">
+        <div class="rc-finding-head">
+          ${badge(f.severity || "低", SEV_BADGE[f.severity] || "badge-muted")}
+          ${badge(f.category || "其他", "badge-muted")}
+          <span class="rc-finding-title">${esc(f.title || "未命名问题")}</span>
+        </div>
+        <div class="rc-finding-meta muted xs">${esc(f.patient_name || "（未填姓名）")}${f.case_code ? `（${esc(f.case_code)}）` : ""} · ${esc(f.document_title || "—")} 第 ${Number(f.page_index) || 1} 页 · ${esc(f.doc_type_name || "—")}</div>
+        <div class="rc-finding-line"><span class="k">问题说明</span><span>${esc(f.reason || "—")}</span></div>
+        <div class="rc-finding-line"><span class="k">整改建议</span><span>${esc(f.suggestion || "请核对 HIS 原始记录并按规范修改。")}</span></div>
+        ${shortEvidence ? `<div class="rc-finding-line"><span class="k">原文依据</span><span class="rc-evidence">${esc(shortEvidence)}</span></div>` : ""}
+      </div>`;
+    }).join("");
+    return `<div class="rc-group ${g.unknown ? "unknown" : ""}">
+      <div class="rc-group-head">
+        <div class="rc-group-name">
+          <span class="muted xs">责任人</span>
+          <input class="input rc-name-input" data-change="rc-rename" data-idx="${idx}" value="${esc(g.signer)}" aria-label="责任人姓名" title="可直接修改为正确姓名；改为已有姓名会自动合并">
+          ${badge(`${g.finding_count} 条问题 · ${g.case_count} 例`, "badge-info")}
+          ${g.unknown ? badge("未识别签名", "badge-warn") : ""}
+          ${confidenceBadge}
+          <span class="muted xs">来源：${(g.sources || []).map((s) => esc(RC_SOURCE_LABELS[s] || s)).join("、")}</span>
+        </div>
+        <div class="row" style="gap:6px;">
+          ${mergeOptions}
+          <button class="btn btn-sm btn-primary" data-action="rc-export-one" data-idx="${idx}" title="导出该责任人的整改通知单 PDF（只包含该责任人）">导出 / 打印 PDF</button>
+        </div>
+      </div>
+      <div class="rc-findings">${findingsHtml}</div>
+    </div>`;
+  }
+  function renderRectification() {
+    const statuses = rcSelectedStatuses();
+    const kw = (state.rcKeyword || "").trim().toLowerCase();
+    const selected = new Set((state.rcCaseIds || []).map((x) => Number(x)));
+    const allCases = state.rcCases || [];
+    const cases = kw
+      ? allCases.filter((c) => [c.patient_name, c.inpatient_no, c.case_code, c.bed_no, c.department].some((v) => String(v || "").toLowerCase().includes(kw)))
+      : allCases;
+    const statusChecks = RC_STATUS_OPTIONS.map(([key, label, hint]) => `<label class="checkbox rc-status-check"><input type="checkbox" data-change="rc-status" data-status="${key}" ${state.rcStatuses[key] ? "checked" : ""}><span><b>${esc(label)}</b> <span class="muted xs">${esc(hint)}</span></span></label>`).join("");
+    const caseRows = cases.map((c) => {
+      const count = rcCaseCount(c, statuses);
+      const checked = selected.has(Number(c.id));
+      const disabled = count <= 0;
+      return `<label class="rc-case-row ${checked ? "active" : ""} ${disabled ? "disabled" : ""}">
+        <input type="checkbox" data-change="rc-case" data-id="${c.id}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
+        <span class="rc-case-main">
+          <span class="rc-case-name">${esc(c.patient_name || "（未填姓名）")}</span>
+          <span class="muted xs">${esc(c.case_code || "")}${c.inpatient_no ? " · 住院号 " + esc(c.inpatient_no) : ""}${c.department ? " · " + esc(c.department) : ""}${c.bed_no ? " · 床号 " + esc(c.bed_no) : ""}</span>
+        </span>
+        <span class="rc-case-counts">
+          ${badge(`已确认 ${Number(c.findings_accepted || 0)}`, c.findings_accepted ? "badge-ok" : "badge-muted")}
+          ${badge(`待确认 ${Number(c.findings_pending || 0)}`, c.findings_pending ? "badge-warn" : "badge-muted")}
+          ${badge(`已忽略 ${Number(c.findings_dismissed || 0)}`, "badge-muted")}
+        </span>
+        <span class="rc-case-avail">${disabled ? "无可导出" : `本次可导出 ${count} 条`}</span>
+      </label>`;
+    }).join("");
+    const preview = state.rcPreview;
+    let previewHtml = "";
+    if (preview) {
+      const sum = preview.summary || {};
+      const groups = preview.groups || [];
+      const warnings = (preview.warnings || []).filter(Boolean);
+      previewHtml = `<div class="card" id="rcResultCard" style="scroll-margin-top:70px;">
+        <div class="row-between" style="margin-bottom:8px;">
+          <div class="card-title" style="margin:0;">② 按责任人分组预览 <span class="muted xs">（每份 PDF 只包含一位责任人，每页页眉固定显示该责任人姓名，可直接分发打印）</span></div>
+          <div class="row">
+            <button class="btn btn-sm" data-action="rc-export-all" ${groups.length ? "" : "disabled"} title="每个责任人单独一份 PDF，打包为 ZIP 下载">导出全部（每人一份 ZIP）</button>
+            <button class="btn btn-sm" data-action="rc-export-combined" ${groups.length ? "" : "disabled"} title="合并为一个 PDF，各责任人从新的一页开始">合并为一个 PDF</button>
+          </div>
+        </div>
+        <div class="stat-grid rc-stat-grid">
+          <div class="stat-card primary"><div class="stat-num">${Number(sum.case_count) || 0}</div><div class="stat-label">涉及病例</div></div>
+          <div class="stat-card"><div class="stat-num">${Number(sum.finding_count) || 0}</div><div class="stat-label">纳入问题</div></div>
+          <div class="stat-card"><div class="stat-num">${Number(sum.group_count) || 0}</div><div class="stat-label">责任人</div></div>
+          <div class="stat-card ${sum.unknown_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unknown_findings) || 0}</div><div class="stat-label">未识别签名</div></div>
+        </div>
+        ${warnings.length ? `<div class="modal-warn" style="margin-bottom:10px;">${warnings.map((w) => esc(w)).join("<br>")}</div>` : ""}
+        <div class="muted xs" style="margin-bottom:10px;">OCR 识别的手写签名可能有个别错字：可直接修改责任人姓名（改成已有姓名会自动合并），也可以用“合并到其他责任人”。修改后再导出即可。</div>
+        ${groups.length ? `<div class="rc-groups">${groups.map((g, idx) => rcGroupHtml(g, idx, groups)).join("")}</div>` : `<div class="empty-hint">所选病例在当前问题范围内没有可导出的问题。</div>`}
+      </div>`;
+    }
+    mainEl.innerHTML = `
+      <div class="page-head">
+        <div>
+          <h1 class="page-title">整改文档</h1>
+          <div class="page-sub">选择病例与问题范围后，系统按文书签名人（表格行签名列与底部签名）自动分组，为每位责任人单独生成整改通知单 PDF，每份只包含一位责任人，可直接打印分发给护士对照 HIS 修改。</div>
+        </div>
+      </div>
+      <div class="card" style="margin-bottom:12px;">
+        <div class="card-title">① 选择病例与问题范围</div>
+        <div class="rc-status-row">
+          <span class="muted xs" style="font-weight:700;">纳入问题：</span>
+          ${statusChecks}
+          <span class="muted xs">已纠正/已忽略的误报默认不纳入。</span>
+        </div>
+        <div class="row" style="margin:8px 0; gap:8px;">
+          <input class="input inline-input" id="rcSearch" data-change="rc-search" style="width:240px;" placeholder="搜索姓名 / 住院号 / 病例编号 / 床号" value="${esc(state.rcKeyword || "")}">
+          <button class="btn btn-sm" data-action="rc-case-all">全选有可导出问题的病例</button>
+          <button class="btn btn-sm" data-action="rc-case-none">清空选择</button>
+          <span class="muted xs">已选 <b>${selected.size}</b> 个病例</span>
+          <span class="spacer"></span>
+          <button class="btn btn-primary" data-action="rc-preview" ${selected.size ? "" : "disabled"}>生成按责任人分组预览</button>
+        </div>
+        <div class="rc-case-list">
+          ${cases.length ? caseRows : `<div class="empty-hint">${kw ? "没有匹配的病例，请调整搜索关键词。" : "还没有病例，请先在工作台上传并审核病历。"}</div>`}
+        </div>
+      </div>
+      ${previewHtml}`;
+  }
+  async function rcGeneratePreview() {
+    if (!(state.rcCaseIds || []).length) { toast("请先选择至少一个病例", "err"); return; }
+    const statuses = rcSelectedStatuses();
+    if (!statuses.length) { toast("请至少勾选一种问题范围", "err"); return; }
+    showBusy("正在识别签名并按责任人分组，首次识别需 OCR 可能耗时较长，请稍候…");
+    try {
+      state.rcPreview = await apiJson("/api/rectification/preview", "POST", { case_ids: state.rcCaseIds, statuses });
+    } finally {
+      hideBusy();
+    }
+    const sum = (state.rcPreview && state.rcPreview.summary) || {};
+    toast(`已生成分组预览：${Number(sum.finding_count) || 0} 条问题，${Number(sum.group_count) || 0} 位责任人`);
+    renderRectification();
+    const card = document.getElementById("rcResultCard");
+    if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
+  }
+  function rcHandleRename(idx, rawValue) {
+    const preview = state.rcPreview;
+    if (!preview || !Array.isArray(preview.groups) || !preview.groups[idx]) return;
+    const name = String(rawValue || "").trim() || "未识别签名";
+    if (name === preview.groups[idx].signer) return;
+    preview.groups[idx].signer = name;
+    rcNormalizePreview();
+    renderRectification();
+  }
+  function rcHandleMerge(idx, targetName) {
+    const preview = state.rcPreview;
+    if (!preview || !Array.isArray(preview.groups) || !preview.groups[idx]) return;
+    const target = String(targetName || "").trim();
+    if (!target || target === preview.groups[idx].signer) return;
+    preview.groups[idx].signer = target;
+    rcNormalizePreview();
+    toast(`已合并到“${target}”`);
+    renderRectification();
+  }
+  function rcExportGroups(onlyIdx) {
+    const preview = state.rcPreview;
+    if (!preview || !Array.isArray(preview.groups) || !preview.groups.length) throw new Error("请先生成整改预览");
+    const groups = preview.groups.map((g) => ({ name: g.signer, finding_ids: (g.findings || []).map((f) => f.id) }));
+    if (onlyIdx !== undefined && onlyIdx !== null) {
+      const only = groups[onlyIdx];
+      if (!only) throw new Error("责任人分组不存在，请重新生成预览");
+      return [only];
+    }
+    return groups;
+  }
+  async function rcExport(mode, onlyIdx) {
+    const groups = rcExportGroups(onlyIdx);
+    showBusy(mode === "zip" ? "正在生成各责任人整改通知单 PDF 并打包…" : "正在生成整改通知单 PDF…");
+    let name = "";
+    try {
+      name = await downloadBinary("/api/rectification/pdf", { mode, groups }, mode === "zip" ? "整改通知单.zip" : "整改通知单.pdf");
+    } finally {
+      hideBusy();
+    }
+    toast(`已导出：${name}`);
+  }
+
   // ------------------------------------------------------------------ 事件
   mainEl.addEventListener("click", async (e) => {
     const el = e.target.closest("[data-action]");
@@ -2495,6 +2776,19 @@
       else if (action === "go-skills") navigate("#/skills");
       else if (action === "go-kb") navigate("#/kb");
       else if (action === "go-llm") navigate("#/llm");
+      else if (action === "rc-case-all") {
+        const statuses = rcSelectedStatuses();
+        state.rcCaseIds = (state.rcCases || []).filter((c) => rcCaseCount(c, statuses) > 0).map((c) => Number(c.id));
+        state.rcPreview = null;
+        renderRectification();
+      } else if (action === "rc-case-none") {
+        state.rcCaseIds = [];
+        state.rcPreview = null;
+        renderRectification();
+      } else if (action === "rc-preview") await rcGeneratePreview();
+      else if (action === "rc-export-all") await rcExport("zip");
+      else if (action === "rc-export-combined") await rcExport("combined");
+      else if (action === "rc-export-one") await rcExport("pdf", parseInt(el.dataset.idx, 10));
       else if (action === "audit-case") await runCaseAudit();
       else if (action === "audit-doc") { e.stopPropagation(); await runCaseAudit(id); }
       else if (action === "audit-current-doc") {
@@ -2616,6 +2910,29 @@
       state.skillsDocType = el.value || "";
       await loadSkills();
       renderSkills();
+    } else if (el.dataset.change === "rc-case") {
+      const cid = parseInt(el.dataset.id, 10);
+      if (cid) {
+        const set = new Set((state.rcCaseIds || []).map((x) => Number(x)));
+        if (el.checked) set.add(cid); else set.delete(cid);
+        state.rcCaseIds = Array.from(set);
+        state.rcPreview = null;
+        renderRectification();
+      }
+    } else if (el.dataset.change === "rc-status") {
+      const st = el.dataset.status;
+      if (st && st in state.rcStatuses) {
+        state.rcStatuses[st] = !!el.checked;
+        state.rcPreview = null;
+        renderRectification();
+      }
+    } else if (el.dataset.change === "rc-search") {
+      state.rcKeyword = String(el.value || "").trim();
+      renderRectification();
+    } else if (el.dataset.change === "rc-rename") {
+      rcHandleRename(parseInt(el.dataset.idx, 10), el.value);
+    } else if (el.dataset.change === "rc-merge") {
+      rcHandleMerge(parseInt(el.dataset.idx, 10), el.value);
     }
   });
 

@@ -1,0 +1,1113 @@
+"""整改文档：OCR 识别文书签名责任人，将已处理问题按责任人分组并导出可打印 PDF/ZIP。
+
+实现要点：
+- 以文书签名人为责任人：表格每行最右侧签名列（如 待产记录“签名”、产程/催产记录“检查者”、危重单“签字”）
+  与页面底部签名（如 出生记录“记录者签名”、分娩记录“接生者”等）均通过 OCR 识别；
+- 同一份 PDF 只包含一个责任人，每页页眉固定显示该责任人，避免一页出现两个责任人无法分发；
+- 签名识别结果按文书+页码缓存于数据目录 working/signatures/，原始 PDF 变更后自动失效；
+- 已处理问题默认只纳入“已确认问题（accepted）”，可选纳入待确认问题，已忽略误报默认不纳入。
+"""
+
+from __future__ import annotations
+
+import html
+import io
+import json
+import re
+import threading
+import zipfile
+from collections import Counter, defaultdict
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+from .config import V8Paths
+from .pdf import fangsong_font_path
+from .store import DOC_TYPE_NAMES, V8Store
+from .util import now_iso
+
+UNKNOWN_SIGNER = "未识别签名"
+ALLOWED_STATUSES = ("accepted", "pending", "dismissed")
+DEFAULT_STATUSES = ("accepted",)
+SIGNATURE_CACHE_VERSION = 1
+OCR_DPI = 250
+
+_NAME_RE = re.compile(r"^[\u4e00-\u9fff·]{2,6}$")
+_LABEL_TEXTS = {
+    "签名", "签字", "检查者", "检查", "记录者", "医师", "助产士", "护士", "日期", "时间", "备注", "姓名",
+    "出生时间", "操作者", "清点者", "核对者", "执行者", "录入者",
+}
+_ROW_HEADER_TEXTS = ("签名", "签字", "检查者", "检查者签名", "执行者签名", "护士签名", "核对者", "操作者", "记录者", "录入者", "签名/日期")
+_TABLE_HEADER_WORDS = ("日期", "时间", "备注", "签名", "项目", "内容", "单位", "宫缩", "胎心", "胎动", "血压", "体温", "脉搏", "呼吸", "入量", "出量", "尿量", "姓名", "床号", "性别", "年龄")
+_BOTTOM_ROLE_PRIORITY = {"记录者签名": 0, "接生者": 1, "操作者/清点者": 2, "助产士": 3, "医师": 4, "巡回者": 5, "督导者": 6, "清宫者": 7}
+
+_OCR_LOCK = threading.Lock()
+_OCR_ENGINE: Any = None
+_OCR_INIT_FAILED = False
+_SIGNATURE_CACHE_LOCK = threading.Lock()
+_FONT_LOCK = threading.Lock()
+_PDF_FONT_NAME: str | None = None
+
+
+# ------------------------------------------------------------------ 工具
+
+def _norm_text(value: Any) -> str:
+    return re.sub(r"[\s，。；：、（）()\[\],.;:!?！？\"'“”‘’|｜]", "", str(value or ""))
+
+
+def _clean_ocr_text(value: Any) -> str:
+    return re.sub(r"\s+", "", str(value or "")).strip("：:，,。.、")
+
+
+_LABEL_TEXTS.update({"接生者", "巡回者", "清宫者", "督导者", "产士", "核查时间"})
+
+
+def _is_name_text(value: str) -> bool:
+    text = _clean_ocr_text(value)
+    if text in _LABEL_TEXTS or not _NAME_RE.match(text):
+        return False
+    if any(k in text for k in ("签名", "签字", "医师", "助产士", "产士", "检查者", "记录者", "接生者", "巡回者", "清宫者", "督导者", "操作者", "清点者", "核查时间", "护士")):
+        return False
+    if text.endswith("士") or len(text) > 4:
+        return False
+    return True
+
+
+def _strip_evidence_citations(value: str) -> str:
+    text = str(value or "").strip()
+    text = re.sub(r"^\[\s*\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}[^\]]*\]\s*", "", text)
+    text = re.sub(r"^[\[【]\s*[A-Za-z0-9_#]+\s*(?:P\s*\d+)?\s*[\]】]\s*", "", text)
+    text = re.sub(r"^[^|；;\n：:]{1,60}?\s*(?:P\s*\d+|第\s*\d+\s*页)\s*[：:]\s*", "", text)
+    return text.strip()
+
+
+def _contains_standalone(haystack: str, token: str) -> bool:
+    if not haystack or not token or token not in haystack:
+        return False
+    if not re.fullmatch(r"[0-9./-]+", token):
+        return True
+    start = 0
+    while True:
+        pos = haystack.find(token, start)
+        if pos < 0:
+            return False
+        before = haystack[pos - 1] if pos > 0 else ""
+        after = haystack[pos + len(token)] if pos + len(token) < len(haystack) else ""
+        if not before.isdigit() and not after.isdigit():
+            return True
+        start = pos + 1
+
+
+def _document_pdf_path(paths: V8Paths, doc: dict[str, Any]) -> Path | None:
+    raw = str(doc.get("stored_path") or "").strip()
+    if not raw:
+        return None
+    path = Path(raw)
+    if not path.is_absolute():
+        path = paths.data_dir / path
+    if not path.is_file():
+        return None
+    return path
+
+
+def _safe_component(value: str, fallback: str = "整改通知单") -> str:
+    text = re.sub(r'[\\/:*?"<>|\r\n]+', "_", str(value or "").strip()).strip(" .")
+    return text[:60] or fallback
+
+
+# ------------------------------------------------------------------ OCR 引擎与签名区域
+
+def ocr_available() -> bool:
+    try:
+        import rapidocr  # noqa: F401
+    except Exception:  # noqa: BLE001
+        return False
+    return True
+
+
+def _get_ocr_engine() -> Any:
+    global _OCR_ENGINE, _OCR_INIT_FAILED
+    if _OCR_ENGINE is not None:
+        return _OCR_ENGINE
+    if _OCR_INIT_FAILED:
+        return None
+    try:
+        from rapidocr import RapidOCR
+
+        _OCR_ENGINE = RapidOCR()
+    except Exception:  # noqa: BLE001
+        _OCR_INIT_FAILED = True
+        return None
+    return _OCR_ENGINE
+
+
+def _render_page_image(pdf_path: Path, page_index: int, dpi: int = OCR_DPI) -> tuple[Any, float, float]:
+    import pymupdf
+    from PIL import Image
+
+    doc = pymupdf.open(str(pdf_path))
+    try:
+        if not (1 <= page_index <= len(doc)):
+            raise ValueError(f"页码超出范围：{page_index}（共 {len(doc)} 页）")
+        page = doc[page_index - 1]
+        pix = page.get_pixmap(dpi=dpi)
+        image = Image.frombytes("RGB", [pix.width, pix.height], pix.samples)
+        return image, float(page.rect.width), float(page.rect.height)
+    finally:
+        doc.close()
+
+
+def _ocr_image_lines(engine: Any, image: Any) -> list[dict[str, Any]]:
+    """OCR 图片中的文字行：先检测框，再裁紧放大做单行识别，提升手写签名识别率。"""
+    from PIL import Image, ImageOps
+
+    # RapidOCR 的 use_det/use_cls/use_rec 参数会在实例上保持为上次调用值，每次都必须显式传入
+    res = engine(image, use_det=True, use_cls=True, use_rec=True)
+    txts = getattr(res, "txts", None) or ()
+    boxes = getattr(res, "boxes", None)
+    scores = getattr(res, "scores", None) or ()
+    if not txts:
+        return []
+    if boxes is None:
+        return [
+            {
+                "text": _clean_ocr_text(text),
+                "score": float(scores[i]) if i < len(scores) else 0.0,
+                "bbox": [0.0, 0.0, float(image.width), float(image.height)],
+            }
+            for i, text in enumerate(txts)
+            if _clean_ocr_text(text)
+        ]
+    out: list[dict[str, Any]] = []
+    for i, text in enumerate(txts):
+        box = boxes[i]
+        xs = [float(p[0]) for p in box]
+        ys = [float(p[1]) for p in box]
+        x0, y0 = max(0, int(min(xs)) - 4), max(0, int(min(ys)) - 3)
+        x1, y1 = min(image.width, int(max(xs)) + 4), min(image.height, int(max(ys)) + 3)
+        final_text = _clean_ocr_text(text)
+        score = float(scores[i]) if i < len(scores) else 0.0
+        if x1 > x0 and y1 > y0:
+            crop = image.crop((x0, y0, x1, y1))
+            crop2 = ImageOps.autocontrast(
+                ImageOps.grayscale(crop.resize((crop.width * 2, crop.height * 2), Image.Resampling.LANCZOS)),
+                cutoff=1,
+            ).convert("RGB")
+            try:
+                res2 = engine(crop2, use_det=False, use_cls=False, use_rec=True)
+                txts2 = getattr(res2, "txts", None) or ()
+                scores2 = getattr(res2, "scores", None) or ()
+                if txts2:
+                    cleaned = _clean_ocr_text(txts2[0])
+                    if cleaned:
+                        final_text = cleaned
+                        score = float(scores2[0]) if scores2 else score
+            except Exception:  # noqa: BLE001
+                pass
+        out.append({"text": final_text, "score": score, "bbox": [float(x0), float(y0), float(x1), float(y1)]})
+    return out
+
+
+def _dedupe_words(words: list[Any]) -> list[Any]:
+    out: list[Any] = []
+    for word in sorted(words, key=lambda w: (w[1], w[0])):
+        if any(abs(word[0] - item[0]) < 8 and abs(word[1] - item[1]) < 6 for item in out):
+            continue
+        out.append(word)
+    return out
+
+
+def _dedupe_signers(signers: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    out: list[dict[str, Any]] = []
+    for signer in sorted(signers, key=lambda item: (-item["score"], item["bbox"][1], item["bbox"][0])):
+        box = signer["bbox"]
+        cy = (box[1] + box[3]) / 2
+        duplicate = False
+        for existing in out:
+            ebox = existing["bbox"]
+            ecy = (ebox[1] + ebox[3]) / 2
+            if abs(cy - ecy) <= 8 and min(box[2], ebox[2]) > max(box[0], ebox[0]):
+                duplicate = True
+                break
+        if not duplicate:
+            out.append(signer)
+    out.sort(key=lambda item: ((item["bbox"][1] + item["bbox"][3]) / 2, item["bbox"][0]))
+    return out
+
+
+def _ocr_region_names(engine: Any, image: Any, scale: float, box_pt: tuple[float, float, float, float]) -> list[dict[str, Any]]:
+    """对 PDF 坐标区域做 OCR，返回识别出的姓名字段（PDF 坐标 bbox）。"""
+    if image is None or scale <= 0:
+        return []
+    x0, y0, x1, y1 = box_pt
+    px0 = max(0, int(x0 * scale))
+    py0 = max(0, int(y0 * scale))
+    px1 = min(image.width, int(x1 * scale))
+    py1 = min(image.height, int(y1 * scale))
+    if px1 - px0 < 8 or py1 - py0 < 6:
+        return []
+    crop = image.crop((px0, py0, px1, py1))
+    out: list[dict[str, Any]] = []
+    for line in _ocr_image_lines(engine, crop):
+        name = line["text"]
+        if not _is_name_text(name) or line["score"] < 0.35:
+            continue
+        bx0, by0, bx1, by1 = line["bbox"]
+        out.append(
+            {
+                "name": name,
+                "score": round(float(line["score"]), 3),
+                "bbox": [
+                    round((px0 + bx0) / scale, 2),
+                    round((py0 + by0) / scale, 2),
+                    round((px0 + bx1) / scale, 2),
+                    round((py0 + by1) / scale, 2),
+                ],
+            }
+        )
+    return out
+
+
+def _bottom_role_for_text(text: str) -> str | None:
+    if "记录者签名" in text:
+        return "记录者签名"
+    if "操作者" in text and "清点者" in text:
+        return "操作者/清点者"
+    for role in ("接生者", "巡回者", "清宫者", "督导者"):
+        if role in text:
+            return role
+    if text in ("助产士",):
+        return "助产士"
+    if text in ("医师",):
+        return "医师"
+    return None
+
+
+def _extract_bottom_signers(
+    engine: Any,
+    image: Any,
+    scale: float,
+    words: list[Any],
+    page_width: float,
+    page_height: float,
+) -> list[dict[str, Any]]:
+    """对页面底部签名区域整体 OCR，再按空间位置把姓名归属到最近的底部签名标签。"""
+    labels: list[tuple[float, float, float, float, str]] = []
+    seen_label: set[tuple[str, float, float]] = set()
+    for word in words:
+        text = re.sub(r"\s+", "", str(word[4] or ""))
+        role = _bottom_role_for_text(text)
+        if not role:
+            continue
+        x0, y0, x1, y1 = float(word[0]), float(word[1]), float(word[2]), float(word[3])
+        if role in ("医师", "助产士") and y0 < page_height * 0.72:
+            continue
+        if role not in ("医师", "助产士") and y0 < page_height * 0.45:
+            continue
+        key = (role, round(x0, 1), round(y0, 1))
+        if key in seen_label:
+            continue
+        seen_label.add(key)
+        labels.append((x0, y0, x1, y1, role))
+    if not labels or image is None:
+        return []
+    band_x0 = max(0.0, min(item[0] for item in labels) - 10.0)
+    band_y0 = max(0.0, min(item[1] for item in labels) - 20.0)
+    band_x1 = page_width - 4.0
+    band_y1 = min(page_height - 4.0, max(item[3] for item in labels) + 48.0)
+    if band_x1 - band_x0 < 20 or band_y1 - band_y0 < 12:
+        return []
+    items = _ocr_region_names(engine, image, scale, (band_x0, band_y0, band_x1, band_y1))
+    signers: list[dict[str, Any]] = []
+    for item in items:
+        bx0, by0, bx1, by1 = item["bbox"]
+        name = item["name"]
+        if len(name) == 5:
+            # 双签字常见的两个 2/3 字姓名被检测成一行，如“黄蓉崔志星”
+            mid_x = bx0 + (bx1 - bx0) * 0.4
+            parts = [
+                {**item, "name": name[:2], "bbox": [bx0, by0, mid_x, by1]},
+                {**item, "name": name[2:], "bbox": [mid_x, by0, bx1, by1]},
+            ]
+        else:
+            parts = [item]
+        for part in parts:
+            px0, py0, px1, py1 = part["bbox"]
+            pcx, pcy = (px0 + px1) / 2, (py0 + py1) / 2
+            best_role = None
+            best_score = 1e9
+            for lx0, ly0, lx1, ly1, role in labels:
+                lcy = (ly0 + ly1) / 2
+                if role == "操作者/清点者" and py0 >= ly1 - 8:
+                    # 标签下方（如“操作者/清点者双签字”下方的两个签名）
+                    hdist = 0.0
+                    if px1 < lx0:
+                        hdist = lx0 - px1
+                    elif px0 > lx1:
+                        hdist = px0 - lx1
+                    score = (py0 - ly1) + hdist * 0.8 + abs(pcx - (lx0 + lx1) / 2) * 0.15
+                elif lx1 - 12 <= px0 and abs(pcy - lcy) <= 20:
+                    # 标签右侧同一行（如 记录者签名、接生者、医师、助产士）
+                    score = max(0.0, px0 - lx1) + abs(pcy - lcy) * 2.5
+                else:
+                    continue
+                if score < best_score:
+                    best_score = score
+                    best_role = role
+            if best_role and best_score <= 120:
+                signers.append({**part, "role": best_role, "source": "bottom"})
+    return _dedupe_signers(signers)
+
+
+def _extract_page_signers(pdf_path: Path, page_index: int, engine: Any) -> dict[str, Any]:
+    import pymupdf
+
+    doc = pymupdf.open(str(pdf_path))
+    try:
+        if not (1 <= page_index <= len(doc)):
+            return {"row_signers": [], "bottom_signers": []}
+        page = doc[page_index - 1]
+        words = page.get_text("words")
+        page_width, page_height = float(page.rect.width), float(page.rect.height)
+    finally:
+        doc.close()
+    row_headers: list[Any] = []
+    for word in words:
+        text = re.sub(r"\s+", "", str(word[4] or ""))
+        if text not in _ROW_HEADER_TEXTS:
+            continue
+        if float(word[0]) < page_width * 0.5 or float(word[1]) > page_height * 0.88:
+            continue
+        y_center = (float(word[1]) + float(word[3])) / 2
+        peers = [
+            other
+            for other in words
+            if re.sub(r"\s+", "", str(other[4] or ""))
+            and abs((float(other[1]) + float(other[3])) / 2 - y_center) < 9
+            and float(other[0]) < float(word[0]) - 5
+        ]
+        if peers:
+            row_headers.append(word)
+    row_headers = _dedupe_words(row_headers)
+
+    row_signers: list[dict[str, Any]] = []
+    image = None
+    scale = 1.0
+    if row_headers:
+        image, _pw, _ph = _render_page_image(pdf_path, page_index)
+        scale = image.width / max(page_width, 1.0)
+        for header in row_headers:
+            crop_x0 = max(0.0, float(header[0]) - 15.0)
+            crop_x1 = min(page_width, float(header[2]) + 25.0)
+            crop_y0 = min(page_height, float(header[3]) + 1.0)
+            crop_y1 = max(crop_y0 + 1.0, page_height - 18.0)
+            px0, py0 = int(crop_x0 * scale), int(crop_y0 * scale)
+            px1, py1 = min(image.width, int(crop_x1 * scale)), min(image.height, int(crop_y1 * scale))
+            if px1 - px0 < 8 or py1 - py0 < 8:
+                continue
+            strip = image.crop((px0, py0, px1, py1))
+            for line in _ocr_image_lines(engine, strip):
+                name = line["text"]
+                if not _is_name_text(name) or line["score"] < 0.35:
+                    continue
+                bx0, by0, bx1, by1 = line["bbox"]
+                abs_x0, abs_x1 = (px0 + bx0) / scale, (px0 + bx1) / scale
+                abs_center_x = (abs_x0 + abs_x1) / 2
+                # 只接受落在签名列范围内的文字，排除裁剪带到的相邻列文字
+                if not (float(header[0]) - 12.0 <= abs_center_x <= float(header[2]) + 32.0):
+                    continue
+                row_signers.append(
+                    {
+                        "name": name,
+                        "score": round(float(line["score"]), 3),
+                        "bbox": [
+                            round(abs_x0, 2),
+                            round((py0 + by0) / scale, 2),
+                            round(abs_x1, 2),
+                            round((py0 + by1) / scale, 2),
+                        ],
+                        "role": "row",
+                        "source": "row",
+                    }
+                )
+        row_signers = _dedupe_signers(row_signers)
+    if image is None:
+        image, _pw, _ph = _render_page_image(pdf_path, page_index)
+        scale = image.width / max(page_width, 1.0)
+    bottom_signers = _extract_bottom_signers(engine, image, scale, words, page_width, page_height)
+    return {"row_signers": row_signers, "bottom_signers": bottom_signers, "page_width": page_width, "page_height": page_height}
+
+
+def _signature_cache_file(paths: V8Paths, document_id: int) -> Path:
+    return paths.working_dir / "signatures" / f"doc_{document_id}.json"
+
+
+def _load_signature_cache(paths: V8Paths, document_id: int, pdf_path: Path) -> dict[str, Any]:
+    stat = pdf_path.stat()
+    path = _signature_cache_file(paths, document_id)
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if (
+            isinstance(data, dict)
+            and data.get("version") == SIGNATURE_CACHE_VERSION
+            and int(data.get("source_mtime_ns") or 0) == stat.st_mtime_ns
+            and int(data.get("source_size") or 0) == stat.st_size
+        ):
+            data.setdefault("pages", {})
+            return data
+    except (OSError, ValueError, TypeError):
+        pass
+    return {
+        "version": SIGNATURE_CACHE_VERSION,
+        "document_id": document_id,
+        "source_mtime_ns": stat.st_mtime_ns,
+        "source_size": stat.st_size,
+        "pages": {},
+    }
+
+
+def _save_signature_cache(paths: V8Paths, document_id: int, data: dict[str, Any]) -> None:
+    path = _signature_cache_file(paths, document_id)
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_suffix(f".{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
+        tmp.replace(path)
+    except OSError:
+        pass
+
+
+def get_page_signers(
+    paths: V8Paths,
+    store: V8Store,
+    document_id: int,
+    page_index: int,
+    *,
+    refresh: bool = False,
+    memory: dict[tuple[int, int], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """获取文书指定页的签名责任人（行签名列 + 底部签名），带磁盘缓存与单次请求内存缓存。"""
+    page_index = max(1, int(page_index or 1))
+    key = (int(document_id), page_index)
+    if memory is not None and key in memory and not refresh:
+        return memory[key]
+    doc = store.get_document(int(document_id))
+    if doc is None:
+        result = {"row_signers": [], "bottom_signers": [], "ocr_error": "文书不存在"}
+        if memory is not None:
+            memory[key] = result
+        return result
+    pdf_path = _document_pdf_path(paths, doc)
+    if pdf_path is None:
+        result = {"row_signers": [], "bottom_signers": [], "ocr_error": "原始 PDF 不存在"}
+        if memory is not None:
+            memory[key] = result
+        return result
+    page_key = str(page_index)
+    with _SIGNATURE_CACHE_LOCK:
+        cache = _load_signature_cache(paths, int(document_id), pdf_path)
+        if not refresh and page_key in cache.get("pages", {}):
+            result = cache["pages"][page_key]
+            if "page_height" not in result or "page_width" not in result:
+                try:
+                    _img, pw, ph = _render_page_image(pdf_path, page_index)
+                    result["page_width"], result["page_height"] = pw, ph
+                except Exception:  # noqa: BLE001
+                    result["page_width"], result["page_height"] = 0.0, 0.0
+            if memory is not None:
+                memory[key] = result
+            return result
+        engine = _get_ocr_engine()
+        if engine is None:
+            result = {"row_signers": [], "bottom_signers": [], "ocr_error": "未安装或无法初始化 RapidOCR"}
+        else:
+            try:
+                with _OCR_LOCK:
+                    result = _extract_page_signers(pdf_path, page_index, engine)
+            except Exception as exc:  # noqa: BLE001
+                result = {"row_signers": [], "bottom_signers": [], "ocr_error": f"签名 OCR 失败：{type(exc).__name__}: {exc}"}
+        cache.setdefault("pages", {})[page_key] = result
+        _save_signature_cache(paths, int(document_id), cache)
+    if memory is not None:
+        memory[key] = result
+    return result
+
+
+# ------------------------------------------------------------------ 证据命中与签名匹配
+
+def _row_group_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for item in items:
+        box = item.get("bbox")
+        if not box or len(box) != 4:
+            continue
+        mid = (float(box[1]) + float(box[3])) / 2
+        height = max(float(box[3]) - float(box[1]), 0.004)
+        row = next((r for r in rows if abs(r["mid"] - mid) <= max(height, r["h"]) * 1.2), None)
+        if row is None:
+            row = {"mid": mid, "h": height, "items": []}
+            rows.append(row)
+        row["items"].append(item)
+        row["h"] = max(row["h"], height)
+    return rows
+
+
+def _header_only_tokens(tokens: list[str], core: str) -> bool:
+    if not tokens or re.search(r"\d", core):
+        return False
+    has_label = any(any(word == tk or word in tk for word in _TABLE_HEADER_WORDS) for tk in tokens)
+    return has_label and all(len(tk) <= 14 for tk in tokens)
+
+
+def _finding_hit_blocks(blocks: list[dict[str, Any]], finding: dict[str, Any]) -> list[dict[str, Any]]:
+    """按问题证据匹配页面文字块，返回命中块（用于把问题定位到具体表格行）。"""
+    out: list[dict[str, Any]] = []
+    if not blocks:
+        return out
+    raw = str(finding.get("evidence") or "").strip()
+    if not raw:
+        return out
+    indexed: list[tuple[int, dict[str, Any], str, list[float]]] = []
+    for idx, block in enumerate(blocks):
+        text = str(block.get("text") or "")
+        bbox = block.get("bbox")
+        if not text or not isinstance(bbox, list) or len(bbox) != 4:
+            continue
+        try:
+            box = [float(v) for v in bbox]
+        except (TypeError, ValueError):
+            continue
+        indexed.append((idx, block, _norm_text(text), box))
+    if not indexed:
+        return out
+    counts = Counter(norm for _idx, _block, norm, _box in indexed if norm)
+
+    def add_indices(indices: list[int]) -> None:
+        found = {idx for idx in indices}
+        for idx, block, _norm, _box in indexed:
+            if idx in found:
+                out.append(block)
+
+    for raw_seg in re.split(r"[；;\n]+", raw):
+        core = _strip_evidence_citations(raw_seg)
+        if not core:
+            continue
+        if "|" in core or "｜" in core:
+            tokens = [tk for tk in (_norm_text(part) for part in re.split(r"[|｜]", core)) if len(tk) >= 2]
+            if len(tokens) >= 2:
+                if _header_only_tokens(tokens, core):
+                    continue
+                matched_items: list[dict[str, Any]] = []
+                for idx, block, norm, box in indexed:
+                    if any(norm == tk or (len(tk) >= 4 and (tk in norm or norm in tk)) for tk in tokens):
+                        matched_items.append({"idx": idx, "norm": norm, "bbox": box, "block": block})
+                best_items: list[dict[str, Any]] = []
+                for row in _row_group_items(matched_items):
+                    if len(row["items"]) > len(best_items):
+                        best_items = row["items"]
+                if len(best_items) >= min(2, len(tokens)):
+                    add_indices([it["idx"] for it in best_items])
+                    continue
+        quote = _norm_text(core)
+        if not quote:
+            continue
+        min_len = max(2, min(4, len(quote) * 0.15))
+        matched: list[dict[str, Any]] = []
+        for idx, block, norm, box in indexed:
+            if len(norm) < min_len:
+                continue
+            if norm in quote or quote in norm or _contains_standalone(quote, norm):
+                matched.append({"idx": idx, "norm": norm, "bbox": box, "block": block})
+        if not matched:
+            continue
+        rows = _row_group_items(matched)
+        keep = [row for row in rows if any(counts.get(it["norm"]) == 1 for it in row["items"])]
+        if not keep:
+            keep = [max(rows, key=lambda row: sum(len(it["norm"]) for it in row["items"]))]
+        add_indices([it["idx"] for row in keep for it in row["items"]])
+    return out
+
+
+def _primary_bottom_signer(bottom_signers: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not bottom_signers:
+        return None
+    ordered = sorted(
+        bottom_signers,
+        key=lambda s: (
+            _BOTTOM_ROLE_PRIORITY.get(str(s.get("role") or ""), 99),
+            float(s["bbox"][1]) if s.get("bbox") else 0.0,
+            float(s["bbox"][0]) if s.get("bbox") else 0.0,
+        ),
+    )
+    return ordered[0]
+
+
+def _signer_from_row_hits(row_signers: list[dict[str, Any]], hit_blocks: list[dict[str, Any]]) -> dict[str, Any] | None:
+    if not row_signers:
+        return None
+    ordered = sorted(row_signers, key=lambda s: (float(s["bbox"][1]) + float(s["bbox"][3])) / 2)
+    hit_rows = _row_group_items([{"bbox": b.get("bbox"), "block": b} for b in hit_blocks if isinstance(b.get("bbox"), list) and len(b["bbox"]) == 4])
+    if not hit_rows:
+        counts = Counter(str(s.get("name") or "") for s in ordered)
+        top = counts.most_common(1)[0][0]
+        for signer in reversed(ordered):
+            if signer.get("name") == top:
+                return signer
+        return ordered[-1]
+    votes: Counter[str] = Counter()
+    chosen_by_name: dict[str, dict[str, Any]] = {}
+    for row in sorted(hit_rows, key=lambda r: r["mid"]):
+        y = float(row["mid"])
+        candidates = [s for s in ordered if (float(s["bbox"][1]) + float(s["bbox"][3])) / 2 <= y + 8.0]
+        chosen = candidates[-1] if candidates else ordered[0]
+        name = str(chosen.get("name") or "")
+        votes[name] += 1
+        chosen_by_name.setdefault(name, chosen)
+    if not votes:
+        return ordered[0]
+    top_name = votes.most_common(1)[0][0]
+    return chosen_by_name.get(top_name) or ordered[0]
+
+
+def resolve_finding_signer(
+    paths: V8Paths,
+    store: V8Store,
+    finding: dict[str, Any],
+    *,
+    page_memory: dict[tuple[int, int], dict[str, Any]] | None = None,
+) -> dict[str, Any]:
+    """识别一个问题对应的责任人签名。返回 name/score/source/role/confidence 等。"""
+    document_id = finding.get("document_id")
+    if not document_id:
+        related: list[dict[str, Any]] = []
+        try:
+            related = json.loads(str(finding.get("related_docs_json") or "[]"))
+        except ValueError:
+            related = []
+        for item in related:
+            doc_id = item.get("document_id") if isinstance(item, dict) else None
+            if not doc_id:
+                continue
+            page_no = int(item.get("page") or 1)
+            signers = get_page_signers(paths, store, int(doc_id), page_no, memory=page_memory)
+            bottom = _primary_bottom_signer(signers.get("bottom_signers") or [])
+            if bottom:
+                return {"name": bottom["name"], "score": bottom.get("score", 0.0), "source": "cross_doc_bottom", "role": bottom.get("role") or "bottom"}
+            row = _signer_from_row_hits(signers.get("row_signers") or [], [])
+            if row:
+                return {"name": row["name"], "score": row.get("score", 0.0), "source": "cross_doc_row", "role": row.get("role") or "row"}
+        return {"name": UNKNOWN_SIGNER, "score": 0.0, "source": "unknown", "role": ""}
+
+    doc = store.get_document(int(document_id))
+    if doc is None:
+        return {"name": UNKNOWN_SIGNER, "score": 0.0, "source": "unknown", "role": ""}
+    page_index = max(1, int(finding.get("page_index") or 1))
+    page_signers = get_page_signers(paths, store, int(document_id), page_index, memory=page_memory)
+    row_signers = page_signers.get("row_signers") or []
+    bottom_signers = page_signers.get("bottom_signers") or []
+    if row_signers:
+        page = store.get_page(int(document_id), page_index)
+        blocks = page.get("blocks") if page else []
+        hit_blocks = _finding_hit_blocks(blocks or [], finding)
+        # 数据库中的 blocks.bbox 是 0~1 归一化坐标，签名 bbox 是 PDF 点坐标，统一换算后再按行匹配
+        page_width = float(page_signers.get("page_width") or 0.0)
+        page_height = float(page_signers.get("page_height") or 0.0)
+        if hit_blocks and page_width > 0 and page_height > 0:
+            converted: list[dict[str, Any]] = []
+            for block in hit_blocks:
+                box = block.get("bbox")
+                if isinstance(box, list) and len(box) == 4:
+                    try:
+                        nums = [float(v) for v in box]
+                    except (TypeError, ValueError):
+                        nums = []
+                    if len(nums) == 4 and max(abs(v) for v in nums) <= 1.5:
+                        box = [nums[0] * page_width, nums[1] * page_height, nums[2] * page_width, nums[3] * page_height]
+                converted.append({**block, "bbox": box})
+            hit_blocks = converted
+        row = _signer_from_row_hits(row_signers, hit_blocks)
+        if hit_blocks and row:
+            return {"name": row["name"], "score": row.get("score", 0.0), "source": "row", "role": "row"}
+        bottom = _primary_bottom_signer(bottom_signers)
+        if bottom:
+            return {"name": bottom["name"], "score": bottom.get("score", 0.0), "source": "bottom_fallback", "role": bottom.get("role") or "bottom"}
+        if row:
+            return {"name": row["name"], "score": row.get("score", 0.0), "source": "row_fallback", "role": "row"}
+    bottom = _primary_bottom_signer(bottom_signers)
+    if bottom:
+        return {"name": bottom["name"], "score": bottom.get("score", 0.0), "source": "bottom", "role": bottom.get("role") or "bottom"}
+    return {"name": UNKNOWN_SIGNER, "score": 0.0, "source": "unknown", "role": ""}
+
+
+# ------------------------------------------------------------------ 预览与归组
+
+def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str, Any] | None = None) -> dict[str, Any]:
+    case_id = int(finding.get("case_id") or 0)
+    case = store.get_case(case_id) if case_id else None
+    doc_id = finding.get("document_id")
+    doc = store.get_document(int(doc_id)) if doc_id else None
+    doc_type = str((doc or {}).get("doc_type") or "")
+    dto: dict[str, Any] = {
+        "id": int(finding["id"]),
+        "case_id": case_id,
+        "case_code": str((case or {}).get("case_code") or ""),
+        "patient_name": str((case or {}).get("patient_name") or ""),
+        "inpatient_no": str((case or {}).get("inpatient_no") or ""),
+        "department": str((case or {}).get("department") or ""),
+        "bed_no": str((case or {}).get("bed_no") or ""),
+        "admission_date": str((case or {}).get("admission_date") or ""),
+        "document_id": int(doc_id) if doc_id else None,
+        "document_title": str(finding.get("document_title") or (doc or {}).get("title") or ""),
+        "doc_type": doc_type,
+        "doc_type_name": DOC_TYPE_NAMES.get(doc_type, doc_type or "跨文书"),
+        "page_index": int(finding.get("page_index") or 1),
+        "severity": str(finding.get("severity") or "低"),
+        "category": str(finding.get("category") or "其他"),
+        "title": str(finding.get("title") or ""),
+        "reason": str(finding.get("reason") or ""),
+        "suggestion": str(finding.get("suggestion") or ""),
+        "evidence": str(finding.get("evidence") or ""),
+        "evidence_verified": bool(finding.get("evidence_verified")),
+        "status": str(finding.get("status") or "pending"),
+    }
+    if signer_info is not None:
+        dto["signer"] = str(signer_info.get("name") or UNKNOWN_SIGNER)
+        dto["signer_score"] = float(signer_info.get("score") or 0.0)
+        dto["signer_source"] = str(signer_info.get("source") or "unknown")
+        dto["signer_role"] = str(signer_info.get("role") or "")
+    return dto
+
+
+def _normalize_statuses(statuses: Any) -> list[str]:
+    if not statuses:
+        return list(DEFAULT_STATUSES)
+    if isinstance(statuses, str):
+        statuses = [statuses]
+    out: list[str] = []
+    for item in statuses:
+        value = str(item or "").strip()
+        if value in ALLOWED_STATUSES and value not in out:
+            out.append(value)
+    return out or list(DEFAULT_STATUSES)
+
+
+def build_rectification_preview(
+    paths: V8Paths,
+    store: V8Store,
+    case_ids: Any,
+    statuses: Any = None,
+) -> dict[str, Any]:
+    """按选择的病例与问题状态生成按责任人分组的预览数据。"""
+    ids: list[int] = []
+    for raw in case_ids or []:
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            continue
+        if value > 0 and value not in ids:
+            ids.append(value)
+    if not ids:
+        raise ValueError("请选择至少一个病例")
+    selected_statuses = _normalize_statuses(statuses)
+    page_memory: dict[tuple[int, int], dict[str, Any]] = {}
+    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+    source_counter: Counter[str] = Counter()
+    ocr_errors: set[str] = set()
+    for case_id in ids:
+        for finding in store.list_findings(case_id):
+            if str(finding.get("status") or "pending") not in selected_statuses:
+                continue
+            signer_info = resolve_finding_signer(paths, store, finding, page_memory=page_memory)
+            signer_name = str(signer_info.get("name") or UNKNOWN_SIGNER).strip() or UNKNOWN_SIGNER
+            dto = _finding_dto(store, finding, {**signer_info, "name": signer_name})
+            groups[signer_name].append(dto)
+            source_counter[str(signer_info.get("source") or "unknown")] += 1
+            if signer_name == UNKNOWN_SIGNER:
+                doc_id = finding.get("document_id")
+                if doc_id:
+                    page = get_page_signers(paths, store, int(doc_id), int(finding.get("page_index") or 1), memory=page_memory)
+                    if page.get("ocr_error"):
+                        ocr_errors.add(str(page["ocr_error"]))
+    severity_rank = {"高": 0, "中": 1, "低": 2}
+    group_items: list[dict[str, Any]] = []
+    for signer_name, findings in groups.items():
+        findings.sort(key=lambda f: (severity_rank.get(f["severity"], 9), f["case_id"], f["document_id"] or 0, f["page_index"], f["id"]))
+        cases = {f["case_id"] for f in findings}
+        scores = [float(f.get("signer_score") or 0.0) for f in findings if f.get("signer_source") not in ("unknown", "row_fallback", "bottom_fallback")]
+        group_items.append(
+            {
+                "signer": signer_name,
+                "unknown": signer_name == UNKNOWN_SIGNER,
+                "finding_count": len(findings),
+                "case_count": len(cases),
+                "confidence": round(sum(scores) / len(scores), 3) if scores else 0.0,
+                "sources": sorted({str(f.get("signer_source") or "unknown") for f in findings}),
+                "findings": findings,
+            }
+        )
+    group_items.sort(key=lambda g: (g["unknown"], -g["finding_count"], g["signer"]))
+    total_findings = sum(g["finding_count"] for g in group_items)
+    warnings: list[str] = []
+    if ocr_errors:
+        warnings.append(f"签名 OCR 异常：{sorted(ocr_errors)[0]}")
+    elif not ocr_available():
+        warnings.append("当前环境未安装 RapidOCR，无法识别签名，问题已归入“未识别签名”，请手动修改责任人姓名。")
+    if any(g["unknown"] for g in group_items):
+        warnings.append("部分文书未识别到责任人签名（如电子体温单无签名栏或 OCR 未识别），已归入“未识别签名”，导出前可修改责任人姓名。")
+    return {
+        "ok": True,
+        "generated_at": now_iso(),
+        "selected_case_ids": ids,
+        "statuses": selected_statuses,
+        "summary": {
+            "case_count": len({f["case_id"] for g in group_items for f in g["findings"]}),
+            "finding_count": total_findings,
+            "group_count": len(group_items),
+            "unknown_findings": sum(g["finding_count"] for g in group_items if g["unknown"]),
+            "ocr_available": ocr_available(),
+        },
+        "warnings": warnings,
+        "groups": group_items,
+    }
+
+
+# ------------------------------------------------------------------ PDF / ZIP 导出
+
+def _register_font() -> str:
+    global _PDF_FONT_NAME
+    if _PDF_FONT_NAME:
+        return _PDF_FONT_NAME
+    with _FONT_LOCK:
+        if _PDF_FONT_NAME:
+            return _PDF_FONT_NAME
+        from reportlab.pdfbase import pdfmetrics
+        from reportlab.pdfbase.cidfonts import UnicodeCIDFont
+        from reportlab.pdfbase.ttfonts import TTFont
+
+        font_path = fangsong_font_path()
+        if font_path is not None:
+            try:
+                pdfmetrics.registerFont(TTFont("FangSong", str(font_path)))
+                pdfmetrics.registerFontFamily("FangSong", normal="FangSong", bold="FangSong", italic="FangSong", boldItalic="FangSong")
+                _PDF_FONT_NAME = "FangSong"
+                return _PDF_FONT_NAME
+            except Exception:  # noqa: BLE001
+                pass
+        try:
+            pdfmetrics.registerFont(UnicodeCIDFont("STSong-Light"))
+            _PDF_FONT_NAME = "STSong-Light"
+        except Exception:  # noqa: BLE001
+            _PDF_FONT_NAME = "Helvetica"
+        return _PDF_FONT_NAME
+
+
+def _pdf_paragraph(text: Any, style: Any) -> Any:
+    from reportlab.platypus import Paragraph
+
+    safe = html.escape(str(text if text is not None else ""))
+    safe = safe.replace("\r\n", "\n").replace("\r", "\n").replace("\n", "<br/>")
+    return Paragraph(safe.replace("  ", "&nbsp;&nbsp;"), style)
+
+
+def _render_group_pdf(signer_name: str, findings: list[dict[str, Any]], generated_at: str) -> bytes:
+    """生成单个责任人的整改通知单 PDF（只包含这一个责任人）。"""
+    from reportlab.lib import colors
+    from reportlab.lib.pagesizes import A4
+    from reportlab.lib.styles import ParagraphStyle
+    from reportlab.lib.units import mm
+    from reportlab.platypus import HRFlowable, Paragraph, SimpleDocTemplate, Spacer
+
+    font = _register_font()
+    signer = str(signer_name or UNKNOWN_SIGNER).strip() or UNKNOWN_SIGNER
+    severity_rank = {"高": 0, "中": 1, "低": 2}
+    ordered = sorted(
+        findings,
+        key=lambda f: (
+            str(f.get("case_code") or ""),
+            int(f.get("case_id") or 0),
+            severity_rank.get(str(f.get("severity") or "低"), 9),
+            int(f.get("document_id") or 0),
+            int(f.get("page_index") or 1),
+            int(f.get("id") or 0),
+        ),
+    )
+    case_order: list[int] = []
+    by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for f in ordered:
+        cid = int(f.get("case_id") or 0)
+        if cid not in by_case:
+            case_order.append(cid)
+        by_case[cid].append(f)
+    case_count = len(case_order)
+    generated_text = str(generated_at or "").replace("T", " ")[:19]
+
+    title_style = ParagraphStyle("title", fontName=font, fontSize=18, leading=24, alignment=1, spaceAfter=6, textColor=colors.HexColor("#0f172a"), wordWrap="CJK", keepWithNext=True)
+    signer_style = ParagraphStyle("signer", fontName=font, fontSize=13, leading=20, textColor=colors.HexColor("#9f1239"), wordWrap="CJK", keepWithNext=True)
+    meta_style = ParagraphStyle("meta", fontName=font, fontSize=8.5, leading=13, textColor=colors.HexColor("#64748b"), wordWrap="CJK")
+    hint_style = ParagraphStyle("hint", fontName=font, fontSize=9, leading=14, textColor=colors.HexColor("#334155"), wordWrap="CJK")
+    case_style = ParagraphStyle("case", fontName=font, fontSize=10.5, leading=16, textColor=colors.HexColor("#0f172a"), backColor=colors.HexColor("#eef2f7"), borderPadding=5, spaceBefore=10, spaceAfter=7, wordWrap="CJK", keepWithNext=True)
+    finding_title_style = ParagraphStyle("finding_title", fontName=font, fontSize=10.5, leading=16, textColor=colors.HexColor("#0f172a"), spaceBefore=5, spaceAfter=2, wordWrap="CJK", keepWithNext=True)
+    body_style = ParagraphStyle("body", fontName=font, fontSize=9.3, leading=14.5, textColor=colors.HexColor("#1f2937"), leftIndent=2, spaceAfter=1.5, wordWrap="CJK")
+    sub_style = ParagraphStyle("sub", fontName=font, fontSize=8.8, leading=13.5, textColor=colors.HexColor("#475569"), leftIndent=2, spaceAfter=1.5, wordWrap="CJK")
+    confirm_style = ParagraphStyle("confirm", fontName=font, fontSize=9.5, leading=18, textColor=colors.HexColor("#0f172a"), spaceBefore=10, wordWrap="CJK")
+
+    story: list[Any] = [
+        _pdf_paragraph("护理文书整改通知单", title_style),
+        _pdf_paragraph(f"责任人（签名）：{signer}", signer_style),
+        _pdf_paragraph(f"生成时间：{generated_text or '—'}　｜　涉及病例：{case_count} 例　｜　问题：{len(ordered)} 条", meta_style),
+        Spacer(1, 3),
+        _pdf_paragraph("请对照 HIS 系统内原始记录逐项核对以下问题并按整改建议修改；完成后在文末签字确认。", hint_style),
+        HRFlowable(width="100%", thickness=0.8, color=colors.HexColor("#cbd5e1"), spaceBefore=5, spaceAfter=2),
+    ]
+
+    seq = 0
+    for case_id in case_order:
+        items = by_case[case_id]
+        first = items[0]
+        case_parts = [f"病例：{first.get('patient_name') or '（未填姓名）'}"]
+        if first.get("case_code"):
+            case_parts.append(f"病例编号：{first['case_code']}")
+        if first.get("inpatient_no"):
+            case_parts.append(f"住院号/病案号：{first['inpatient_no']}")
+        if first.get("department"):
+            case_parts.append(f"科室：{first['department']}")
+        if first.get("bed_no"):
+            case_parts.append(f"床号：{first['bed_no']}")
+        story.append(_pdf_paragraph("　｜　".join(case_parts), case_style))
+        for f in items:
+            seq += 1
+            severity = str(f.get("severity") or "低")
+            color = "#b91c1c" if severity == "高" else ("#b45309" if severity == "中" else "#1d4ed8")
+            safe_title = html.escape(str(f.get("title") or "未命名问题"))
+            header_html = f"<font color='{color}'>【{html.escape(severity)} · {html.escape(str(f.get('category') or '其他'))}】</font> {seq}. {safe_title}"
+            story.append(Paragraph(header_html, finding_title_style))
+            doc_line = f"所属文书：{f.get('document_title') or '—'}　第 {int(f.get('page_index') or 1)} 页　（{f.get('doc_type_name') or '—'}）"
+            story.append(_pdf_paragraph(doc_line, sub_style))
+            story.append(_pdf_paragraph(f"问题说明：{f.get('reason') or '—'}", body_style))
+            story.append(_pdf_paragraph(f"整改建议：{f.get('suggestion') or '请核对 HIS 原始记录并按规范修改。'}", body_style))
+            evidence = str(f.get("evidence") or "").strip()
+            if len(evidence) > 600:
+                evidence = evidence[:600] + "…"
+            story.append(_pdf_paragraph(f"原文依据：{evidence or '—'}", sub_style))
+            story.append(Spacer(1, 2.5))
+    story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#cbd5e1"), spaceBefore=9, spaceAfter=3))
+    story.append(_pdf_paragraph("整改确认：责任人签字：____________________　　日期：________年____月____日", confirm_style))
+    story.append(_pdf_paragraph("（本单由护士长按责任人分别下发，整改完成后请签字交回）", meta_style))
+
+    buf = io.BytesIO()
+
+    def draw_header_footer(canvas: Any, doc: Any) -> None:
+        canvas.saveState()
+        canvas.setFont(font, 8.3)
+        canvas.setFillColor(colors.HexColor("#64748b"))
+        canvas.drawString(16 * mm, A4[1] - 12 * mm, "护理文书整改通知单")
+        canvas.drawRightString(A4[0] - 16 * mm, A4[1] - 12 * mm, f"责任人：{signer}")
+        canvas.setStrokeColor(colors.HexColor("#cbd5e1"))
+        canvas.setLineWidth(0.5)
+        canvas.line(16 * mm, A4[1] - 14.5 * mm, A4[0] - 16 * mm, A4[1] - 14.5 * mm)
+        canvas.drawString(16 * mm, 9.5 * mm, "请对照 HIS 原始记录逐项核对整改，完成后签字确认")
+        canvas.drawRightString(A4[0] - 16 * mm, 9.5 * mm, f"第 {doc.page} 页")
+        canvas.restoreState()
+
+    doc = SimpleDocTemplate(
+        buf,
+        pagesize=A4,
+        leftMargin=16 * mm,
+        rightMargin=16 * mm,
+        topMargin=23 * mm,
+        bottomMargin=18 * mm,
+        title=f"护理文书整改通知单-{signer}",
+        author="ChartProof V8",
+        subject="护理文书整改通知单",
+    )
+    doc.build(story, onFirstPage=draw_header_footer, onLaterPages=draw_header_footer)
+    return buf.getvalue()
+
+
+def _load_export_groups(store: V8Store, groups: Any) -> list[dict[str, Any]]:
+    if not isinstance(groups, list) or not groups:
+        raise ValueError("请先生成整改文档预览并确认责任人分组")
+    merged: dict[str, dict[str, Any]] = {}
+    order: list[str] = []
+    for raw in groups:
+        if not isinstance(raw, dict):
+            continue
+        name = str(raw.get("name") or raw.get("signer") or "").strip() or UNKNOWN_SIGNER
+        key = re.sub(r"\s+", "", name) or UNKNOWN_SIGNER
+        ids: list[int] = []
+        for raw_id in raw.get("finding_ids") or []:
+            try:
+                fid = int(raw_id)
+            except (TypeError, ValueError):
+                continue
+            if fid > 0 and fid not in ids:
+                ids.append(fid)
+        if not ids:
+            continue
+        if key not in merged:
+            merged[key] = {"name": name, "finding_ids": []}
+            order.append(key)
+        for fid in ids:
+            if fid not in merged[key]["finding_ids"]:
+                merged[key]["finding_ids"].append(fid)
+    if not order:
+        raise ValueError("没有可导出的问题")
+    out: list[dict[str, Any]] = []
+    for key in order:
+        group = merged[key]
+        findings: list[dict[str, Any]] = []
+        for fid in group["finding_ids"]:
+            row = store.get_finding(fid)
+            if row is None:
+                raise ValueError(f"问题 #{fid} 不存在或已被删除，请重新生成预览")
+            findings.append(_finding_dto(store, row))
+        out.append({"name": group["name"], "findings": findings})
+    return out
+
+
+def export_rectification(
+    paths: V8Paths,
+    store: V8Store,
+    mode: str,
+    groups: Any,
+) -> tuple[bytes, str, str]:
+    """导出整改文档：mode=pdf（单个责任人）、zip（每个责任人一个 PDF）或 combined（合并 PDF，责任人另起一页）。"""
+    mode = str(mode or "zip").strip().lower()
+    if mode not in ("pdf", "zip", "combined"):
+        raise ValueError("不支持的导出方式")
+    loaded = _load_export_groups(store, groups)
+    generated_at = now_iso()
+    timestamp = datetime.now().strftime("%Y%m%d_%H%M")
+    pdf_items: list[tuple[str, bytes]] = []
+    used_names: Counter[str] = Counter()
+    for group in loaded:
+        signer = str(group["name"] or UNKNOWN_SIGNER).strip() or UNKNOWN_SIGNER
+        pdf_bytes = _render_group_pdf(signer, group["findings"], generated_at)
+        base = _safe_component(f"整改通知单_{signer}")
+        used_names[base] += 1
+        filename = f"{base}.pdf" if used_names[base] == 1 else f"{base}_{used_names[base]}.pdf"
+        pdf_items.append((filename, pdf_bytes))
+
+    if mode == "pdf":
+        filename, pdf_bytes = pdf_items[0]
+        return pdf_bytes, "application/pdf", filename
+    if mode == "combined":
+        import pymupdf
+
+        merged = pymupdf.open()
+        try:
+            for _filename, pdf_bytes in pdf_items:
+                src = pymupdf.open(stream=pdf_bytes, filetype="pdf")
+                try:
+                    merged.insert_pdf(src)
+                finally:
+                    src.close()
+            data = merged.tobytes(garbage=3, deflate=True)
+        finally:
+            merged.close()
+        return data, "application/pdf", f"整改通知单_合并_{timestamp}.pdf"
+    zio = io.BytesIO()
+    with zipfile.ZipFile(zio, "w", compression=zipfile.ZIP_DEFLATED) as zf:
+        for filename, pdf_bytes in pdf_items:
+            zf.writestr(filename, pdf_bytes)
+    return zio.getvalue(), "application/zip", f"整改通知单_{timestamp}.zip"
