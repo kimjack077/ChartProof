@@ -401,6 +401,19 @@ def test_render_page_returns_bgr_array(tmp_path):
     assert white.min() > 240
 
 
+def test_render_page_falls_back_to_pdfium_when_pymupdf_unavailable(tmp_path, monkeypatch):
+    """未安装 PyMuPDF 时渲染应回退到 pypdfium2，接口与形状约定不变。"""
+    import sys
+
+    path = tmp_path / "plain.pdf"
+    _text_pdf(path, [EN_PAGE])
+    monkeypatch.setitem(sys.modules, "pymupdf", None)
+    img = pdf.render_page(path, 1, dpi=72)
+    assert img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 3 and img.shape[0] > 0
+    out = pdf.render_pages(path, tmp_path / "pages", dpi=72)
+    assert len(out) == 1 and out[0].is_file()
+
+
 def test_render_pages_writes_jpegs_for_all_pages(tmp_path):
     path = tmp_path / "three.pdf"
     _text_pdf(path, [EN_PAGE, EN_PAGE, EN_PAGE])

@@ -3,7 +3,9 @@
 - inspect_pdf：每页统计字符数、中文占比、乱码占比，判定状态（ok / none / garbled / low）与解析管线；
   加密、损坏、空文件、非 PDF 给出中文失败原因。
 - extract_text：只对 status == "ok" 的页直接提取文字行（不经 OCR），其余页返回空列表。
-- render_page / render_pages：pypdfium2 渲染为 BGR 数组 / JPEG 文件。
+- render_page / render_pages：PyMuPDF（MuPDF）渲染为 BGR 数组 / JPEG 文件；无法导入 PyMuPDF 时回退到 pypdfium2。
+  HIS 导出的 PDF 常引用未内嵌的宋体（SimSun）+ Identity-H 编码，pdfium 在没有该字体的 Linux 服务器上会把中文渲染成缺字/乱码；
+  MuPDF 自带 CJK 回退字体并可借助 ToUnicode 映射还原中文，能正确渲染这类文书。
 - verify_text_layer：可选增强，抽样比对文字层与 OCR 结果的字符相似度。
 坐标统一为归一化 bbox [x1, y1, x2, y2]（0..1，原点左上），已按 /Rotate 与 CropBox 换算到显示页面。
 阈值均为临时值，待真实 HIS 样本到位后校准。
@@ -911,9 +913,19 @@ def pages_to_markdown(path: str | Path, lines_by_page: Sequence[Sequence[TextLin
 
 
 def render_page(path: str | Path, page_index: int, *, dpi: int = DEFAULT_DPI) -> np.ndarray:
-    """渲染单页为 BGR 数组（page_index 从 1 开始）。"""
-    with _open_pdfium(Path(path)) as doc:
-        return _render(doc, page_index, dpi)
+    """渲染单页为 BGR 数组（page_index 从 1 开始）。
+
+    默认用 PyMuPDF（MuPDF）：医院 HIS 导出的 PDF 常有未内嵌的宋体（SimSun，Identity-H 编码），
+    pypdfium2 在没有 SimSun 的 Linux 上会渲染成缺字/乱码；MuPDF 自带 CJK 回退字体，能正确显示中文。
+    未安装 PyMuPDF 时回退到 pypdfium2。
+    """
+    try:
+        import pymupdf
+    except ImportError:
+        with _open_pdfium(Path(path)) as doc:
+            return _render(doc, page_index, dpi)
+    with pymupdf.open(str(path)) as doc:
+        return _mupdf_render(doc, page_index, dpi)
 
 
 def render_pages(
@@ -928,6 +940,19 @@ def render_pages(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
+    try:
+        import pymupdf
+    except ImportError:
+        pymupdf = None
+    if pymupdf is not None:
+        with pymupdf.open(str(path)) as doc:
+            wanted = range(1, len(doc) + 1) if indices is None else sorted({int(i) for i in indices})
+            for index in wanted:
+                image = _mupdf_render(doc, index, dpi)
+                out = out_dir / f"{prefix}_{index:03d}.jpg"
+                Image.fromarray(np.ascontiguousarray(image[:, :, ::-1])).save(out, "JPEG", quality=JPEG_QUALITY)
+                paths.append(out)
+        return paths
     with _open_pdfium(Path(path)) as doc:
         wanted = range(1, len(doc) + 1) if indices is None else sorted({int(i) for i in indices})
         for index in wanted:
@@ -936,6 +961,15 @@ def render_pages(
             Image.fromarray(np.ascontiguousarray(image[:, :, ::-1])).save(out, "JPEG", quality=JPEG_QUALITY)
             paths.append(out)
     return paths
+
+
+def _mupdf_render(doc: Any, page_index: int, dpi: int) -> np.ndarray:
+    """用已打开的 PyMuPDF 文档渲染单页为 BGR 数组（形状与 pdfium 渲染一致）。"""
+    if not 1 <= page_index <= len(doc):
+        raise IndexError(f"页码超出范围：{page_index}（共 {len(doc)} 页）")
+    pix = doc[page_index - 1].get_pixmap(dpi=dpi)
+    pixels = np.frombuffer(pix.samples, dtype=np.uint8).reshape(pix.height, pix.width, pix.n)
+    return np.ascontiguousarray(pixels[:, :, 2::-1])  # RGB(A) → BGR
 
 
 def _render(doc: pdfium.PdfDocument, page_index: int, dpi: int) -> np.ndarray:
