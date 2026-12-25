@@ -4,8 +4,9 @@
   加密、损坏、空文件、非 PDF 给出中文失败原因。
 - extract_text：只对 status == "ok" 的页直接提取文字行（不经 OCR），其余页返回空列表。
 - render_page / render_pages：PyMuPDF（MuPDF）渲染为 BGR 数组 / JPEG 文件；无法导入 PyMuPDF 时回退到 pypdfium2。
-  HIS 导出的 PDF 常引用未内嵌的宋体（SimSun）+ Identity-H 编码，pdfium 在没有该字体的 Linux 服务器上会把中文渲染成缺字/乱码；
-  MuPDF 自带 CJK 回退字体并可借助 ToUnicode 映射还原中文，能正确渲染这类文书。
+  HIS 导出的 PDF 常引用未内嵌的宋体（SimSun）+ Identity-H 编码：预览时按原始记录字体将这类未内嵌字体临时替换为
+  内嵌楷体（KaiTi）后再用 pdfium 渲染，汉字为楷体、英文/数字沿用楷体自带字形，避免缺字、乱码与 LOA 等字母重叠；
+  找不到楷体字体文件或替换失败时回退到 MuPDF 自带 CJK 回退字体，保证仍可显示中文。
 - verify_text_layer：可选增强，抽样比对文字层与 OCR 结果的字符相似度。
 坐标统一为归一化 bbox [x1, y1, x2, y2]（0..1，原点左上），已按 /Rotate 与 CropBox 换算到显示页面。
 阈值均为临时值，待真实 HIS 样本到位后校准。
@@ -15,12 +16,16 @@ from __future__ import annotations
 
 import difflib
 import math
+import os
 import re
 import statistics
+import struct
+import sys
 import unicodedata
 from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -911,20 +916,283 @@ def pages_to_markdown(path: str | Path, lines_by_page: Sequence[Sequence[TextLin
 
 # ---- 渲染 ----
 
+KAITI_FONT_ENV = "CHART_PROOF_V8_KAITI_FONT"
+_KAITI_FONT_NAMES = ("simkai.ttf", "KaiTi.ttf", "kaiti.ttf", "STKAITI.TTF", "LXGWWenKai-Regular.ttf")
+_NON_EMBEDDED_SONG_RE = re.compile(r"simsun|nsimsun|song|宋体", re.IGNORECASE)
+
+
+def kaiti_font_path() -> Path | None:
+    """定位楷体字体文件：环境变量 → 系统字体目录 → 仓库根目录 fonts/。找不到时返回 None（走原有回退渲染）。"""
+    candidates: list[Path] = []
+    env_path = (os.environ.get(KAITI_FONT_ENV) or "").strip()
+    if env_path:
+        candidates.append(Path(env_path))
+    if sys.platform.startswith("win"):
+        windir = os.environ.get("WINDIR") or r"C:\Windows"
+        candidates.extend([Path(windir) / "Fonts" / "simkai.ttf", Path(windir) / "Fonts" / "STKAITI.TTF"])
+    else:
+        home = Path.home()
+        font_dirs = [home / ".local" / "share" / "fonts", home / ".fonts", Path("/usr/share/fonts"), Path("/usr/local/share/fonts")]
+        candidates.extend([d / name for d in font_dirs for name in _KAITI_FONT_NAMES])
+        for d in font_dirs:
+            try:
+                if d.is_dir():
+                    for name in _KAITI_FONT_NAMES:
+                        candidates.extend(d.rglob(name))
+            except OSError:
+                continue
+    candidates.append(Path(__file__).resolve().parents[2] / "fonts" / "simkai.ttf")
+    for path in candidates:
+        try:
+            if path.is_file() and path.stat().st_size > 10000:
+                return path
+        except OSError:
+            continue
+    return None
+
+
+def _parse_ttf_font(data: bytes) -> tuple[dict[int, int], dict[str, Any]]:
+    """轻量解析 TrueType（cmap Unicode→GID 与基础度量），仅用于预览时内嵌楷体，不依赖 fontTools。"""
+    if len(data) < 12 or data[:4] not in (b"\x00\x01\x00\x00", b"true"):
+        raise ValueError("不是 TrueType 字体")
+    num_tables = struct.unpack(">H", data[4:6])[0]
+    tables: dict[str, tuple[int, int]] = {}
+    for i in range(num_tables):
+        off = 12 + i * 16
+        tag = data[off : off + 4].decode("latin1")
+        offset, length = struct.unpack(">II", data[off + 8 : off + 16])
+        tables[tag] = (offset, length)
+    if "head" not in tables or "hhea" not in tables or "cmap" not in tables:
+        raise ValueError("字体缺少必要表")
+    head = tables["head"][0]
+    units = struct.unpack(">H", data[head + 18 : head + 20])[0] or 1000
+    xmin, ymin, xmax, ymax = struct.unpack(">hhhh", data[head + 36 : head + 44])
+    hhea = tables["hhea"][0]
+    ascent, descent = struct.unpack(">hh", data[hhea + 4 : hhea + 8])
+    cmap_off = tables["cmap"][0]
+    count = struct.unpack(">H", data[cmap_off + 2 : cmap_off + 4])[0]
+    subtables: list[tuple[int, int, int, int]] = []
+    for i in range(count):
+        rec = cmap_off + 4 + i * 8
+        plat, enc, sub = struct.unpack(">HHI", data[rec : rec + 8])
+        fmt = struct.unpack(">H", data[cmap_off + sub : cmap_off + sub + 2])[0]
+        subtables.append((fmt, plat, enc, cmap_off + sub))
+    if not subtables:
+        raise ValueError("字体缺少 cmap 子表")
+    # 优先 format 12 (Unicode 全表)，其次 format 4 (BMP)
+    fmt, _plat, _enc, sub = min(subtables, key=lambda x: (0 if x[0] == 12 else (1 if x[0] == 4 else 9), 0 if x[1] == 3 else 1))
+    mapping: dict[int, int] = {}
+    if fmt == 12:
+        groups = struct.unpack(">I", data[sub + 12 : sub + 16])[0]
+        for i in range(groups):
+            start, end, start_gid = struct.unpack(">III", data[sub + 16 + i * 12 : sub + 16 + i * 12 + 12])
+            for cp in range(start, end + 1):
+                mapping[cp] = start_gid + (cp - start)
+    elif fmt == 4:
+        seg_count = struct.unpack(">H", data[sub + 6 : sub + 8])[0] // 2
+        end_off = sub + 14
+        start_off = end_off + seg_count * 2 + 2
+        delta_off = start_off + seg_count * 2
+        range_off = delta_off + seg_count * 2
+        for k in range(seg_count):
+            end = struct.unpack(">H", data[end_off + k * 2 : end_off + k * 2 + 2])[0]
+            start = struct.unpack(">H", data[start_off + k * 2 : start_off + k * 2 + 2])[0]
+            if start == 0xFFFF:
+                continue
+            delta = struct.unpack(">h", data[delta_off + k * 2 : delta_off + k * 2 + 2])[0]
+            rel = struct.unpack(">H", data[range_off + k * 2 : range_off + k * 2 + 2])[0]
+            for cp in range(start, end + 1):
+                if rel == 0:
+                    gid = (cp + delta) & 0xFFFF
+                else:
+                    addr = range_off + k * 2 + rel + (cp - start) * 2
+                    gid = struct.unpack(">H", data[addr : addr + 2])[0]
+                    if gid:
+                        gid = (gid + delta) & 0xFFFF
+                if gid:
+                    mapping[cp] = gid
+    else:
+        raise ValueError(f"不支持的 cmap 格式：{fmt}")
+
+    def scaled(v: int) -> int:
+        return round(v * 1000 / units)
+
+    return mapping, {
+        "ascent": scaled(ascent),
+        "descent": scaled(descent),
+        "bbox": [scaled(xmin), scaled(ymin), scaled(xmax), scaled(ymax)],
+        "cap_height": scaled(ascent * 0.8),
+    }
+
+
+def _parse_tounicode_cmap(text: str) -> dict[int, str]:
+    """解析 PDF ToUnicode CMap（bfchar / bfrange），返回 CID→Unicode 文本。"""
+    out: dict[int, str] = {}
+
+    def _decode(hexstr: str) -> str:
+        try:
+            return bytes.fromhex(hexstr).decode("utf-16-be")
+        except ValueError:
+            return ""
+
+    for block in re.findall(r"beginbfchar(.*?)endbfchar", text, re.S):
+        for src, dst in re.findall(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>", block):
+            decoded = _decode(dst)
+            if decoded:
+                out[int(src, 16)] = decoded
+    for block in re.findall(r"beginbfrange(.*?)endbfrange", text, re.S):
+        for line in re.findall(r"<[0-9A-Fa-f]+>\s*<[0-9A-Fa-f]+>\s*(?:<[0-9A-Fa-f]+>|\[[^\]]*\])", block):
+            m = re.match(r"<([0-9A-Fa-f]+)>\s*<([0-9A-Fa-f]+)>\s*(.+)$", line, re.S)
+            if not m:
+                continue
+            start, end = int(m.group(1), 16), int(m.group(2), 16)
+            tail = m.group(3).strip()
+            if tail.startswith("["):
+                for idx, hexval in enumerate(re.findall(r"<([0-9A-Fa-f]+)>", tail)):
+                    decoded = _decode(hexval)
+                    if decoded and start + idx <= end:
+                        out[start + idx] = decoded
+            else:
+                hm = re.match(r"<([0-9A-Fa-f]+)>", tail)
+                if hm:
+                    try:
+                        base = int(hm.group(1), 16)
+                    except ValueError:
+                        continue
+                    for cp in range(start, end + 1):
+                        try:
+                            out[cp] = chr(base + (cp - start))
+                        except ValueError:
+                            continue
+    return out
+
+
+def _patch_nonembedded_simsun_fonts(doc: Any, ttf_bytes: bytes, gid_map: dict[int, int], metrics: dict[str, Any]) -> int:
+    """把文档中未内嵌的 SimSun/宋体 Type0 字体替换为内嵌楷体（保持原 CID 与 /W 宽度），返回替换数量。"""
+    patched = 0
+    seen: set[int] = set()
+    for page in doc:
+        for info in page.get_fonts(full=True):
+            xref, base, typ = int(info[0]), str(info[3]), str(info[2])
+            if xref in seen:
+                continue
+            seen.add(xref)
+            if typ != "Type0" or not _NON_EMBEDDED_SONG_RE.search(base):
+                continue
+            desc_m = re.search(r"(\d+) 0 R", doc.xref_get_key(xref, "DescendantFonts")[1])
+            tu_m = re.search(r"(\d+) 0 R", doc.xref_get_key(xref, "ToUnicode")[1])
+            if not desc_m or not tu_m:
+                continue
+            desc_xref = int(desc_m.group(1))
+            fd_m = re.search(r"(\d+) 0 R", doc.xref_get_key(desc_xref, "FontDescriptor")[1])
+            if not fd_m:
+                continue
+            fd_xref = int(fd_m.group(1))
+            if any(doc.xref_get_key(fd_xref, key)[0] != "null" for key in ("FontFile", "FontFile2", "FontFile3")):
+                continue
+            try:
+                cmap_text = doc.xref_stream(int(tu_m.group(1))).decode("latin-1", "ignore")
+            except Exception:  # noqa: BLE001
+                continue
+            cid_unicode = _parse_tounicode_cmap(cmap_text)
+            if not cid_unicode:
+                continue
+            max_cid = max(cid_unicode)
+            if max_cid > 0xFFFF:
+                continue
+            cid_map = bytearray((max_cid + 1) * 2)
+            mapped = 0
+            for cid, uni_text in cid_unicode.items():
+                if not uni_text:
+                    continue
+                gid = gid_map.get(ord(uni_text[0]), 0)
+                if gid:
+                    struct.pack_into(">H", cid_map, cid * 2, min(gid, 0xFFFF))
+                    mapped += 1
+            if mapped == 0:
+                continue
+            font_xref = doc.get_new_xref()
+            doc.update_object(font_xref, f"<< /Length1 {len(ttf_bytes)} >>")
+            doc.update_stream(font_xref, ttf_bytes, compress=False)
+            map_xref = doc.get_new_xref()
+            doc.update_object(map_xref, "<<>>")
+            doc.update_stream(map_xref, bytes(cid_map), compress=False)
+            doc.xref_set_key(desc_xref, "CIDToGIDMap", f"{map_xref} 0 R")
+            doc.xref_set_key(fd_xref, "FontFile2", f"{font_xref} 0 R")
+            doc.xref_set_key(fd_xref, "FontName", "/KaiTi")
+            doc.xref_set_key(fd_xref, "Ascent", str(metrics["ascent"]))
+            doc.xref_set_key(fd_xref, "Descent", str(metrics["descent"]))
+            doc.xref_set_key(fd_xref, "CapHeight", str(metrics["cap_height"]))
+            doc.xref_set_key(fd_xref, "FontBBox", "[" + " ".join(str(v) for v in metrics["bbox"]) + "]")
+            patched += 1
+    return patched
+
+
+@lru_cache(maxsize=4)
+def _kaiti_render_pdf(path_str: str, mtime_ns: int, size: int) -> bytes | None:
+    """为含未内嵌 SimSun 字体的 PDF 生成临时替换楷体的内存副本；不修改原 PDF。"""
+    del mtime_ns, size  # 仅用于缓存键，源文件变化时自动失效
+    try:
+        import pymupdf
+    except ImportError:
+        return None
+    font_path = kaiti_font_path()
+    if font_path is None:
+        return None
+    try:
+        ttf_bytes = font_path.read_bytes()
+        gid_map, metrics = _parse_ttf_font(ttf_bytes)
+    except Exception:  # noqa: BLE001
+        return None
+    if not gid_map:
+        return None
+    try:
+        doc = pymupdf.open(path_str)
+    except Exception:  # noqa: BLE001
+        return None
+    try:
+        patched = _patch_nonembedded_simsun_fonts(doc, ttf_bytes, gid_map, metrics)
+        if not patched:
+            return None
+        # 仅用于内存传给 pdfium 渲染，不做 deflate 压缩以缩短预览首次渲染耗时
+        return doc.tobytes(garbage=3, deflate=False)
+    except Exception:  # noqa: BLE001
+        return None
+    finally:
+        doc.close()
+
+
+def _kaiti_pdf_bytes(path: Path) -> bytes | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return _kaiti_render_pdf(str(path), st.st_mtime_ns, st.st_size)
+
 
 def render_page(path: str | Path, page_index: int, *, dpi: int = DEFAULT_DPI) -> np.ndarray:
     """渲染单页为 BGR 数组（page_index 从 1 开始）。
 
-    默认用 PyMuPDF（MuPDF）：医院 HIS 导出的 PDF 常有未内嵌的宋体（SimSun，Identity-H 编码），
-    pypdfium2 在没有 SimSun 的 Linux 上会渲染成缺字/乱码；MuPDF 自带 CJK 回退字体，能正确显示中文。
+    医院 HIS 导出的 PDF 常有未内嵌的宋体（SimSun，Identity-H 编码），预览时优先将这类字体替换为内嵌楷体
+    （KaiTi）后用 pdfium 渲染；找不到楷体字体或替换失败时回退到 PyMuPDF（MuPDF）自带 CJK 回退字体。
     未安装 PyMuPDF 时回退到 pypdfium2。
     """
+    path_obj = Path(path)
+    kaiti_data = _kaiti_pdf_bytes(path_obj)
+    if kaiti_data is not None:
+        try:
+            with pdfium.PdfDocument(kaiti_data) as doc:
+                return _render(doc, page_index, dpi)
+        except IndexError:
+            raise
+        except Exception:  # noqa: BLE001
+            pass
     try:
         import pymupdf
     except ImportError:
-        with _open_pdfium(Path(path)) as doc:
+        with _open_pdfium(path_obj) as doc:
             return _render(doc, page_index, dpi)
-    with pymupdf.open(str(path)) as doc:
+    with pymupdf.open(str(path_obj)) as doc:
         return _mupdf_render(doc, page_index, dpi)
 
 
@@ -940,12 +1208,28 @@ def render_pages(
     out_dir = Path(out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
     paths: list[Path] = []
+    path_obj = Path(path)
+    kaiti_data = _kaiti_pdf_bytes(path_obj)
+    if kaiti_data is not None:
+        try:
+            with pdfium.PdfDocument(kaiti_data) as doc:
+                wanted = range(1, len(doc) + 1) if indices is None else sorted({int(i) for i in indices})
+                for index in wanted:
+                    image = _render(doc, index, dpi)
+                    out = out_dir / f"{prefix}_{index:03d}.jpg"
+                    Image.fromarray(np.ascontiguousarray(image[:, :, ::-1])).save(out, "JPEG", quality=JPEG_QUALITY)
+                    paths.append(out)
+            return paths
+        except IndexError:
+            raise
+        except Exception:  # noqa: BLE001
+            paths = []
     try:
         import pymupdf
     except ImportError:
         pymupdf = None
     if pymupdf is not None:
-        with pymupdf.open(str(path)) as doc:
+        with pymupdf.open(str(path_obj)) as doc:
             wanted = range(1, len(doc) + 1) if indices is None else sorted({int(i) for i in indices})
             for index in wanted:
                 image = _mupdf_render(doc, index, dpi)
@@ -953,7 +1237,7 @@ def render_pages(
                 Image.fromarray(np.ascontiguousarray(image[:, :, ::-1])).save(out, "JPEG", quality=JPEG_QUALITY)
                 paths.append(out)
         return paths
-    with _open_pdfium(Path(path)) as doc:
+    with _open_pdfium(path_obj) as doc:
         wanted = range(1, len(doc) + 1) if indices is None else sorted({int(i) for i in indices})
         for index in wanted:
             image = _render(doc, index, dpi)

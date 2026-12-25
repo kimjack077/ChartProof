@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 from typing import Any
 
@@ -412,6 +413,79 @@ def test_render_page_falls_back_to_pdfium_when_pymupdf_unavailable(tmp_path, mon
     assert img.dtype == np.uint8 and img.ndim == 3 and img.shape[2] == 3 and img.shape[0] > 0
     out = pdf.render_pages(path, tmp_path / "pages", dpi=72)
     assert len(out) == 1 and out[0].is_file()
+
+
+def test_kaiti_helpers_parse_cmap_and_metrics():
+    cmap_text = (
+        "/CIDInit /ProcSet findresource begin\n"
+        "1 begincodespacerange\n<0000> <FFFF>\nendcodespacerange\n"
+        "2 beginbfchar\n<082A> <51FA>\n<0014> <0031>\nendbfchar\n"
+        "1 beginbfrange\n<0100> <0101> <0041>\nendbfrange\n"
+        "endcmap"
+    )
+    parsed = pdf._parse_tounicode_cmap(cmap_text)
+    assert parsed[0x082A] == "出" and parsed[0x0014] == "1"
+    assert parsed[0x0100] == "A" and parsed[0x0101] == "B"
+
+    font_path = pdf.kaiti_font_path()
+    if font_path is None:
+        pytest.skip("本机无楷体字体文件")
+    gid_map, metrics = pdf._parse_ttf_font(font_path.read_bytes())
+    assert all(gid_map.get(ord(ch), 0) > 0 for ch in "出生时间LOA剖宫产")
+    assert metrics["ascent"] > 0 and metrics["descent"] < 0 and len(metrics["bbox"]) == 4
+
+
+def test_render_nonembedded_simsun_substitutes_kaiti_and_falls_back(tmp_path, monkeypatch):
+    """未内嵌 SimSun 的文书预览应临时内嵌楷体渲染（不改原 PDF），无楷体字体时安全回退。"""
+    import pymupdf
+
+    font_path = pdf.kaiti_font_path()
+    if font_path is None:
+        pytest.skip("本机无楷体字体文件")
+    base = tmp_path / "synth.pdf"
+    doc = pymupdf.open()
+    page = doc.new_page()
+    page.insert_text((72, 100), "出生时间 2026-12-22 LOA 剖宫产", fontsize=14, fontname="F0", fontfile=str(font_path))
+    doc.save(base)
+    doc.close()
+    # 去掉内嵌字体流并改名为 SimSun，模拟 HIS 导出的未内嵌宋体 PDF
+    d = pymupdf.open(base)
+    for info in d[0].get_fonts(full=True):
+        xref = info[0]
+        desc_m = re.search(r"(\d+) 0 R", d.xref_get_key(xref, "DescendantFonts")[1])
+        assert desc_m
+        desc_xref = int(desc_m.group(1))
+        fd_m = re.search(r"(\d+) 0 R", d.xref_get_key(desc_xref, "FontDescriptor")[1])
+        assert fd_m
+        fd_xref = int(fd_m.group(1))
+        for key in ("FontFile", "FontFile2", "FontFile3"):
+            d.xref_set_key(fd_xref, key, "null")
+        d.xref_set_key(fd_xref, "FontName", "/SimSun")
+        d.xref_set_key(xref, "BaseFont", "/SimSun")
+        d.xref_set_key(desc_xref, "BaseFont", "/SimSun")
+    stripped = tmp_path / "simsun_noembed.pdf"
+    d.save(stripped, garbage=3, deflate=True)
+    d.close()
+
+    before = stripped.read_bytes()
+    try:
+        patched = pdf._kaiti_pdf_bytes(stripped)
+        assert patched is not None and b"KaiTi" in patched
+        img = pdf.render_page(stripped, 1, dpi=100)
+        assert img.shape[2] == 3 and int((img < 100).sum()) > 500
+        assert stripped.read_bytes() == before  # 原 PDF 不被修改
+        out_dir = tmp_path / "pages"
+        out_paths = pdf.render_pages(stripped, out_dir, dpi=72)
+        assert len(out_paths) == 1 and out_paths[0].stat().st_size > 0
+
+        # 找不到楷体字体时安全回退到原有渲染，不报错且不生成替换副本
+        monkeypatch.setattr(pdf, "kaiti_font_path", lambda: None)
+        pdf._kaiti_render_pdf.cache_clear()
+        assert pdf._kaiti_pdf_bytes(stripped) is None
+        fallback = pdf.render_page(stripped, 1, dpi=100)
+        assert fallback.shape == img.shape
+    finally:
+        pdf._kaiti_render_pdf.cache_clear()
 
 
 def test_render_pages_writes_jpegs_for_all_pages(tmp_path):

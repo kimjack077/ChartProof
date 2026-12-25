@@ -591,14 +591,15 @@ def ensure_page_image(paths: V8Paths, store: V8Store, document_id: int, page_ind
     """按需渲染单页 JPEG 预览并缓存。
 
     缓存文件名带渲染器版本号：v1 为旧的 pdfium 渲染结果（遇到未内嵌宋体的 HIS 文书会缺字/乱码），
-    升级为 PyMuPDF 后换用新文件名，旧缓存自然失效、按需重新渲染。
+    v2 为 PyMuPDF 回退字体渲染，v3 起对未内嵌 SimSun/宋体文书按原始记录字体替换为内嵌楷体（KaiTi）渲染；
+    升级渲染方式后换用新文件名，旧缓存自然失效、按需重新渲染。
     """
     doc = store.get_document(document_id)
     if doc is None:
         raise KeyError("文书不存在")
     if not (1 <= page_index <= int(doc.get("page_count") or 0)):
         raise KeyError("页码超出范围")
-    cache = paths.pages_dir / f"doc_{document_id}_p{page_index:03d}_d170_v2.jpg"
+    cache = paths.pages_dir / f"doc_{document_id}_p{page_index:03d}_d170_v3.jpg"
     if cache.is_file() and cache.stat().st_size > 0:
         return cache
     source = Path(doc["stored_path"])
