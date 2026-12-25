@@ -423,8 +423,8 @@ DEFAULT_SKILLS = [
 先核对整份病例表头（姓名/住院号/床号/孕周/诊断/GPAL）是否一致；再按时间顺序通读跨文书时间线，检查入院、临产、破膜、分娩、手术、转科、返回病房等关键事件是否连贯；最后结合各文书专属技能检查记录完整性、临床逻辑与书写规范。
 
 ## 检查重点
-1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式等）。
-2. 记录缺失：应记录而未记录（每班接班评估/病情变化记录、疼痛评分与镇痛后复评、生命体征频次、异常事件处理闭环等）。
+1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式等）。孕周为动态值：入院表头/首页诊断中的孕周是入院时点，待产/产程/病程记录中的孕周随孕周增长而变化，两者相差≤1周不判矛盾，≥2周或方向相反（如入院 39+3、后续 38+5）才提示。
+2. 记录缺失：应记录而未记录（每班接班评估/病情变化记录、疼痛评分与镇痛后复评、生命体征频次、异常事件处理闭环等）。判断“缺失”前先核对相邻时间行与全部列：处理后下一行已记录复查/效果（如 NST 反应型、胎心恢复、疼痛评分下降）时，不得判为无复查/无闭环；同一行或相邻行已记录吸氧、停滴/调速、改变体位、汇报医师等任一处理措施时即视为已处理，不得因“仅吸氧”“未停滴”判处理措施不完整；确需提示只指出具体哪次异常后缺少处理或评价。
 3. 临床逻辑：时间倒置、数值异常（如脉压差 < 20mmHg）、处置与记录不匹配、转科/手术期间记录断档。注意：临产/破膜早于入院登记属于正常就诊过程，不得判为时间倒置。
 4. 术语规范：错别字（辅料→敷料）、不规范缩写（d/分→滴/分、大夫→医师、“二联”未写药名）、语句残缺。日期脱敏平移开启时不检查“日期写法不统一”。
 
@@ -476,6 +476,7 @@ DEFAULT_SKILLS = [
 ## 检查重点
 - GPAL、孕周、诊断与危重单/分娩记录/产程记录是否一致；
 - 胎心监护记录频次与异常处理（NST 反应欠佳→复查/吸氧/报告医师）；
+- 确定临产时间以分娩安全核查表“确定临产”阶段为准，不要用分娩记录的“宫缩规律时间”反推；
 - 宫缩、阴道流血、腹痛变化；临产时间、破膜时间；
 - 用药名称、剂量、滴速（滴/分），保胎药/缩宫素使用与观察记录；
 - 转科（产房/病房）时间与后续记录衔接。
@@ -523,14 +524,15 @@ DEFAULT_SKILLS = [
 ## 检查重点
 - 新下病重/病危首次记录是否写明病情简要进展、下达危重原因、腕带位置；
 - 每班是否有接班评估与病情变化记录（按班次/时间段判断内容连续性，不以是否出现“交班小结”字面标题作硬性缺失判定）；
-- 生命体征至少每 4 小时 1 次、体温每日至少 4 次；
+- 生命体征频次口径：危重/病重患者生命体征至少每 4 小时 1 次、体温每日至少 4 次；病情稳定后每班至少记录 1 次是护理记录频次，两种口径不得互相套用，也不得把“每班 1 次”当作“每 4 小时 1 次”判缺失；
 - 出入量：食物含水量、饮水量、出量颜色/性状；
 - 病情观察、护理措施及效果是否客观完整；手术/介入患者是否记录麻醉方式、手术名称、返回病室时间、切口/引流情况；
 - 转科/转产房期间记录是否连续；床号变化是否同步更新；用药（安宝、缩宫素、阿托西班、抗生素等）剂量、滴速、泵入速度与观察。
 
 ## 可以忽略
 - 表格线、页眉页脚、重复表头；已脱敏标识；
-- 正常停测胎心、入睡巡视等常规记录（除非频次/时间异常）。
+- 正常停测胎心、入睡巡视等常规记录（除非频次/时间异常）；
+- 相邻时间行已有复查/处理/效果记录的异常值，不再判“无复查/无闭环”。
 
 ## 需要重点检查
 - 每班接班评估/病情变化记录断档、记录频次不足、转科/手术记录断档；
@@ -570,7 +572,7 @@ DEFAULT_SKILLS = [
 - 破膜时间、方式、羊水性状与催产引产记录/产程记录是否一致；
 - GPAL、孕周、诊断与其他文书一致；
 - 新生儿性别/体重/身长与出生记录一致（Apgar 评分在出生记录中核对，分娩记录不要求记录 Apgar）；
-- 会阴裂伤/侧切/缝合、产后出血量、分娩镇痛记录与“辅料→敷料”等术语。
+- 会阴裂伤/侧切/缝合、产后出血量、分娩镇痛记录与“辅料→敷料”等术语；已写“分娩镇痛：椎管内麻醉”等具体方式时不得判“未记录镇痛方式”，只能指出具体药物/疼痛评分/效果评价缺失；
 
 ## 可以忽略
 - 页眉页脚、已脱敏标识；
@@ -600,7 +602,7 @@ DEFAULT_SKILLS = [
 ## 需要重点检查
 - 宫缩规律时间矛盾、破膜记录不一致；
 - 用药滴速/剂量与医嘱不符、停滴/调速无记录；
-- 胎心异常（NST 反应欠佳）无复查/处理闭环。""",
+- 胎心异常（NST 反应欠佳）无复查/处理闭环；异常胎心后后续任一时间行再次记录胎心（含恢复正常）即视为已复查，不判缺失；末次异常胎心距分娩<10分钟时不判“无复查”；异常所在行或相邻行已记录吸氧、停滴/调速缩宫素、改变体位、汇报医师等任一措施即视为已处理，不得因“仅吸氧”“未停滴”再判处理措施不完整。""",
     },
     {
         "id": "skill-XSE",
@@ -635,8 +637,8 @@ DEFAULT_SKILLS = [
 - 表头身份信息与其他文书一致。
 
 ## 可以忽略
-- 印刷体选项与表格线；已脱敏标识；
-- 手写勾选、手写签名与日期不在文字层，不判定“未勾选/漏签名”（确需提示仅列低危并注明需人工核对原图）。
+- 核查表印刷体“是/否”选项同时出现属于表单排版，不得据此推断已勾选“是”或“否”，也不得作为跨文书矛盾的证据（确需提示仅列低危并注明需人工核对原图）；表格线；已脱敏标识；
+- 手写勾选、手写签名与日期不在文字层，不判定“未勾选/漏签名/核查未完成”（确需提示仅列低危并注明需人工核对原图）。
 
 ## 需要重点检查
 - 核查项目与产程/分娩/产后记录矛盾；
@@ -655,14 +657,14 @@ DEFAULT_SKILLS = [
 - 宫口扩张、先露下降、宫缩描述是否连续连贯；
 - 分娩镇痛：镇痛前、后疼痛评分及复评符号（缺失应重点提示）；
 - 破膜时间、方式、羊水性状；异常事件（胸闷/吸氧/NST 反应欠佳）是否有处理与复查闭环；
-- 不规范简称（“二联”“容指”未量化等）、记录格式是否统一。
+- 不规范简称（如“二联”未写明具体药物）、记录格式是否统一；“容指松”“容一指”等是规范的宫口描述，不得因未量化报告。
 
 ## 可以忽略
 - 表头、页眉页脚、已脱敏标识；正常规律记录。
 
 ## 需要重点检查
 - 产程时间与分娩记录矛盾、破膜时间不一致；
-- 疼痛评分/复评缺失、胎心异常处理无复查、宫口记录格式混乱。""",
+- 疼痛评分/复评缺失、胎心异常处理后无复查（相邻时间行已记录 NST 反应型/胎心恢复时不算）、宫口记录格式混乱。""",
     },
     {
         "id": "skill-YZ",
@@ -706,20 +708,21 @@ DEFAULT_SKILLS = [
 ]
 
 
-# 官方发布过的内置技能正文哈希：仅当本地正文未被用户修改过（仍等于官方版本）时自动升级内置技能
+# 上一版官方发布的内置技能正文哈希：仅当本地正文未被用户修改过（仍等于上一版官方正文）时自动升级到当前 DEFAULT_SKILLS；
+# 每次发布新版内置技能后，需把此处更新为“发布前”的正文哈希，否则旧安装不会自动升级。
 _BUILTIN_SKILL_OFFICIAL_HASHES: dict[str, str] = {
-    "skill-general": "24ff70c4de3e14fdb5416096853a54fd0bf8b1cd14ed10e7ca3b3660d402b3dc",
-    "skill-TW": "db92d25ad7a029c68d773b78d0903b1b9c68b1f4309e70dbe996e4e0c1384b52",
+    "skill-general": "032bc97f0ef7af7dddb0632f765746fe1517a8899a03b96f5aae8a4213b0f4a0",
+    "skill-TW": "99d1fdd4fd7b5a69ef91cdc344d9d3117da3214cd4b1548de972fc05b8256108",
     "skill-DC": "4f8fcb824f31938b9f0675d0d87f731f72a69bf01488a32ac4b681e411bc6b3e",
-    "skill-TZ": "c072c8a5d15d705a7f18a52cc8bb72f45cd8ae1261bad4afaa18df66b93e2bb5",
-    "skill-BZ": "3ebc851855bcc512ae4a18581094ce07a60fac27f39967af0434190e674f76b5",
+    "skill-TZ": "59793b90160cc3fac7cfb4dcaa6b25a18efc42eb12dde3608f73000def32e7d0",
+    "skill-BZ": "7b6b782889f67d72eaf499cff7ff20bbe9551d823e2c09272caf764505474fc1",
     "skill-XT": "a1664d4ebd860c968785a34fe54cd206efcbc109d0eb142d1a595b356cf61b7c",
-    "skill-FM": "87aba7d4b0b886230548dad0fa730de5fd1128ba6dcb18778b56718213b15255",
+    "skill-FM": "e11b9280771c702a0d9bfab8c928f2dc2afe563fa8cf4e1d00014a706df98e0d",
     "skill-CY": "d6107dacdbe0cd027ab08601c4a95583a5a84123257366fa019e8a9c22b2e498",
     "skill-XSE": "e03bacb885c7a7552aa0b8d3deb11ac2071061f7bcea94f80a86d75ce9c05613",
-    "skill-HC": "970187992ce7110bd04084534466249e2557a2cd8081b515577dc24881559702",
+    "skill-HC": "2892fe1baef8cd762da1854020c6b5bd152821bd846024e2409b13ec855e7d66",
     "skill-CC": "8938e77665a4d1a986c67663a51965b21daa98865a12bff1d2abfe128bcebde1",
-    "skill-YZ": "cb6c45810896d715bd275ceb314b48291f7d24155d84563363057a046e5ecaee",
+    "skill-YZ": "d37cbb3be3e133f49b0b5d172bfacbbb736b274a97611f17719681f8b8c154eb",
     "skill-HL": "6f70f54f55f85679d95af36e8ac36d0af909c5172c86616558989e41766d8cd1",
 }
 
@@ -755,6 +758,11 @@ CATEGORY_DOC_TYPES = {
     "危重护理记录单": "BZ",
     "分娩安全核查记录": "HC",
     "手术安全核查记录": "HC",
+    "催产引产记录": "CY",
+    "分娩记录": "FM",
+    "待产记录": "DC",
+    "产程记录": "CC",
+    "出生记录": "XSE",
     "手术清点记录": "*",
     "其他": "*",
     "总原则": "*",
@@ -800,25 +808,43 @@ def _seed_knowledge_files(collection: MarkdownCollection) -> int:
         return 0
     count = 0
     for item in _preset_standards():
+        if _save_preset_knowledge(collection, item):
+            count += 1
+    return count
+
+
+def _save_preset_knowledge(collection: MarkdownCollection, item: dict[str, Any]) -> bool:
+    """按预设条目写入一条知识库文件；返回是否写入。"""
+    sid = str(item.get("id") or "").strip()
+    text = str(item.get("text") or "").strip()
+    if not sid or not text:
+        return False
+    category = str(item.get("category") or "其他").strip()
+    doc_types = str(item.get("doc_type_code") or CATEGORY_DOC_TYPES.get(category, "*") or "*")
+    collection.save(
+        sid,
+        meta={
+            "title": f"{category}：{text[:22]}{'…' if len(text) > 22 else ''}",
+            "category": category,
+            "doc_types": [x.strip() for x in doc_types.split(",") if x.strip()],
+            "score": item.get("score"),
+            # 只默认启用已映射为自动审核项（mapped）；候选/仅人工/超范围条款默认停用，由管理员审阅后手动开启
+            "enabled": str(item.get("disposition") or "").strip() == "mapped",
+        },
+        body=_preset_body(item),
+    )
+    return True
+
+
+def _seed_missing_knowledge_presets(collection: MarkdownCollection) -> int:
+    """为已有知识库补充后续版本新增的内置条目（如 QS-96～QS-103），不覆盖用户已有条目。"""
+    count = 0
+    for item in _preset_standards():
         sid = str(item.get("id") or "").strip()
-        text = str(item.get("text") or "").strip()
-        if not sid or not text:
+        if not sid or collection.get(sid) is not None:
             continue
-        category = str(item.get("category") or "其他").strip()
-        doc_types = str(item.get("doc_type_code") or CATEGORY_DOC_TYPES.get(category, "*") or "*")
-        collection.save(
-            sid,
-            meta={
-                "title": f"{category}：{text[:22]}{'…' if len(text) > 22 else ''}",
-                "category": category,
-                "doc_types": [x.strip() for x in doc_types.split(",") if x.strip()],
-                "score": item.get("score"),
-                # 只默认启用已映射为自动审核项（mapped）；候选/仅人工/超范围条款默认停用，由管理员审阅后手动开启
-                "enabled": str(item.get("disposition") or "").strip() == "mapped",
-            },
-            body=_preset_body(item),
-        )
-        count += 1
+        if _save_preset_knowledge(collection, item):
+            count += 1
     return count
 
 
@@ -880,6 +906,7 @@ class V8Store:
         _write_skill_files(paths, self.skills)
         _seed_knowledge_files(self.knowledge)
         _migrate_knowledge_presets(paths, self.knowledge)
+        _seed_missing_knowledge_presets(self.knowledge)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -1401,6 +1428,19 @@ class V8Store:
         doc_id = finding.get("document_id")
         if doc_id not in (None, ""):
             return ("id", str(doc_id))
+        # 跨文书问题按关联文书 ID 集合区分，避免涉及不同文书的两个跨文书问题被当作同一文书而误合并
+        related = finding.get("related_docs")
+        if related is None:
+            related = finding.get("related_docs_json")
+        if isinstance(related, str):
+            try:
+                related = json.loads(related)
+            except ValueError:
+                related = []
+        if isinstance(related, list):
+            ids = sorted(str(d.get("document_id")) for d in related if isinstance(d, dict) and d.get("document_id") is not None)
+            if ids:
+                return ("cross", ",".join(ids))
         return ("cross", "")
 
     @staticmethod

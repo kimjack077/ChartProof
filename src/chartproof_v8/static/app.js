@@ -611,7 +611,7 @@
         <div class="row-between">
           <div>
             <div style="font-weight:700;margin-bottom:3px;">${esc(o.llm_status || "大模型状态未知")}</div>
-            <div class="muted xs">技能包 ${o.skills || 0} 个 · 知识库 ${o.knowledge || 0} 条 · 越用越懂本科室口径：每次反馈都可生成知识/技能草稿并存入版本历史。</div>
+            <div class="muted xs">技能包 ${o.skills_enabled ?? 0}/${o.skills || 0} 个启用 · 知识库 ${o.knowledge_enabled ?? 0}/${o.knowledge || 0} 条启用 · 越用越懂本科室口径：每次反馈都可生成知识/技能草稿并存入版本历史。</div>
           </div>
           <div class="row">
             <button class="btn btn-sm" data-action="go-skills">查看技能包</button>

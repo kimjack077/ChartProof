@@ -47,6 +47,10 @@ def _is_retryable_error(message: str) -> bool:
     lowered = text.lower()
     if "模型不存在" in text or "model not found" in lowered or "does not exist" in lowered:
         return False
+    # 配额/限流类错误（429、tpm exhausted、quota_exceeded）在 1.5 秒后重试同一批 provider 只会再次失败，
+    # 直接按“本轮不再重试”处理，让整次调用尽快失败并提示用户稍后再试
+    if "接口返回 429" in text or "quota_exceeded" in lowered or "tpm exhausted" in lowered or "rate limit" in lowered:
+        return False
     return True
 
 

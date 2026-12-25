@@ -91,10 +91,10 @@ def test_v8_seed_skills_and_knowledge_and_version_archive(tmp_path):
         skills = store.skills.list()
         kb = store.knowledge.list()
         assert len(skills) == 13  # 全局 + 12 类文书
-        assert len(kb) == 95
+        assert len(kb) == 103  # 95 条台账 + 8 条系统补充规则
         assert {s["id"] for s in skills} >= {"skill-general", "skill-BZ", "skill-CC", "skill-FM", "skill-TW"}
         kb_ids = {e["id"] for e in kb}
-        assert {"QS-01", "QS-51", "QS-95"} <= kb_ids
+        assert {"QS-01", "QS-51", "QS-95", "QS-96", "QS-103"} <= kb_ids
         assert (paths.skills_dir / "skill-BZ.md").is_file()
         assert (paths.knowledge_dir / "QS-51.md").is_file()
 
@@ -783,7 +783,18 @@ def test_v8_llm_error_switching_cancel_and_explicit_reasoning_param(tmp_path, mo
         monkeypatch.setattr("chartproof_v8.llm.time.sleep", lambda _s: None)
         with pytest.raises(LlmError):
             client.complete("hello", call_type="test")
-        assert attempts == ["m1", "m2", "m1", "m2"]  # 限流/网络等可重试错误重试一轮
+        assert attempts == ["m1", "m2"]  # 限流/配额耗尽只切换 provider，不再空等一轮重试
+
+        attempts.clear()
+
+        def fail_timeout(provider, messages, **kwargs):
+            attempts.append(provider["model"])
+            raise LlmError("模型响应超时（超过 5 秒未收到新输出，已接收 0 字）")
+
+        monkeypatch.setattr(client, "_post_messages", fail_timeout)
+        with pytest.raises(LlmError):
+            client.complete("hello", call_type="test")
+        assert attempts == ["m1", "m2", "m1", "m2"]  # 网络超时仍重试一轮
 
         stats_before = store.llm_call_stats()
         cancel_event = threading.Event()
@@ -1576,7 +1587,7 @@ def test_v8_web_api_end_to_end_with_fake_llm(tmp_path):
         status, health = http("/api/health")
         assert status == 200 and health["service"] == "chartproof-v8"
         status, overview = http("/api/overview")
-        assert status == 200 and overview["skills"] == 13 and overview["knowledge"] == 95
+        assert status == 200 and overview["skills"] == 13 and overview["knowledge"] == 103
 
         status, created = http("/api/cases", "POST", {"patient_name": "网页测试患者", "inpatient_no": "W8-001"})
         case_id = created["case"]["id"]

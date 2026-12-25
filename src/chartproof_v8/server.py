@@ -82,6 +82,8 @@ class V8App:
         self.store = V8Store(paths)
         self.client = LlmClient(paths, self.store)
         self.lock = threading.RLock()
+        # 智能审核耗时 1-2 分钟，单独用一把锁串行化审核请求，避免阻塞反馈/知识库等短操作
+        self.audit_lock = threading.RLock()
         self.progress: dict[str, Any] | None = None
         self._cancel_event: threading.Event | None = None
         self._cancel_pending_until: float = 0.0
@@ -160,7 +162,9 @@ class V8App:
                     "feedback_pending": sum(1 for f in feedback if f.get("status") == "pending"),
                     "feedback_total": len(feedback),
                     "skills": len(self.store.skills.list()),
+                    "skills_enabled": len(self.store.skills.list(enabled_only=True)),
                     "knowledge": len(self.store.knowledge.list()),
+                    "knowledge_enabled": len(self.store.knowledge.list(enabled_only=True)),
                     "llm_enabled": self.client.enabled,
                     "llm_configured": configured,
                     "llm_ready": bool(self.client.enabled and configured),
@@ -460,7 +464,7 @@ class V8App:
                 }
             )
             try:
-                with self.lock:
+                with self.audit_lock:
                     try:
                         result = run_audit(self.paths, self.store, self.client, case_id, document_id=doc_id, cancel_event=cancel_event)
                     except LlmCancelled:

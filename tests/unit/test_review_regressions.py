@@ -304,13 +304,43 @@ def test_kb_seed_only_enables_mapped_and_strips_dev_notes(tmp_path):
     try:
         entries = store.knowledge.list()
         enabled = [e for e in entries if e["enabled"]]
-        assert len(entries) == 95
-        assert len(enabled) == 19
+        assert len(entries) == 103
+        assert len(enabled) == 27
+        # 系统补充的 8 条 mapped 规则覆盖此前启用数为 0 的五类文书
+        enabled_types = {t for e in enabled for t in (e.get("doc_types") or [])}
+        assert {"CY", "FM", "DC", "CC", "XSE"} <= enabled_types
+        qs96 = store.knowledge.get("QS-96")
+        assert qs96 and qs96["enabled"] is True and "CY" in (qs96.get("doc_types") or [])
         qs02 = store.knowledge.get("QS-02")
         assert qs02 and "检查提示" not in qs02["body"] and "R-TW-01" not in qs02["body"] and qs02["enabled"] is True
         assert store.knowledge.get("QS-75")["enabled"] is False
     finally:
         store.close()
+
+
+def test_kb_missing_preset_seeding_restores_new_entries_without_overwriting_user_edits(tmp_path):
+    paths, store = _new_store(tmp_path)
+    try:
+        # 模拟旧版本数据目录：缺少新增条目，且用户改过 QS-02 正文
+        for sid in ("QS-96", "QS-97", "QS-98", "QS-99", "QS-100", "QS-101", "QS-102", "QS-103"):
+            store.knowledge.delete(sid)
+        store.knowledge.save("QS-02", body="## 评价标准\n用户自定义正文")
+        assert store.knowledge.get("QS-96") is None
+        store.close()
+
+        reopened = V8Store(paths)
+        try:
+            assert reopened.knowledge.get("QS-96")["enabled"] is True
+            assert "用户自定义正文" in reopened.knowledge.get("QS-02")["body"]
+            assert len(reopened.knowledge.list()) == 103
+        finally:
+            reopened.close()
+        return
+    finally:
+        try:
+            store.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 def test_rule_ref_strict_whitelist_blocks_legacy_r_ids():
@@ -657,5 +687,116 @@ def test_move_document_moves_direct_findings_and_cleans_dependent_cross(tmp_path
         assert [d["id"] for d in store.list_documents(case_b["id"])] == [doc_a]
         with pytest.raises(ValueError):
             store.move_document(doc_a, 999999)
+    finally:
+        store.close()
+
+
+def test_evidence_segments_support_bare_prefix_title_and_trailing_note():
+    """模型实际输出的证据格式：[DC] 待产记录：…；BZ P22：…；XT P1：…（全单仅此1条）。"""
+    from chartproof_v8.audit import _split_evidence_segments, _verify_evidence
+
+    docs = [
+        {"id": 5, "title": "待产记录", "doc_type": "DC", "page_count": 1},
+        {"id": 6, "title": "危重单", "doc_type": "BZ", "page_count": 30},
+        {"id": 9, "title": "血糖记录单", "doc_type": "XT", "page_count": 1},
+    ]
+    known = {"DC", "BZ", "XT", "待产记录", "危重单", "血糖记录单"}
+    segments = _split_evidence_segments(
+        "[DC] 待产记录：生育史: G 3 P 1 A 0 L1；BZ P22：血压(mmHg)=110/98；XT P1：空腹 5.5（全单仅此1条）",
+        known_tags=known,
+    )
+    assert [s[0] for s in segments] == ["DC", "BZ", "XT"]
+    assert segments[1][1] == 22
+    assert segments[2][2].startswith("空腹")
+
+    masked_pages = {
+        (5, 1): "表头 生育史: G 3 P 1 A 0 L1 床号：待01",
+        (6, 22): "21:00 体温36.5 血压(mmHg)=110/98",
+        (9, 1): "2026-12-17 22:06:35 空腹 5.5",
+    }
+    evidence = "[DC] 待产记录：生育史: G 3 P 1 A 0 L1；BZ P22：血压(mmHg)=110/98"
+    assert _verify_evidence(evidence, None, None, masked_pages, "", docs=docs) is True
+    # 尾部括号说明不应导致核验失败
+    assert _verify_evidence("XT P1：2026-12-17 22:06:35 空腹 5.5（全单仅此1条）", 9, 1, masked_pages, "", docs=docs) is True
+    # 归属到待产记录的问题不能借用危重单里的同名片段通过核验
+    assert _verify_evidence("BZ P22：血压(mmHg)=110/98", 5, 1, masked_pages, "", docs=docs) is False
+
+
+def test_quota_error_is_not_retried_but_timeout_is():
+    """429/配额耗尽不应再空等一轮重试；真正的网络超时仍允许重试。"""
+    from chartproof_v8.llm import _is_retryable_error
+
+    assert _is_retryable_error('接口返回 429：{"error":{"message":"resource pool tpm exhausted","type":"quota_exceeded_error"}}') is False
+    assert _is_retryable_error("模型响应超时（超过 120 秒未收到新输出，已接收 0 字）") is True
+
+
+def test_evidence_token_coverage_and_timeline_line_hit():
+    """表格行合并书写与跨文书时间线行证据的核验兜底。"""
+    from chartproof_v8.audit import _strip_punct_ws, _verify_evidence
+
+    docs = [
+        {"id": 6, "title": "危重单", "doc_type": "BZ", "page_count": 30},
+        {"id": 7, "title": "生命体征记录单", "doc_type": "TZ", "page_count": 3},
+    ]
+    masked_pages = {
+        (6, 22): "| 时间 | 病情变化及护理记录 | 血压(mmHg) |\n|---|---|---|\n| 21:00 | 患者安静 | 110/98 |",
+        (6, 1): "| 日期 | 时间 | 入量（ml）-项目 |",
+        (7, 3): "| 日期时间 | 生命体征 | 数值 |\n|---|---|---|\n| 12-06 21:00 | 血压 | 110/98 |",
+    }
+    digest = (
+        "## 三、跨文书统一时间线\n"
+        "[BZ P22] 时间=21:00 | 病情变化及护理记录-血压(mmHg)=110/98\n"
+        "[TZ P3] 时间=12-06 21:00 | 生命体征-血压-mmHg=110/98"
+    )
+    evidence = "[BZ P22] 21:00 病情变化及护理记录-血压(mmHg)=110/98；[TZ P3] 12-06 21:00 生命体征-血压-mmHg=110/98"
+    # 跨文书：页面原文不连续，但带 TAG 的时间线行命中
+    assert _verify_evidence(evidence, None, None, masked_pages, _strip_punct_ws(digest), docs=docs, masked_digest=digest) is True
+    # 归属到危重单：整句不连续，但同页各词均出现
+    assert _verify_evidence("[BZ P22] 21:00 110/98", 6, 22, masked_pages, "", docs=docs) is True
+    # 表格列名证据：去掉“表格列名：”后与表头一致
+    assert _verify_evidence("[BZ P1] 表格列名：日期|时间|入量（ml）-项目", 6, 1, masked_pages, "", docs=docs) is True
+    # 同页不存在的数值不能通过
+    assert _verify_evidence("[BZ P22] 21:00 血压 200/120", 6, 22, masked_pages, "", docs=docs) is False
+
+
+def test_evidence_title_then_page_marker_format():
+    """DeepSeek 系模型常写“[BZ] 危重单 P22：21:00 …；同页08:00 …”，需去掉标题+页码前缀后核验。"""
+    from chartproof_v8.audit import _verify_evidence
+
+    docs = [{"id": 6, "title": "危重单", "doc_type": "BZ", "page_count": 30}]
+    masked_pages = {
+        (6, 20): "| 时间 | 入量 | 病情变化及护理记录 |\n|---|---|---|\n| 06:00 | 阿托西班4ml/h | 持续泵入顺利 |\n| 08:00 | 阿托西班24ml/h | 静脉泵入顺利 |",
+        (6, 1): "| 日期 | 时间 | 入量（ml）-项目 | 病情变化及护理记录-体温℃ | ... | 病情变化及护理记录 |",
+    }
+    assert _verify_evidence("[BZ] 危重单 P20：06:00 阿托西班4ml/h持续泵入顺利；同页08:00 阿托西班24ml/h静脉泵入顺利", 6, 20, masked_pages, "", docs=docs) is True
+    assert _verify_evidence("[BZ] 危重单表格列：|日期|时间|入量（ml）-项目|病情变化及护理记录-体温℃|...|病情变化及护理记录|", 6, 1, masked_pages, "", docs=docs) is True
+
+
+def test_cross_document_findings_merge_only_within_same_related_docs(tmp_path):
+    """涉及不同文书的跨文书问题不得因“同为跨文书 + 标题相同”而误合并。"""
+    _paths, store = _new_store(tmp_path)
+    try:
+        case = store.create_case({"patient_name": "跨文书合并", "inpatient_no": "X1"})
+        d1 = _add_doc(store, case["id"], "分娩记录", "FM", "|破膜时间|\n|06:30|")
+        d2 = _add_doc(store, case["id"], "催产引产", "CY", "|破膜时间|\n|07:10|")
+        d3 = _add_doc(store, case["id"], "出生记录", "XSE", "|出生时间|\n|08:00|")
+        base = {"severity": "高", "category": "跨文书矛盾", "title": "破膜时间不一致", "document_id": None, "document_title": "跨文书", "reason": "r", "suggestion": ""}
+        rel_a = [{"document_id": d1, "title": "分娩记录", "page": 1}, {"document_id": d2, "title": "催产引产", "page": 1}]
+        rel_b = [{"document_id": d1, "title": "分娩记录", "page": 1}, {"document_id": d3, "title": "出生记录", "page": 1}]
+        run1 = store.create_audit_run(case["id"])
+        res1 = store.merge_findings(
+            case["id"],
+            run1,
+            [{**base, "evidence": "分娩记录破膜时间 06:30，出生记录 07:10", "related_docs": rel_b}],
+        )
+        assert res1["added"] == 1 and len(store.list_findings(case["id"])) == 1
+
+        # 旧逻辑下（跨文书键过宽）这条会因“标题相同 + 证据高度相似”以 0.8 分误命中 rel_b 那条；新逻辑必须新增而不是覆盖
+        run2 = store.create_audit_run(case["id"])
+        res2 = store.merge_findings(case["id"], run2, [{**base, "evidence": "分娩记录破膜时间 06:30，催产引产 07:10", "related_docs": rel_a}])
+        assert res2["matched"] == 0 and res2["added"] == 1
+        rows = store.list_findings(case["id"])
+        assert len(rows) == 1  # rel_b 的 pending 旧记录按“本次未再出现”清理，保留本次 rel_a 的新记录
+        assert {d["document_id"] for d in json.loads(rows[0]["related_docs_json"])} == {d1, d2}
     finally:
         store.close()

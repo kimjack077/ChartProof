@@ -702,6 +702,7 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
     typo_counts: Counter[str] = Counter()
     narrow_bp_events: list[str] = []
     dup_ts_rows: list[str] = []
+    key_outcome_parts: list[str] = []
     analgesia_count = 0
     pain_score_count = 0
     gpal_values_by_doc: dict[str, str] = {}
@@ -776,6 +777,13 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
                     dup_ts_rows.append(f"{doc_label}: {ts}")
 
         full_text = "\n".join(full_doc_text_parts)
+        # 关键结局（分娩时间/Apgar/出生体重）单独注入指标区，帮助模型闭合“异常→分娩”链条
+        for outcome_pattern in (r"胎儿娩出时间[^\n]{0,60}", r"胎盘娩出时间[^\n]{0,60}", r"Apgar[^\n]{0,80}"):
+            outcome_match = re.search(outcome_pattern, full_text)
+            if outcome_match:
+                outcome_text = outcome_match.group(0).strip()
+                if outcome_text and outcome_text not in key_outcome_parts:
+                    key_outcome_parts.append(outcome_text)
         # 分娩镇痛仅统计肯定性记录，排除“未行分娩镇痛/无分娩镇痛”和栏位标题类否定表述
         for m in re.finditer(r"分娩镇痛", full_text):
             prefix_text = full_text[max(0, m.start() - 4): m.start()]
@@ -805,6 +813,8 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
     metrics["typo_counts"] = dict(typo_counts)
     metrics["gpal_by_doc"] = gpal_values_by_doc
     metrics["gpal_conflict"] = len(set(gpal_values_by_doc.values())) > 1
+    if key_outcome_parts:
+        metrics["key_outcomes"] = "；".join(key_outcome_parts[:6])
     if narrow_bp_events:
         metrics["narrow_pulse_pressure_bp"] = narrow_bp_events[:10]
     if dup_ts_rows:

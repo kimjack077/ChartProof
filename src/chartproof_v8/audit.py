@@ -19,6 +19,9 @@ from .util import now_iso, safe_filename
 ALLOWED_CATEGORIES = ("跨文书矛盾", "记录缺失", "临床逻辑", "时间错误", "术语规范", "其他")
 ALLOWED_SEVERITIES = ("高", "中", "低")
 MARKDOWN_FORMAT_MARK = "解析增强版v2"  # 解析格式标记：缺少该标记的旧文书在下次审核时按新版解析重建 Markdown
+# 超大病例保护：云端模型上下文约 1M tokens（中文约 1 字≈1 token）；摘要包超过阈值时按文书轮流压缩表格原文，避免整包超限
+MAX_DIGEST_CHARS = 800_000
+MAX_TABLE_CHARS_WHEN_LARGE = 500_000
 
 
 # ------------------------------------------------------------------ PDF 导入与预览
@@ -856,13 +859,14 @@ def _build_audit_prompt(
 1. 只报告确实存在、临床质控需要核实或修改的问题，最多 50 条，按严重程度从高到低排序；
 2. evidence 必须逐字来自上面的摘要包或对应文书，不得改写、编造；
 3. rule_ref 只能填写上方第二节技能（如方括号/标题后列出的 skill- 开头 ID）或第三节知识条目方括号中**实际列出**的 ID，原样照抄，严禁编造未列出的编号；没有明确引用依据时必须留空字符串 ""。document_title 在同类型多份文书时请带上对应 #编号 标签或确保 evidence 能唯一定位该文书；
-{focus_rule}{missing_no}. 判断某信息“未记录/缺失/未见”前，必须核对该文书全部字段与全部列，不得只看备注列就判定缺失：①逐列核对表格中独立的剂量、滴数/滴速、血压、胎位、检查者/签名、备注等列（例如“遵医嘱静滴缩宫素”所在行的剂量列、滴数列已有数值时，不得判为“未记录剂量、滴速”）；②核对页首/页眉与其他字段（出生时间、性别、病案号、清宫术过程与效果、镇痛效果等常记录在开头或备注中）；③核对前后相邻时间行的复查与转归（处理后下一行已记录胎心恢复、NST 反应型或效果评价时，不得判为“无复查/无处理闭环”，确需提示时只指出具体哪次异常后缺少处理或评价）；④分娩记录已写“分娩镇痛：椎管内麻醉”时不得称“未记录给药/镇痛方式”（只可指出具体药物、疼痛评分或效果评价缺失）；备注已记述清宫术过程与清出组织量、产后观察记录已列阴道出血量时，不得称“清宫/出血量缺失”；
+{focus_rule}{missing_no}. 判断某信息“未记录/缺失/未见”前，必须核对该文书全部字段与全部列，不得只看备注列就判定缺失：①逐列核对表格中独立的剂量、滴数/滴速、血压、胎位、检查者/签名、备注等列（例如“遵医嘱静滴缩宫素”所在行的剂量列、滴数列已有数值时，不得判为“未记录剂量、滴速”）；②核对页首/页眉与其他字段（出生时间、性别、病案号、清宫术过程与效果、镇痛效果等常记录在开头或备注中）；③核对前后相邻时间行的复查与转归（处理后下一行已记录胎心恢复、NST 反应型或效果评价时，不得判为“无复查/无处理闭环”；异常所在行或相邻行已记录吸氧、停滴/调速缩宫素、改变体位、汇报医师等任一措施时即视为已处理，不得因“仅吸氧”“未停滴”判“处理措施不完整”；确需提示时只指出具体哪次异常后缺少处理或评价）；④分娩记录已写“分娩镇痛：椎管内麻醉”时不得称“未记录给药/镇痛方式”（只可指出具体药物、疼痛评分或效果评价缺失）；备注已记述清宫术过程与清出组织量、产后观察记录已列阴道出血量时，不得称“清宫/出血量缺失”；
+⑤含大量“是/否”勾选项的核查类表单（如安全核查记录）的勾选状态通常不体现在 PDF 文字层：文字层同时出现“是…否”时，不得推断为已勾选，不得作为跨文书矛盾的证据；确需提示只能列为低严重级别并注明“需人工核对原图勾选”；
 ⑥所有文书类型的手写签名、手写勾选痕迹、手写日期通常不体现在 PDF 文字层：不得因文字层看不到就判定“签名空白/记录者签名缺失/未勾选/核查结果缺失”，确需提示只能列为低严重级别并注明“需人工核对原图签名”，且 evidence 不得仅引用签名栏标签；只有全文所有相关位置均无该信息时才可报告，并在 reason 中写明已核对的列/位置；
 {thorough_no}. evidence 必须逐字引用摘要包或原文中包含关键数值/字段的片段（表格行请带列名或整行关键字段），不得改写或编造；evidence 无法在原文核实的条目不要输出；
 {dedupe_no}. 同一问题只输出一条：同一缺失项、同一异常事件或同一句话的不同表述必须合并（例如“无疼痛评分”与“缺复评记录”合并为一条），保留信息最全的表述，禁止换一种说法重复列出；
 {freq_no}. 报告“记录频次不足/间隔不连续/长时间空档”前，必须逐日逐时段核对原文中的记录时间点，并在 reason 中写明缺失的具体日期或时段；未逐条核实不得凭印象报告（例如原文每日实际记录多次体温时，不得称“仅1-2次/日”）；
 {delivery_no}. 核对产程时限时按 24 小时制仔细计算：若第一、第二、第三产程时长之和等于总产程，且各产程时长与宫缩规律、宫口开全、胎儿娩出、胎盘娩出时间点相符，不得报告“产程时限不自洽”；破膜晚于宫口开全属于常见正常过程，不得判为时间颠倒或矛盾；核对出血量/出入量等合计时须逐项相加（“未测量”项不参与求和），相加结果与合计一致时不得报告“合计与逐次之和不符”；
-{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON（最多 50 条）；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告（正常过程白名单：临产/破膜/规律宫缩早于入院登记属于常见就诊过程，不得判为时间倒置；同一记录行合并书写产后结局概要，或记录行末患者已分娩，不得判为时间矛盾或要求后续复查；患者转床换床、短时多次调泵属于正常时序推进，不得仅凭此判矛盾）；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；生命体征每 4 小时记录频次仅适用于危重/病重患者，非危重患者不得套用病重频次标准；{tw_rule}
+{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON（最多 50 条）；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告（正常过程白名单：临产/破膜/规律宫缩早于入院登记属于常见就诊过程，不得判为时间倒置；同一记录行合并书写产后结局概要，或记录行末患者已分娩，不得判为时间矛盾或要求后续复查；患者转床换床、短时多次调泵属于正常时序推进，不得仅凭此判矛盾）；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；生命体征每 4 小时记录频次仅适用于危重/病重患者，非危重患者不得套用病重频次标准；入院表头/首页诊断中的孕周为入院时点，病程记录中的孕周为动态值，两者相差≤1周不判矛盾，≥2周或方向相反才提示；确定临产时间以安全核查表“确定临产”阶段为准，不要用分娩记录的“宫缩规律时间”反推；产程记录异常事件处理后下一行已记录 NST 反应型、胎心恢复或效果好转时，不得判为无复查/无处理闭环（例如 22:15 NST 反应欠佳→22:24 静推二联→22:40 NST 反应型属于已闭环）；催产/待产/产程记录中异常胎心后，只要后续任一时间行再次记录了胎心（含恢复正常的数值）即视为已复查，不得判“无复查”；末次异常胎心距分娩<10分钟时，也不判“无复查”；{tw_rule}
 {confirmed_no}. findings 只允许输出经核实**确实成立**的问题；如果核实后不成立、予以撤回或无需修改，必须直接从 findings 数组中删除，严禁输出“此条不成立/予以撤回/无需修改”这类对象；
 {no_finding_no}. 没有发现问题时输出 {{"findings":[]}}。"""
     return system, prompt
@@ -880,56 +884,130 @@ def _verify_evidence(
     page: int | None,
     masked_pages: dict[tuple[Any, int], str],
     masked_digest_norm: str,
+    docs: list[dict[str, Any]] | None = None,
+    masked_digest: str = "",
 ) -> bool:
+    """逐段核验证据。
+
+    摘要包证据常写成 ``[BZ P60] 01:00 …；[BZ P60] 04:00 …``，整条字符串不可能在页文本中连续出现；
+    这里按“；/换行”切段、去掉 [TAG P#] 前缀后逐段核验，跨文书证据按 TAG 映射到对应文书。
+    """
     if "本页全空列" in str(evidence or ""):
         return False
-    q = _strip_punct_ws(evidence)
-    if not q:
+    doc_list = docs or []
+    segments = _split_evidence_segments(evidence, known_tags=set(_doc_tag_map(doc_list)))
+    if not segments:
         return False
-    if document_id is not None:
-        exact = [t for (did, pno), t in masked_pages.items() if did == document_id and page is not None and pno == page]
-        all_doc = [t for (did, _pno), t in masked_pages.items() if did == document_id]
-        candidates = exact or all_doc
-        return any(q in _strip_punct_ws(_real_page_text(t)) for t in candidates)
-    return q in masked_digest_norm or any(q in _strip_punct_ws(_real_page_text(text)) for text in masked_pages.values())
+
+    def _segment_ok(tag: str, seg_page: int | None, segment: str) -> bool:
+        candidates_text = _segment_text_candidates(segment, doc_list)
+        if not candidates_text:
+            return True
+        # 词覆盖兜底需要保留原始分隔符，不能用已去标点的候选文本
+        raw_for_tokens = _EVID_ELLIPSIS_RE.sub("", _EVID_LABEL_PREFIX_RE.sub("", _strip_evidence_prefixes(segment, doc_list))).strip()
+        target_ids: list[Any] = []
+        if document_id is not None:
+            target_ids = [document_id]
+        elif tag:
+            target_ids = _doc_ids_for_tag(tag, doc_list)
+        if target_ids:
+            # 已归属到具体文书（或证据段自带 TAG）：只在该文书内核验，不能借用其他文书的同名片段蒙混过关
+            for target_id in target_ids:
+                exact = [
+                    text
+                    for (did, pno), text in masked_pages.items()
+                    if did == target_id and seg_page is not None and pno == seg_page
+                ]
+                page_norms = [
+                    _strip_punct_ws(_real_page_text(text))
+                    for text in (exact or [text for (did, _pno), text in masked_pages.items() if did == target_id])
+                ]
+                for q in candidates_text:
+                    if any(q in page_norm for page_norm in page_norms):
+                        return True
+                    # 跨文书时间线行由页面原文合成（“[BZ P22] 列名=值 | …”），带 TAG 命中同样有依据
+                    if document_id is None and _digest_tagged_line_hit(q, tag, masked_digest):
+                        return True
+                    # 同一页内按词覆盖兜底：模型常把一行多列合并书写，整句不连续但每个词都在该页
+                    if any(_tokens_covered(raw_for_tokens, page_norm) for page_norm in page_norms):
+                        return True
+            return False
+        # 跨文书且无标签：先查摘要包，再查全部页文本（同页词覆盖兜底）
+        for q in candidates_text:
+            if q in masked_digest_norm:
+                return True
+        for text in masked_pages.values():
+            page_norm = _strip_punct_ws(_real_page_text(text))
+            if any(q in page_norm for q in candidates_text) or _tokens_covered(raw_for_tokens, page_norm):
+                return True
+        return False
+
+    return all(_segment_ok(tag, seg_page, segment) for tag, seg_page, segment in segments)
 
 
-def _locate_evidence_page(masked_pages: dict[tuple[Any, int], str], document_id: Any, preferred_page: int | None, q: str) -> int | None:
-    """证据在指定页未命中时，按同文书实际命中页自动修正页码。"""
-    if len(q) < 4:
+def _locate_evidence_page(masked_pages: dict[tuple[Any, int], str], document_id: Any, preferred_page: int | None, q: str, docs: list[dict[str, Any]] | None = None) -> int | None:
+    """证据在指定页未命中时，按同文书实际命中页自动修正页码；多段证据以第一段定位。"""
+    segments = _split_evidence_segments(q, known_tags=set(_doc_tag_map(docs or [])))
+    if not segments:
         return preferred_page
+    _, seg_page, segment = segments[0]
+    candidates_text = _segment_text_candidates(segment, docs or [])
+    if not candidates_text:
+        return seg_page or preferred_page
     pages = sorted(pno for (did, pno) in masked_pages if did == document_id)
+    page_norm = {pno: _strip_punct_ws(_real_page_text(masked_pages.get((document_id, pno), ""))) for pno in pages}
     if preferred_page is not None and preferred_page in pages:
-        if q in _strip_punct_ws(_real_page_text(masked_pages.get((document_id, preferred_page), ""))):
+        if any(cand in page_norm[preferred_page] for cand in candidates_text):
             return preferred_page
     for pno in pages:
-        if q in _strip_punct_ws(_real_page_text(masked_pages.get((document_id, pno), ""))):
+        if any(cand in page_norm[pno] for cand in candidates_text):
             return pno
-    return preferred_page
+    return seg_page or preferred_page
 
 
 def _related_evidence_docs(docs: list[dict[str, Any]], masked_pages: dict[tuple[Any, int], str], q: str, text_hint: str, matched_doc: dict[str, Any] | None) -> list[dict[str, Any]]:
     """跨文书问题关联的实际证据文书与页码列表（用于前端跨文书筛选、定位、删除依赖）。"""
     related: list[dict[str, Any]] = []
     seen: set[Any] = set()
-    for d in docs:
-        did = d.get("id")
-        if did is None:
-            continue
-        title = str(d.get("title") or "")
-        hit_page: int | None = None
-        if len(q) >= 4:
-            for (k, pno), t in sorted(masked_pages.items(), key=lambda item: item[0][1]):
-                if k == did and q in _strip_punct_ws(_real_page_text(t)):
-                    hit_page = int(pno)
-                    break
-        if hit_page is None and title and title in text_hint:
-            hit_page = 1
-        if hit_page is None and matched_doc is not None and matched_doc.get("id") == did:
-            hit_page = 1
-        if hit_page is not None and did not in seen:
+    by_id = {d.get("id"): d for d in docs if d.get("id") is not None}
+    for tag, seg_page, segment in _split_evidence_segments(q, known_tags=set(_doc_tag_map(docs))):
+        candidates_text = _segment_text_candidates(segment, docs)
+        qq = candidates_text[0] if candidates_text else ""
+        targets: list[dict[str, Any]] = []
+        if tag:
+            targets = [by_id[i] for i in _doc_ids_for_tag(tag, docs) if i in by_id]
+        if not targets:
+            # 无标签的跨文书证据段：标题出现在 document_title/evidence/reason 中的文书全部纳入（矛盾至少涉及两份文书）
+            title_targets = [d for d in docs if str(d.get("title") or "") and str(d.get("title") or "") in text_hint]
+            if title_targets:
+                targets = title_targets
+            elif matched_doc is not None:
+                targets = [matched_doc]
+            elif candidates_text:
+                # 标题也无法定位时，按“哪份文书的页面包含该段证据”兜底
+                for d in docs:
+                    did0 = d.get("id")
+                    if did0 is None:
+                        continue
+                    if any(
+                        key == did0 and any(cand in _strip_punct_ws(_real_page_text(text)) for cand in candidates_text)
+                        for key, text in masked_pages.items()
+                    ):
+                        targets.append(d)
+        for target in targets:
+            did = target.get("id")
+            if did is None or did in seen:
+                continue
+            hit_page = seg_page
+            if candidates_text:
+                for (key, pno), text in sorted(masked_pages.items(), key=lambda item: item[0][1]):
+                    if key == did and any(cand in _strip_punct_ws(_real_page_text(text)) for cand in candidates_text):
+                        hit_page = int(pno)
+                        break
+            if hit_page is None:
+                hit_page = 1
             seen.add(did)
-            related.append({"document_id": did, "title": title, "page": hit_page})
+            related.append({"document_id": did, "title": str(target.get("title") or ""), "page": hit_page})
     return related
 
 
@@ -1081,6 +1159,208 @@ def _filter_rule_ref(rule_ref: str, valid_rule_refs: set[str] | None) -> str:
     return "、".join(kept)
 
 
+_FREQ_KEYWORDS = ("记录频次", "频次不足", "记录空档", "空档", "记录间隔", "长时间无记录", "间隔过长", "未按频次")
+_EVID_PREFIX_RE = re.compile(r"^\s*[\[【]\s*([A-Za-z]{2,5}(?:#\d+)?)\s*(?:P\s*(\d+))?\s*[\]】]\s*")
+# 无括号的“BZ P22：…”“DC：…”写法；仅当标签命中已知文书类型/标题时才当作前缀，避免把 NST/GPAL 等正文误当标签
+_BARE_EVID_PREFIX_RE = re.compile(r"^\s*([A-Za-z]{2,5}(?:#\d+)?)\s*(?:P\s*(\d+))?\s*[:：]\s*")
+_TRAILING_PAREN_RE = re.compile(r"[（(][^（）()]*[）)]\s*$")
+# 模型给表格列名/表头加的说明性前缀，核验时去掉；末尾省略号同理
+_EVID_LABEL_PREFIX_RE = re.compile(r"^\s*(?:表格列名|表头字段|表格列|表列|表头|列名|表格栏目|字段)\s*[:：]\s*")
+_EVID_ELLIPSIS_RE = re.compile(r"(?:……|\.\.\.|…)\s*$")
+# 标题之后的页码标记：“危重单 P22：…”“P5：…”；以及“同页08:00 …”“本页 …”
+_EVID_PAGE_PREFIX_RE = re.compile(r"^\s*(?:P\s*\d+|第\s*\d+\s*页)\s*[:：]?\s*")
+_EVID_SAME_PAGE_RE = re.compile(r"^\s*(?:同页|本页)\s*(?:\d{1,2}:\d{2})?\s*[:：]?\s*")
+_EVID_TOKEN_SPLIT_RE = re.compile(r"[\s|｜,，、;；=\-—]+")
+
+
+def _doc_ids_for_tag(tag: str, docs: list[dict[str, Any]]) -> list[Any]:
+    """按 TAG（文书类型/标题/#编号）找出全部匹配文书 ID；同类型多份时可能不止一个。"""
+    raw = str(tag or "").strip().upper()
+    if not raw:
+        return []
+    ids: list[Any] = []
+    for d in docs or []:
+        doc_id = d.get("id")
+        if doc_id is None:
+            continue
+        code = str(d.get("doc_type") or "").strip().upper()
+        title = str(d.get("title") or "").strip()
+        hash_id = f"{code}#{doc_id}"
+        if raw in (code, title.upper(), hash_id):
+            ids.append(doc_id)
+    return ids
+
+
+def _tokens_covered(candidate: str, page_norm: str) -> bool:
+    """表格行证据常被模型合并多列书写（“17:00 安宝8d/分静滴顺利”），整句不连续但每个词都在同一页。
+
+    作为整句匹配失败后的兜底：按空白/分隔符切词，长度≥2 的词必须全部出现在同一页文本中。
+    """
+    tokens = [_strip_punct_ws(t) for t in _EVID_TOKEN_SPLIT_RE.split(str(candidate or "")) if len(t.strip()) >= 2]
+    tokens = [t for t in tokens if t]
+    if not tokens:
+        return False
+    return all(t in page_norm for t in tokens)
+
+
+def _digest_tagged_line_hit(candidate: str, tag: str, masked_digest: str) -> bool:
+    """跨文书时间线行（“[BZ P22] 列名=值 | …”）由页面原文合成，带 TAG 的时间线行命中同样视为有原文依据。"""
+    if not masked_digest or not tag:
+        return False
+    prefix_re = re.compile(r"^\s*[\[【]\s*" + re.escape(tag) + r"\s*(?:P\s*\d+)?\s*[\]】]")
+
+    def _norm(value: str) -> str:
+        # 时间线行含“列名=值 | …”等分隔符，比对时两侧都去掉全部标点
+        return re.sub(r"[\W_]+", "", str(value or ""))
+
+    target = _norm(candidate)
+    if not target:
+        return False
+    for line in str(masked_digest).splitlines():
+        if prefix_re.match(line) and target in _norm(line):
+            return True
+    return False
+
+
+def _strip_evidence_prefixes(segment: str, docs: list[dict[str, Any]]) -> str:
+    """去掉证据段开头的文书标题与页码标记（“危重单 P22：…”“同页08:00 …”“P5：…”），保留原始分隔符。"""
+    text = str(segment or "").strip()
+    changed = True
+    while changed:
+        changed = False
+        for d in docs or []:
+            title = str(d.get("title") or "").strip()
+            if title and text.startswith(title):
+                rest = text[len(title):].lstrip("：:—- ")
+                if rest and rest != text:
+                    text = rest
+                    changed = True
+                    break
+        page_stripped = _EVID_PAGE_PREFIX_RE.sub("", text)
+        if page_stripped != text and page_stripped.strip():
+            text = page_stripped.strip()
+            changed = True
+        same_page_stripped = _EVID_SAME_PAGE_RE.sub("", text)
+        if same_page_stripped != text and same_page_stripped.strip():
+            text = same_page_stripped.strip()
+            changed = True
+    return text
+
+
+def _segment_text_candidates(segment: str, docs: list[dict[str, Any]]) -> list[str]:
+    """证据段的可核验文本候选：去掉紧跟 TAG 的文书标题前缀与尾部括号注释后逐级尝试。
+
+    模型常把“（全单仅此1条）”“（全表未见…列）”这类说明写进 evidence，或写成“待产记录：生育史…”，
+    直接整段匹配会永远失败；这里生成“原文 → 去标题前缀 → 去尾注 → 两者都去”的候选序列。
+    """
+    text = _strip_evidence_prefixes(segment, docs)
+    bases: list[str] = [text]
+    # 去掉模型自加的“表格列名：”“表头：”说明前缀与末尾省略号
+    labeled = _EVID_LABEL_PREFIX_RE.sub("", text).strip()
+    if labeled and labeled != text:
+        bases.append(labeled)
+    variants: list[str] = []
+    for base in bases:
+        variants.append(base)
+        trimmed = _EVID_ELLIPSIS_RE.sub("", base).strip()
+        if trimmed and trimmed != base:
+            variants.append(trimmed)
+        # 对每个基础变体逐级去掉尾部括号注释（“（全表未见…列）”）
+        current = base
+        while True:
+            match = _TRAILING_PAREN_RE.search(current)
+            if not match:
+                break
+            current = current[: match.start()].strip()
+            if current:
+                variants.append(current)
+        first_paren = re.search(r"[（(]", base)
+        if first_paren and first_paren.start() >= 4:
+            variants.append(base[: first_paren.start()].strip())
+    out: list[str] = []
+    seen: set[str] = set()
+    for variant in variants:
+        q = _strip_punct_ws(variant)
+        if len(q) >= 4 and q not in seen:
+            seen.add(q)
+            out.append(q)
+    return out
+
+
+def _normalize_finding_title(title: str) -> str:
+    """归一化问题标题：去掉模型编造的 D 日期标签、具体时间段与页码，用于同一问题去重。"""
+    text = str(title or "")
+    text = re.sub(r"(?<![A-Za-z])D\d+", "", text)
+    text = re.sub(r"\d{1,2}:\d{2}", "HH:MM", text)
+    text = re.sub(r"第?\s*\d+\s*页", "", text)
+    text = re.sub(r"[\s：:，,。.；;、（）()【】\[\]]+", "", text)
+    return text.strip()
+
+
+def _is_frequency_finding(title: str, reason: str) -> bool:
+    """识别“记录频次不足/空档/间隔过长”类问题，后端按文书聚合，避免逐日重复。"""
+    text = f"{title or ''} {reason or ''}"
+    return any(keyword in text for keyword in _FREQ_KEYWORDS)
+
+
+def _restore_title_dates(title: str, session: Any) -> str:
+    """把标题里的裸 D 标签还原为真实日期；超出会话范围的标签改为“某日”，避免 D50 这类幻觉日期直接展示。"""
+    text = str(title or "")
+    reverse = getattr(session, "reverse", {}) or {}
+    date_by_delta: dict[int, str] = {}
+    for token, raw in reverse.items():
+        match = re.fullmatch(r"【D(\d+)(?:_\d+)?】", str(token))
+        if match:
+            date_by_delta[int(match.group(1))] = str(raw)
+
+    def repl(match: re.Match[str]) -> str:
+        return date_by_delta.get(int(match.group(1)), "某日")
+
+    return re.sub(r"(?<![A-Za-z])D(\d+)", repl, text)
+
+
+def _split_evidence_segments(evidence: str, known_tags: set[str] | None = None) -> list[tuple[str, int | None, str]]:
+    """把多段证据拆成 (文书标签, 页码, 纯文本)；兼容 [BZ P60] / 【DC】 / BZ P22： 等摘要包前缀。"""
+    segments: list[tuple[str, int | None, str]] = []
+    tags = {str(t).strip().upper() for t in (known_tags or set()) if str(t or "").strip()}
+    for raw in re.split(r"[；;\n]+", str(evidence or "")):
+        segment = raw.strip()
+        if not segment:
+            continue
+        tag = ""
+        page: int | None = None
+        match = _EVID_PREFIX_RE.match(segment)
+        if match:
+            tag = match.group(1).upper()
+            page = int(match.group(2)) if match.group(2) else None
+            segment = segment[match.end():].strip()
+        else:
+            bare = _BARE_EVID_PREFIX_RE.match(segment)
+            if bare and (not tags or bare.group(1).upper() in tags):
+                tag = bare.group(1).upper()
+                page = int(bare.group(2)) if bare.group(2) else None
+                segment = segment[bare.end():].strip()
+        if segment:
+            segments.append((tag, page, segment))
+    return segments
+
+
+def _doc_tag_map(docs: list[dict[str, Any]]) -> dict[str, Any]:
+    """文书类型/标题 -> 文书 ID，用于跨文书证据按 TAG 定位。"""
+    mapping: dict[str, Any] = {}
+    for doc in docs or []:
+        doc_id = doc.get("id")
+        if doc_id is None:
+            continue
+        tag = str(doc.get("doc_type") or "").upper()
+        if tag:
+            mapping[tag] = doc_id
+        title = str(doc.get("title") or "").strip()
+        if title:
+            mapping[title] = doc_id
+    return mapping
+
+
 def _parse_findings(
     answer: str,
     *,
@@ -1096,8 +1376,7 @@ def _parse_findings(
     if not isinstance(raw, list):
         raise ValueError("模型返回格式不正确：缺少 findings 数组")
     digest_norm = _strip_punct_ws(masked_digest)
-    findings: list[dict[str, Any]] = []
-    seen: set[tuple[str, str, str]] = set()
+    parsed: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
             continue
@@ -1128,16 +1407,16 @@ def _parse_findings(
                 page = 1
         q = _strip_punct_ws(evidence)
         if is_cross:
-            related_docs = _related_evidence_docs(docs, masked_pages, q, f"{doc_title_raw} {evidence} {reason}", doc)
+            related_docs = _related_evidence_docs(docs, masked_pages, evidence, f"{doc_title_raw} {evidence} {reason}", doc)
             # 跨文书矛盾统一不挂单一 document_id，前端按跨文书筛选/定位/删除依赖处理
             doc = None
             page = None
         elif doc is not None and q:
-            page = _locate_evidence_page(masked_pages, doc.get("id"), page, q)
-        verified = _verify_evidence(evidence, doc.get("id") if doc else None, page, masked_pages, digest_norm)
+            page = _locate_evidence_page(masked_pages, doc.get("id"), page, evidence, docs)
+        verified = _verify_evidence(evidence, doc.get("id") if doc else None, page, masked_pages, digest_norm, docs=docs, masked_digest=masked_digest)
         suggestion = str(item.get("suggestion") or "").strip()
         rule_ref = str(item.get("rule_ref") or item.get("kb_ref") or item.get("skill_ref") or "").strip()
-        title = session.restore(title)
+        title = _restore_title_dates(session.restore(title), session)
         evidence = session.restore(evidence)
         reason = session.restore(reason)
         suggestion = session.restore(suggestion)
@@ -1148,11 +1427,7 @@ def _parse_findings(
         if verified and _MISSING_CLAIM_RE.search(f"{title} {reason}") and not re.search(r"\d", evidence) and len(q) <= 14:
             # “缺失/空白/未签名”类结论不能靠签名栏标签本身的子串匹配证明成立
             verified = False
-        key = (category, title, q)
-        if key in seen:
-            continue
-        seen.add(key)
-        findings.append(
+        parsed.append(
             {
                 "severity": severity,
                 "category": category,
@@ -1168,6 +1443,63 @@ def _parse_findings(
                 "related_docs": related_docs,
             }
         )
+
+    # 1) 频次类问题按文书聚合：模型常把每个夜间空档逐日列成一条，后端合并为一条并列出时段。
+    frequency_groups: dict[tuple[Any, str], list[dict[str, Any]]] = {}
+    normal: list[dict[str, Any]] = []
+    for finding in parsed:
+        if _is_frequency_finding(str(finding.get("title") or ""), str(finding.get("reason") or "")):
+            frequency_groups.setdefault((finding.get("document_id"), str(finding.get("category") or "")), []).append(finding)
+        else:
+            normal.append(finding)
+
+    findings: list[dict[str, Any]] = []
+    seen: set[tuple[str, Any, str, str]] = set()
+    for finding in normal:
+        key = (
+            str(finding.get("category") or ""),
+            finding.get("document_id"),
+            _normalize_finding_title(str(finding.get("title") or "")),
+            _strip_punct_ws(str(finding.get("evidence") or "")),
+        )
+        if key in seen:
+            continue
+        seen.add(key)
+        findings.append(finding)
+
+    for (_doc_id, _category), items in frequency_groups.items():
+        severity_order = {"高": 0, "中": 1, "低": 2}
+        items.sort(key=lambda f: (severity_order.get(str(f.get("severity")), 3), str(f.get("title") or "")))
+        base = dict(items[0])
+        if len(items) > 1:
+            spans: list[str] = []
+            for item in items:
+                match = re.search(
+                    r"(?:D\d+\s*)?\d{1,2}:\d{2}\s*(?:至|到|-|—)\s*(?:D\d+\s*)?\d{1,2}:\d{2}",
+                    str(item.get("title") or ""),
+                )
+                span = match.group(0) if match else str(item.get("title") or "")
+                if span and span not in spans:
+                    spans.append(span)
+            base["title"] = f"{base.get('document_title') or '文书'}记录频次不足（{len(items)}处）"
+            base["reason"] = (
+                f"同一文书共 {len(items)} 处记录间隔超过标准："
+                + "；".join(spans[:12])
+                + (f" 等 {len(spans)} 处" if len(spans) > 12 else "")
+                + "。"
+                + str(base.get("reason") or "")
+            )
+            base["suggestion"] = "按病重/病危记录频次要求补全上述时段的记录，或在护理记录中说明未测原因。"
+            # 频次类引用对齐：QS-52 只支持“每班至少 1 次”，每 4 小时要求应引用 skill-BZ 或 QS-106。
+            if "每4小时" in str(base.get("reason") or "") and str(base.get("rule_ref") or "") == "QS-52":
+                base["rule_ref"] = "QS-106" if (valid_rule_refs and "QS-106" in valid_rule_refs) else "skill-BZ"
+        findings.append(base)
+
+    # 2) 按严重程度排序并强制不超过 50 条（提示词要求 max 50，后端兜底）。
+    severity_rank = {"高": 0, "中": 1, "低": 2}
+    findings.sort(key=lambda f: severity_rank.get(str(f.get("severity")), 3))
+    if len(findings) > 50:
+        findings = findings[:50]
     return findings
 
 
@@ -1283,8 +1615,14 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         }
     ]
     session = Deidentifier(enabled=mask_on, shift_dates=shift_dates).create_session(identities=identities, admission_date=case.get("admission_date"))
-    # 当前云端模型支持 1M 上下文：全量/聚焦审核都纳入完整时间线与全部页面原文，不再截断表格页
+    # 当前云端模型支持 1M 上下文：全量/聚焦审核都纳入完整时间线与全部页面原文；超大病例超过阈值时按文书轮流压缩表格原文
     raw_digest = digest.to_prompt_text(max_timeline_lines=0, max_snippets=0, max_table_chars=0)
+    if len(raw_digest) > MAX_DIGEST_CHARS:
+        raw_digest = digest.to_prompt_text(max_timeline_lines=0, max_snippets=0, max_table_chars=MAX_TABLE_CHARS_WHEN_LARGE)
+        log_warning(
+            paths,
+            f"病例 case_id={case_id} 摘要包超过 {MAX_DIGEST_CHARS} 字符，已按文书轮流压缩表格原文至 {MAX_TABLE_CHARS_WHEN_LARGE} 字符预算",
+        )
     masked_digest = session.mask(raw_digest)
     masked_pages: dict[tuple[int, int], str] = {}
     for doc, packet in zip(docs, packets, strict=True):
