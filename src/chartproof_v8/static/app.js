@@ -505,17 +505,27 @@
     const risk = caseRisk(c);
     return `
       <div class="case-card risk-${risk.key}">
-        <div style="min-width:0;">
-          <div class="case-title">${esc(c.patient_name || "（未填姓名）")} <span class="case-code mono">${esc(c.case_code || "")}</span> ${riskTag(risk)}</div>
-          <div class="case-meta">住院号 ${esc(c.inpatient_no || "—")} · ${c.documents || 0} 份文书 · 最后审核 ${esc(fmtTimeShort(c.last_audit_at))}</div>
-          <div class="case-stats">
-            ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
-            ${caseAuditBadge(c)}
-            ${badge(`已确认 ${c.findings_accepted || 0}`, "badge-info")}
-            ${badge(`已忽略 ${c.findings_dismissed || 0}`, "badge-muted")}
+        <div class="case-main">
+          <div class="case-title">
+            <span class="case-name">${esc(c.patient_name || "（未填姓名）")}</span>
+            <span class="case-code mono">${esc(c.case_code || "")}</span>
+            ${riskTag(risk)}
+          </div>
+          <div class="case-meta">
+            <span class="nowrap">住院号 ${esc(c.inpatient_no || "—")}</span>
+            <span class="sep">·</span>
+            <span class="nowrap">${c.documents || 0} 份文书</span>
+            <span class="sep">·</span>
+            <span class="nowrap">最后审核 ${esc(fmtTimeShort(c.last_audit_at))}</span>
           </div>
         </div>
-        <div class="row" style="flex-shrink:0;">
+        <div class="case-stats">
+          ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
+          ${caseAuditBadge(c)}
+          ${badge(`已确认 ${c.findings_accepted || 0}`, "badge-info")}
+          ${badge(`已忽略 ${c.findings_dismissed || 0}`, "badge-muted")}
+        </div>
+        <div class="case-actions">
           <button class="btn btn-primary btn-sm" data-action="open-case" data-id="${c.id}">进入审核</button>
           <button class="btn btn-danger btn-sm" data-action="delete-case" data-id="${c.id}">删除</button>
         </div>
@@ -534,9 +544,8 @@
           ${riskTag(risk)}
         </div>
         <div class="pcase-info">
-          <div><span class="k">住院号</span><span class="v">${esc(c.inpatient_no || "—")}</span></div>
-          <div><span class="k">文书数</span><span class="v">${c.documents || 0} 份</span></div>
-          <div><span class="k">最后审核</span><span class="v" title="${esc(fmtTime(c.last_audit_at))}">${esc(fmtRecentTime(c.last_audit_at))}</span></div>
+          <div><span class="k">住院号</span><span class="v" title="${esc(c.inpatient_no || "—")}">${esc(c.inpatient_no || "—")}</span></div>
+          <div><span class="k">文书</span><span class="v">${c.documents || 0} 份</span></div>
         </div>
         <div class="pcase-stats">
           ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
@@ -545,8 +554,8 @@
           ${badge(`已忽略 ${c.findings_dismissed || 0}`, "badge-muted")}
         </div>
         <div class="pcase-foot">
-          <span class="muted xs">创建 ${esc(fmtDate(c.created_at))}</span>
-          <span class="row" style="gap:5px;">
+          <span class="pcase-time muted xs" title="最后审核 ${esc(fmtTime(c.last_audit_at))}">最后审核 ${esc(fmtRecentTime(c.last_audit_at))}</span>
+          <span class="pcase-actions">
             <button class="btn btn-primary btn-xs" data-action="open-case" data-id="${c.id}">进入审核</button>
             <button class="btn btn-danger btn-xs" data-action="delete-case" data-id="${c.id}">删除</button>
           </span>
