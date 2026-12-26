@@ -21,10 +21,13 @@ _TS_MD_RE = re.compile(r"(?<!\d)(\d{1,2})[-/.](\d{1,2})\s+(\d{1,2}):(\d{2})(?!\d
 # 行首时间（PDF 按列拆行时常见：'2026-12-19 容指' / '18:30 松' / '17:30 体温...'）
 _LEAD_FULL_DATE_RE = re.compile(r"^\s*(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:\s*(\d{1,2})[:：](\d{2}))?")
 _LEAD_MD_DT_RE = re.compile(r"^\s*(\d{1,2})[.](\d{1,2})\s+(\d{1,2})[:：](\d{2})(?!\d)")
+_LEAD_CN_MD_DT_RE = re.compile(r"^\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?\s*(\d{1,2})[:：](\d{2})(?!\d)")
 _LEAD_MD_ONLY_RE = re.compile(r"^\s*(\d{1,2})-(\d{1,2})\s*$")
 # 点号/斜杠分隔的纯日期行（“12.20”“12/20”）；仅当下一行是时间行时才当日期行，避免把“5.8”之类数值误当日期
 _LEAD_MD_ONLY_LOOSE_RE = re.compile(r"^\s*(\d{1,2})[/.](\d{1,2})\s*$")
+_LEAD_CN_MD_ONLY_RE = re.compile(r"^\s*(\d{1,2})\s*月\s*(\d{1,2})\s*日?\s*$")
 _LEAD_TIME_RE = re.compile(r"^\s*(\d{1,2})[:：](\d{2})(?!\d)")
+_TS_CN_MD_RE = re.compile(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日?\s*(\d{1,2})[:：](\d{2})(?!\d)")
 # 日期列被窄列拆成两行的 HIS 版面：'2026.1' + '1.28' → 2026-11-28
 _SPLIT_DATE_HEAD_RE = re.compile(r"^\s*(20\d{2})\.(\d)\s*$")
 _SPLIT_DATE_TAIL_RE = re.compile(r"^\s*(\d)\.(\d{1,2})\s*$")
@@ -36,6 +39,7 @@ _HEADER_NOISE = (
     "入量（ml）", "(次/分)", "（次/分）", "入院日期", "入院方式", "婚姻状况", "诊断：", "生命体征：", "床位",
 )
 _BP_RE = re.compile(r"(?<!\d)(\d{2,3})/(\d{2,3})(?!\d)")
+_BP_LABEL_RE = re.compile(r"血压|收缩压|舒张压|脉压|生命体征|(?<![A-Za-z])BP(?![A-Za-z])", re.IGNORECASE)
 _BP_CONTEXT_RE = re.compile(r"血压|收缩压|舒张压|脉压|生命体征|mmHg|(?<![A-Za-z])BP(?![A-Za-z])", re.IGNORECASE)
 _BP_PAGE_CONTEXT_RE = re.compile(r"血压|收缩压|舒张压|脉压|mmHg|(?<![A-Za-z])BP(?![A-Za-z])", re.IGNORECASE)
 _FETAL_RANGE_RE = re.compile(r"(?<!\d)(?:1[6-9]\d|2\d\d)\s*[-~～]\s*\d+|(?<!\d)10\d\s*[-~～]\s*1[4-5]\d(?!\d)")
@@ -191,6 +195,10 @@ def _valid_date(y: int, m: int, d: int) -> tuple[int, int, int] | None:
         return y, m, d
     except ValueError:
         return None
+
+
+def _valid_time(h: int, m: int) -> bool:
+    return 0 <= int(h) <= 23 and 0 <= int(m) <= 59
 
 
 def _is_header_noise(line: str) -> bool:
@@ -386,13 +394,19 @@ def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: in
     if m:
         y, mo, d, hh, mm = m.groups()
         md = _valid_date(int(y), int(mo), int(d))
-        if md:
+        if md and _valid_time(int(hh), int(mm)):
             return f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}"
     m2 = _TS_MD_RE.search(combined)
     if m2:
         mo, d, hh, mm = m2.groups()
         md = _valid_date(int(default_year), int(mo), int(d))
-        if md:
+        if md and _valid_time(int(hh), int(mm)):
+            return f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}"
+    m3 = _TS_CN_MD_RE.search(combined)
+    if m3:
+        mo, d, hh, mm = m3.groups()
+        md = _valid_date(int(default_year), int(mo), int(d))
+        if md and _valid_time(int(hh), int(mm)):
             return f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}"
     date_val = None
     for candidate in (re.sub(r"\s+", "", date_text), re.sub(r"\s+", "", combined[:40])):
@@ -401,11 +415,17 @@ def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: in
             date_val = _valid_date(int(md_date.group(1)), int(md_date.group(2)), int(md_date.group(3)))
             if date_val:
                 break
+    # 中文无年份日期（如 12月31日 23:55）也要能进入表格时间线
+    if date_val is None:
+        cn_date = re.search(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日?", date_text)
+        if cn_date:
+            date_val = _valid_date(int(default_year), int(cn_date.group(1)), int(cn_date.group(2)))
     mt = re.search(r"(\d{1,2})[:：](\d{2})", time_text) or re.search(r"(\d{1,2})[:：](\d{2})", date_text)
     if date_val and mt:
         hh, mm = int(mt.group(1)), int(mt.group(2))
-        if 0 <= hh <= 23 and 0 <= mm <= 59:
+        if _valid_time(hh, mm):
             return f"{date_val[0]:04d}-{date_val[1]:02d}-{date_val[2]:02d} {hh:02d}:{mm:02d}"
+        return ""
     if not mt:
         # 只有日期列、没有时间列的表格（各类评估单）：保留日期级时间戳，避免整表进不了时间线
         if date_val:
@@ -424,11 +444,24 @@ def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], defa
     time_idx = next((i for i, h in enumerate(headers) if "时间" in h and "日期" not in h), None)
     skip_idx = {i for i in (date_idx, time_idx) if i is not None}
     base_year = int(default_year) if default_year else _default_year()
+    # 合并日期单元格在 Markdown 文本中表现为后续行日期列为空：向下继承同组日期，
+    # 否则同组 08/09/10 点记录只会留下每个日期组的第一行。
+    effective_rows = [list(row) for row in rows]
+    if date_idx is not None:
+        last_date = ""
+        for row in effective_rows:
+            cell_value = row[date_idx].strip() if date_idx < len(row) else ""
+            if cell_value:
+                last_date = cell_value
+            elif last_date:
+                while len(row) <= date_idx:
+                    row.append("")
+                row[date_idx] = last_date
     full_marks: list[tuple[int, tuple[int, int, int]]] = []
     yearless_items: list[tuple[int, int, int]] = []
     if date_idx is not None:
-        for r_idx, row in enumerate(rows):
-            date_cell = re.sub(r"\s+", "", row[date_idx] if r_idx < len(rows) and date_idx < len(row) else "")
+        for r_idx, row in enumerate(effective_rows):
+            date_cell = re.sub(r"\s+", "", row[date_idx] if r_idx < len(effective_rows) and date_idx < len(row) else "")
             if not date_cell:
                 continue
             fm = _FULL_DATE_ANY_RE.search(date_cell)
@@ -437,14 +470,14 @@ def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], defa
                 if yd:
                     full_marks.append((r_idx, yd))
                 continue
-            ym = re.search(r"(?<!\d)(\d{1,2})[-/.](\d{1,2})(?!\d)", date_cell)
+            ym = re.search(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日?", date_cell) or re.search(r"(?<!\d)(\d{1,2})[-/.](\d{1,2})(?!\d)", date_cell)
             if ym:
                 yearless_items.append((r_idx, int(ym.group(1)), int(ym.group(2))))
     if previous:
         full_marks.insert(0, (-1, previous))
     row_years = _resolve_yearless_years(yearless_items, full_marks, base_year)
     out: list[str] = []
-    for row_idx, row in enumerate(rows):
+    for row_idx, row in enumerate(effective_rows):
         ts = _markdown_row_timestamp(headers, row, row_years.get(row_idx, base_year))
         if not ts:
             continue
@@ -568,19 +601,26 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None, p
             if current_date is None:
                 current_date = md_full
     def _date_only_match(idx: int) -> re.Match[str] | None:
-        m = _LEAD_MD_ONLY_RE.match(lines[idx])
+        m = _LEAD_MD_ONLY_RE.match(lines[idx]) or _LEAD_CN_MD_ONLY_RE.match(lines[idx])
         if m:
             return m
         m = _LEAD_MD_ONLY_LOOSE_RE.match(lines[idx])
-        if m and idx + 1 < len(lines) and _LEAD_TIME_RE.match(lines[idx + 1]):
-            return m
+        if m:
+            # “5.8”这类独立小数既可能是血糖值也可能是点号日期：仅当月份/日期至少一个为两位数，
+            # 且下一行是合法时间行时才按日期处理，避免把后续记录改写到错误日期。
+            if len(m.group(1)) == 1 and len(m.group(2)) == 1:
+                return None
+            if idx + 1 < len(lines):
+                nt = _LEAD_TIME_RE.match(lines[idx + 1])
+                if nt and _valid_time(int(nt.group(1)), int(nt.group(2))):
+                    return m
         return None
 
     yearless_items: list[tuple[int, int, int]] = []
     for i, ln in enumerate(lines):
         if _FULL_DATE_ANY_RE.search(ln):
             continue
-        ym = _LEAD_MD_DT_RE.match(ln) or _date_only_match(i) or _TS_MD_RE.search(ln)
+        ym = _LEAD_MD_DT_RE.match(ln) or _LEAD_CN_MD_DT_RE.match(ln) or _date_only_match(i) or _TS_MD_RE.search(ln) or _TS_CN_MD_RE.search(ln)
         if ym:
             yearless_items.append((i, int(ym.group(1)), int(ym.group(2))))
     if previous:
@@ -609,6 +649,13 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None, p
         current_parts = [*pending, *([rest] if rest else [])]
         pending = []
 
+    def keep_raw(ln: str) -> None:
+        # 无效时刻不得生成时间点，但原始异常文本不能丢：挂到上一条记录正文或待下一条记录。
+        if current_ts:
+            current_parts.append(ln)
+        elif len(pending) < 3:
+            pending.append(ln)
+
     for i, ln in enumerate(lines):
         if i in resolved:
             current_date = resolved[i]
@@ -620,8 +667,11 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None, p
         mf = _LEAD_FULL_DATE_RE.match(ln)
         if mf:
             md = _valid_date(int(mf.group(1)), int(mf.group(2)), int(mf.group(3))) or current_date
-            if mf.group(4) is not None and md:
+            if mf.group(4) is not None:
                 hh, mm = int(mf.group(4)), int(mf.group(5))
+                if not (md and _valid_time(hh, mm)):
+                    keep_raw(ln)
+                    continue
                 current_date = md
                 rest = ln[mf.end():].strip()
                 start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {hh:02d}:{mm:02d}", rest)
@@ -636,11 +686,24 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None, p
             continue
         mmd = _LEAD_MD_DT_RE.match(ln)
         if mmd:
+            hh, mm = int(mmd.group(3)), int(mmd.group(4))
             md = _valid_date(line_years.get(i, default_year), int(mmd.group(1)), int(mmd.group(2)))
-            if md:
+            if md and _valid_time(hh, mm):
                 current_date = md
-                start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(mmd.group(3)):02d}:{int(mmd.group(4)):02d}", ln[mmd.end():].strip())
-                continue
+                start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {hh:02d}:{mm:02d}", ln[mmd.end():].strip())
+            else:
+                keep_raw(ln)
+            continue
+        mcn = _LEAD_CN_MD_DT_RE.match(ln)
+        if mcn:
+            hh, mm = int(mcn.group(3)), int(mcn.group(4))
+            md = _valid_date(line_years.get(i, default_year), int(mcn.group(1)), int(mcn.group(2)))
+            if md and _valid_time(hh, mm):
+                current_date = md
+                start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {hh:02d}:{mm:02d}", ln[mcn.end():].strip())
+            else:
+                keep_raw(ln)
+            continue
         mdo = _date_only_match(i)
         if mdo:
             md = _valid_date(line_years.get(i, default_year), int(mdo.group(1)), int(mdo.group(2)))
@@ -651,27 +714,45 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None, p
                 pending = []
                 continue
         mt = _LEAD_TIME_RE.match(ln)
-        if mt and current_date:
-            ts = f"{current_date[0]:04d}-{current_date[1]:02d}-{current_date[2]:02d} {int(mt.group(1)):02d}:{int(mt.group(2)):02d}"
-            start(ts, ln[mt.end():].strip())
+        if mt:
+            hh, mm = int(mt.group(1)), int(mt.group(2))
+            if current_date and _valid_time(hh, mm):
+                ts = f"{current_date[0]:04d}-{current_date[1]:02d}-{current_date[2]:02d} {hh:02d}:{mm:02d}"
+                start(ts, ln[mt.end():].strip())
+            else:
+                keep_raw(ln)
             continue
         # 非行首时间戳：兼容“宫缩规律时间：2026-12-20 13:06”等写法
         mfull = _TS_FULL_RE.search(ln)
         if mfull:
             y, mo, d, hh, mm = mfull.groups()
             md = _valid_date(int(y), int(mo), int(d))
-            if md:
+            if md and _valid_time(int(hh), int(mm)):
                 current_date = md
                 start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}", ln)
-                continue
+            else:
+                keep_raw(ln)
+            continue
         mmd2 = _TS_MD_RE.search(ln)
         if mmd2:
             mo, d, hh, mm = mmd2.groups()
             md = _valid_date(line_years.get(i, default_year), int(mo), int(d))
-            if md:
+            if md and _valid_time(int(hh), int(mm)):
                 current_date = md
                 start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}", ln)
-                continue
+            else:
+                keep_raw(ln)
+            continue
+        mcn2 = _TS_CN_MD_RE.search(ln)
+        if mcn2:
+            mo, d, hh, mm = mcn2.groups()
+            md = _valid_date(line_years.get(i, default_year), int(mo), int(d))
+            if md and _valid_time(int(hh), int(mm)):
+                current_date = md
+                start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}", ln)
+            else:
+                keep_raw(ln)
+            continue
         if _is_header_noise(ln):
             continue
         if current_ts:
@@ -780,13 +861,59 @@ def _pain_metrics(text: str) -> tuple[int, int]:
 
 
 def _has_abnormal_fetal_range(text: str) -> bool:
-    """只在胎心/胎心率/FHR 明确语境下判定异常胎心数值范围，避免误伤出血量、血压等范围。"""
+    """只在胎心/胎心率/FHR 明确语境下判定异常胎心数值范围，单位本身不能决定指标来源。"""
     for match in _FETAL_RANGE_RE.finditer(text):
-        before = text[max(0, match.start() - 16): match.start()]
-        after = text[match.end(): match.end() + 12]
-        if _FETAL_BEFORE_RE.search(before) or _FETAL_UNIT_AFTER_RE.search(after):
+        before = text[max(0, match.start() - 18): match.start()]
+        if _FETAL_BEFORE_RE.search(before):
             return True
     return False
+
+
+def _bp_context_ok(page_text: str, start: int, end: int) -> bool:
+    """血压语境必须与数值在同一行（表格中则要求同列列为血压），不能用整页出现过一次血压兜底。"""
+    line_start = page_text.rfind("\n", 0, start) + 1
+    line_end = page_text.find("\n", end)
+    if line_end < 0:
+        line_end = len(page_text)
+    line = page_text[line_start:line_end]
+    local_start = max(0, start - line_start)
+    local_end = min(len(line), end - line_start)
+    before = line[:local_start]
+    after = line[local_end:]
+    # 同一行内必须由明确的血压/生命体征标签直接引出该数值；标签与数值之间不能夹着
+    # 另一个斜线数值（如“血压 120/80 配比 110/98”中的第二个数值不是血压），
+    # 也不能把前一个数值的单位“mmHg”误当成下一个数值的标签。
+    last_label = None
+    for label_match in _BP_LABEL_RE.finditer(before):
+        if local_start - label_match.end() <= 24:
+            last_label = label_match
+    if last_label is not None and not _BP_RE.search(before[last_label.end():]):
+        return True
+    tail_context = _BP_CONTEXT_RE.search(after[:24])
+    if tail_context is not None and not _BP_RE.search(after[: tail_context.start()]):
+        return True
+    # Markdown 表格：数值行的同列列名若为“血压/收缩压/舒张压/BP”等，仍按血压记录处理
+    if "|" not in line:
+        return False
+    lines_before = page_text[:line_start].splitlines()
+    line_idx = len(lines_before)
+    all_lines = page_text.splitlines()
+    header: str | None = None
+    cursor = line_idx - 1
+    while cursor >= 1:
+        if _MD_TABLE_SEP_RE.match(all_lines[cursor] or ""):
+            header = all_lines[cursor - 1]
+            break
+        if "|" not in (all_lines[cursor] or ""):
+            break
+        cursor -= 1
+    if not header:
+        return False
+    prefix = line[:local_start]
+    pipe_count = len(re.findall(r"(?<!\\)\|", prefix))
+    col = pipe_count - 1 if line.lstrip().startswith("|") else pipe_count
+    cells = _split_md_table_row(header)
+    return 0 <= col < len(cells) and bool(_BP_LABEL_RE.search(cells[col]))
 
 
 def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) -> CaseDigest:
@@ -878,14 +1005,12 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
                 if cnt:
                     typo_counts[f"{doc.doc_code}:{bad}"] += cnt
 
-            # 血压脉压差异常（< 20 mmHg）；要求附近或页面表头存在血压语境，避免误抓普通比值/分数
-            page_has_bp_context = bool(_BP_PAGE_CONTEXT_RE.search(page_text))
+            # 血压脉压差异常（< 20 mmHg）；要求同一行/表格同列存在血压语境，避免误抓普通比值/配比
             for bp_match in _BP_RE.finditer(page_text):
                 sbp, dbp = int(bp_match.group(1)), int(bp_match.group(2))
                 if not (70 <= sbp <= 260 and 30 <= dbp <= 160 and (sbp - dbp) < 20):
                     continue
-                window = page_text[max(0, bp_match.start() - 24): min(len(page_text), bp_match.end() + 24)]
-                if not page_has_bp_context and not _BP_CONTEXT_RE.search(window):
+                if not _bp_context_ok(page_text, bp_match.start(), bp_match.end()):
                     continue
                 narrow_bp_events.append(f"{line_code} P{page_no}: {sbp}/{dbp} (脉压={sbp-dbp})")
 

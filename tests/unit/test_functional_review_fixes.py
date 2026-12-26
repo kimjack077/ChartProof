@@ -160,7 +160,7 @@ def test_related_docs_dedupe_repeated_pages_and_rectification_location(db):
         ],
     )[0]
     dto = rectification._finding_dto(store, finding)
-    assert dto["location"] == "待产记录2 第 1 页；护理记录 第 1 页"
+    assert dto["location"] == "待产记录2 第 1 页；待产记录2 第 2 页；护理记录 第 1 页"
 
 
 def test_feedback_draft_update_preserves_existing_metadata(db):

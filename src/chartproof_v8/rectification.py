@@ -33,7 +33,7 @@ PENDING_SIGNER = "待确认责任人"
 SOURCE_UNLOCATED = "unlocated"
 ALLOWED_STATUSES = ("accepted", "pending", "dismissed")
 DEFAULT_STATUSES = ("accepted",)
-SIGNATURE_CACHE_VERSION = 2
+SIGNATURE_CACHE_VERSION = 3
 OCR_DPI = 250
 
 _NAME_RE = re.compile(r"^[\u4e00-\u9fff·]{2,6}$")
@@ -88,15 +88,38 @@ def _is_name_text(value: str, *, allow_combined: bool = False) -> bool:
     return len(text) <= max_len
 
 
-def _split_combined_name(name: str, bbox: list[float]) -> list[tuple[str, list[float]]]:
-    """把 OCR 连成一行的 5 字双签名（如“黄蓉崔志星”）拆成两个姓名及各自 bbox。"""
-    bx0, by0, bx1, by1 = bbox
+def _combined_name_cuts(name: str) -> list[tuple[str, str, float]]:
+    """返回 5 字连写签名所有格式合法的 2+3 / 3+2 拆法，不替调用方猜哪一种是对的名字。"""
+    out: list[tuple[str, str, float]] = []
+    if len(name) != 5:
+        return out
     for cut, ratio in ((2, 0.4), (3, 0.6)):
         left, right = name[:cut], name[cut:]
         if _is_name_text(left) and _is_name_text(right):
-            mid_x = bx0 + (bx1 - bx0) * ratio
-            return [(left, [bx0, by0, mid_x, by1]), (right, [mid_x, by0, bx1, by1])]
-    return []
+            out.append((left, right, ratio))
+    return out
+
+
+def _split_combined_name(
+    name: str,
+    bbox: list[float],
+    roster_names: list[str] | None = None,
+) -> list[tuple[str, list[float]]]:
+    """把 OCR 连成一行的 5 字双签名（如“张士明王芳”）拆成两个姓名及各自 bbox。
+
+    没有名单时只有唯一合法拆法才拆；提供名单时要求两种拆法的两边都能命中名单中的真实姓名，
+    且唯一一种拆法完全命中名单才拆分；存在歧义或不符时返回 []，由匹配阶段转人工确认。
+    """
+    bx0, by0, bx1, by1 = bbox
+    cuts = _combined_name_cuts(name)
+    if roster_names is not None:
+        norm_roster = {_norm_text(x) for x in roster_names if _norm_text(x)}
+        cuts = [(left, right, ratio) for left, right, ratio in cuts if _norm_text(left) in norm_roster and _norm_text(right) in norm_roster]
+    if len(cuts) != 1:
+        return []
+    left, right, ratio = cuts[0]
+    mid_x = bx0 + (bx1 - bx0) * ratio
+    return [(left, [bx0, by0, mid_x, by1]), (right, [mid_x, by0, bx1, by1])]
 
 
 def _strip_evidence_citations(value: str) -> str:
@@ -338,11 +361,9 @@ def _extract_bottom_signers(
     for item in items:
         name = item["name"]
         if len(name) == 5:
-            # 双签字常见的两个 2/3 字姓名被检测成一行，如“黄蓉崔志星”
-            split = _split_combined_name(name, item["bbox"])
-            if not split:
-                continue
-            parts = [{**item, "name": part_name, "bbox": part_bbox} for part_name, part_bbox in split]
+            # 双签字常见的两个 2/3 字姓名被检测成一行，如“王小明李芳”。
+            # OCR 阶段不凭字位硬拆，保留整段交名单按两种拆法核对，避免拆错后精确匹配到另一名护士。
+            parts = [{**item, "combined": True}]
         else:
             parts = [item]
         for part in parts:
@@ -793,10 +814,28 @@ def _edit_distance(a: str, b: str) -> int:
     return prev[lb]
 
 
+def _roster_nurse_for(raw_name: str, nurses: list[dict[str, Any]]) -> dict[str, Any] | None:
+    key = _norm_text(raw_name)
+    if not key:
+        return None
+    for nurse in nurses:
+        name = str(nurse.get("name") or "").strip()
+        if name and _norm_text(name) == key:
+            return nurse
+    for nurse in nurses:
+        name = str(nurse.get("name") or "").strip()
+        if not name:
+            continue
+        if any(_norm_text(alias) == key for alias in (nurse.get("aliases") or [])):
+            return nurse
+    return None
+
+
 def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[str, Any]:
     """把 OCR 识别出的签名姓名与护士名单比对。
 
-    匹配优先级：名单姓名精确匹配 > 已确认别名匹配 > 唯一相近姓名（1 字之差）自动模糊匹配；
+    匹配优先级：名单姓名精确匹配 > 已确认别名匹配 > 连写双签名核对两种拆法 > 唯一相近姓名（1 字之差）自动模糊匹配；
+    连写双签名必须两边都能命中名单且拆法唯一才给出两位候选人供人工确认，不能直接精确导出；
     若存在多个相近姓名则返回 ambiguous 由护士长选择；无相近姓名返回 unmatched。
     返回字段：status / signer（最终责任人姓名）/ nurse_id / ocr_name / candidates / match_note。
     """
@@ -825,12 +864,59 @@ def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[
                 "nurse_id": int(nurse.get("id") or 0) or None,
                 "match_note": f"OCR 识别为“{ocr}”，已按确认过的对应关系匹配到名单“{name}”",
             }
+    if len(key) == 5 and _is_name_text(ocr, allow_combined=True):
+        resolved: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
+        for left, right, _ratio in _combined_name_cuts(ocr):
+            left_nurse = _roster_nurse_for(left, nurses)
+            right_nurse = _roster_nurse_for(right, nurses)
+            if left_nurse and right_nurse and _norm_text(left_nurse.get("name")) != _norm_text(right_nurse.get("name")):
+                resolved.append((left_nurse, right_nurse, left, right))
+        if len(resolved) == 1:
+            left_nurse, right_nurse, _left, _right = resolved[0]
+            names = [str(left_nurse.get("name") or ""), str(right_nurse.get("name") or "")]
+            candidates = [
+                {"id": int(n.get("id") or 0), "name": str(n.get("name") or ""), "distance": 0, "score": 1.0}
+                for n in (left_nurse, right_nurse)
+            ]
+            return {
+                **base,
+                "status": MATCH_AMBIGUOUS,
+                "candidates": candidates,
+                "match_note": f"OCR 识别为“{ocr}”，疑似连写双签名（{'、'.join(names)}），请确认本条问题实际责任人",
+            }
+        if len(resolved) > 1:
+            seen_ids: set[tuple[str, str]] = set()
+            candidates = []
+            split_labels = []
+            for left_nurse, right_nurse, left, right in resolved:
+                split_labels.append(f"{left}+{right}")
+                for nurse in (left_nurse, right_nurse):
+                    marker = (str(nurse.get("id") or ""), str(nurse.get("name") or ""))
+                    if marker in seen_ids:
+                        continue
+                    seen_ids.add(marker)
+                    candidates.append(
+                        {"id": int(nurse.get("id") or 0), "name": str(nurse.get("name") or ""), "distance": 0, "score": 1.0}
+                    )
+            return {
+                **base,
+                "status": MATCH_AMBIGUOUS,
+                "candidates": candidates,
+                "match_note": f"OCR 识别为“{ocr}”，存在多种名单拆分可能（{'、'.join(split_labels)}），请确认对应护士",
+            }
+        return {
+            **base,
+            "status": MATCH_UNMATCHED,
+            "match_note": f"OCR 识别为“{ocr}”，未能可靠拆分为名单中的两位签名护士，请人工确认责任人",
+        }
     scored: list[dict[str, Any]] = []
     for nurse in nurses:
         name = str(nurse.get("name") or "").strip()
         if not name:
             continue
         nurse_key = _norm_text(name)
+        if len(key) > 4 or len(nurse_key) > 4:
+            continue
         max_len = max(len(key), len(nurse_key))
         if max_len < 2:
             continue
@@ -873,6 +959,19 @@ def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str,
     doc_id = finding.get("document_id")
     doc = store.get_document(int(doc_id)) if doc_id else None
     doc_type = str((doc or {}).get("doc_type") or "")
+    # 文书改名后，问题正文和关联位置都应跟随当前文书名称，而不是历史快照
+    current_doc_title = str((doc or {}).get("title") or "").strip()
+    related_docs: list[dict[str, Any]] = []
+    for raw_rel in finding.get("related_docs") or []:
+        if not isinstance(raw_rel, dict):
+            continue
+        rel = dict(raw_rel)
+        rel_id = rel.get("document_id")
+        if rel_id:
+            current_rel = store.get_document(int(rel_id))
+            if current_rel and current_rel.get("title"):
+                rel["title"] = current_rel["title"]
+        related_docs.append(rel)
     dto: dict[str, Any] = {
         "id": int(finding["id"]),
         "case_id": case_id,
@@ -883,11 +982,11 @@ def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str,
         "bed_no": str((case or {}).get("bed_no") or ""),
         "admission_date": str((case or {}).get("admission_date") or ""),
         "document_id": int(doc_id) if doc_id else None,
-        "document_title": str(finding.get("document_title") or (doc or {}).get("title") or ""),
+        "document_title": current_doc_title or str(finding.get("document_title") or ""),
         "doc_type": doc_type,
         "doc_type_name": DOC_TYPE_NAMES.get(doc_type, doc_type or "跨文书"),
         "page_index": int(finding.get("page_index") or 1) if doc_id else None,
-        "related_docs": finding.get("related_docs") or [],
+        "related_docs": related_docs,
         "severity": str(finding.get("severity") or "低"),
         "category": str(finding.get("category") or "其他"),
         "title": str(finding.get("title") or ""),
@@ -901,16 +1000,14 @@ def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str,
         dto["location"] = f"{dto['document_title']} 第 {dto['page_index']} 页"
     else:
         locations: list[str] = []
-        seen_docs: set[Any] = set()
-        for d in dto["related_docs"]:
-            if not isinstance(d, dict):
-                continue
-            # 历史数据里同一文书可能按页重复出现多条，整改单上同一文书只打印一次
-            key = d.get("document_id")
-            if key is not None:
-                if key in seen_docs:
+        seen_locations: set[tuple[Any, Any]] = set()
+        for d in related_docs:
+            # 同一文书同一页重复出现才去重；同一文书的第 1、2 页必须全部保留
+            key = (d.get("document_id"), d.get("page"))
+            if d.get("document_id") is not None:
+                if key in seen_locations:
                     continue
-                seen_docs.add(key)
+                seen_locations.add(key)
             locations.append(f"{d.get('title') or '文书'}" + (f" 第 {d['page']} 页" if d.get("page") else "（页码待核）"))
         dto["location"] = "；".join(locations) or f"{dto['document_title'] or '跨文书'}（页码待核）"
     # 指纹不含可人工调整的责任人；状态、原文、患者和审核批次必须与预览一致。

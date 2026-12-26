@@ -894,8 +894,32 @@ def _migrate_knowledge_presets(paths: V8Paths, collection: MarkdownCollection) -
 
 # ------------------------------------------------------------------ SQLite 存储
 
+class AuditInputChangedError(ValueError):
+    """审核期间病例或文书集合发生变化，本次结果不得写回。"""
+
+
 def _norm_finding_text(value: Any) -> str:
     return re.sub(r"[\s，。；：、（）()【】\[\],.;:!?！？\"'“”‘’\-—_/]", "", str(value or "")).lower()
+
+
+def _canonical_finding_title(value: Any) -> str:
+    """把“未签名/无签名/签名缺失”等同一问题的安全同义写法归一，保留问题对象词。"""
+    text = re.sub(r"\s+", "", str(value or ""))
+    # 后缀式：签名缺失 -> 缺少签名；记录缺失 -> 缺少记录
+    text = re.sub(r"(签字|签署|签名)(?:缺失|遗漏|漏项|不全)", "缺少签名", text)
+    text = re.sub(
+        r"(记录|记载|填写|书写|评估|勾选|测量|监测|核对|标注|注明|登记|执行|记录单|生命体征|血压|体温|脉搏|呼吸|尿量|血糖|胎心)(?:缺失|遗漏|漏项)",
+        r"缺少\1",
+        text,
+    )
+    # 否定式：未签名/无签名/漏签字 -> 缺少签名；未记录/无记录/没有填写 -> 缺少记录/填写
+    text = re.sub(r"(?:没有|未|无|漏)(签字|签署|签名)", "缺少签名", text)
+    text = re.sub(r"(?:没有|未|无|漏)(记录|记载|填写|书写|评估|勾选|测量|监测|核对|标注|注明|登记|执行)", r"缺少\1", text)
+    text = text.replace("漏记", "缺少记录")
+    # 词序式：缺少血压记录 / 未记录血压 / 血压缺少记录 -> 缺少记录血压；便于几种写法互配
+    text = re.sub(r"缺少([\u4e00-\u9fff]{2,10})(记录|填写|评估|监测)", r"缺少\2\1", text)
+    text = re.sub(r"([\u4e00-\u9fff]{2,10})缺少(记录|填写|评估|监测)", r"缺少\2\1", text)
+    return text
 
 
 # 模型证据常见的文书标签/页码前缀（如“[DC P1]”“[HL#101 P1]”“待产记录 P1：”）；
@@ -1181,6 +1205,22 @@ class V8Store:
         rules = self.audit_rules_stamp()
         return "v2:" + hashlib.sha256(json.dumps([base, rules]).encode("utf-8")).hexdigest()
 
+    def audit_content_stamp(self, case_id: int) -> str:
+        """当前病例与全部文书（含页文本）的内容指纹，用于防止审核期间移动/删除文书后写回旧结果。"""
+        with self._lock:
+            case = self._one("SELECT * FROM case_group WHERE id = ?", (case_id,))
+            if case is None:
+                raise KeyError("病例不存在")
+            docs = self._rows("SELECT * FROM document WHERE case_id = ? ORDER BY id", (case_id,))
+            base = self._legacy_audit_input_stamp(case, docs)
+            notes = [(int(d["id"]), str(d.get("doc_type") or ""), str(d.get("parse_note") or "")) for d in docs]
+            page_digests = []
+            for d in docs:
+                page_rows = self._rows("SELECT page_index, text FROM document_page WHERE document_id = ? ORDER BY page_index", (int(d["id"]),))
+                payload = "\n".join(f"{r['page_index']}:{r.get('text') or ''}" for r in page_rows)
+                page_digests.append((int(d["id"]), hashlib.sha256(payload.encode("utf-8")).hexdigest()[:16]))
+            return hashlib.sha256(json.dumps([base, notes, page_digests], ensure_ascii=False).encode("utf-8")).hexdigest()
+
     def case_stats(self, case_id: int) -> dict[str, Any]:
         docs = self.list_documents(case_id)
         findings = self._rows("SELECT severity, status, COUNT(*) AS n FROM finding WHERE case_id = ? GROUP BY severity, status", (case_id,))
@@ -1405,8 +1445,35 @@ class V8Store:
         allowed = self.validate_document_update(data)
         if not allowed:
             return
-        sets = ", ".join(f"{k} = ?" for k in allowed)
-        self._exec(f"UPDATE document SET {sets} WHERE id = ?", tuple(allowed.values()) + (document_id,))
+        with self._lock:
+            doc = self._one("SELECT id, case_id, title FROM document WHERE id = ?", (document_id,))
+            sets = ", ".join(f"{k} = ?" for k in allowed)
+            self.conn.execute(f"UPDATE document SET {sets} WHERE id = ?", tuple(allowed.values()) + (document_id,))
+            if doc is not None and "title" in allowed:
+                new_title = str(allowed["title"])
+                # 问题/关联位置中的旧文书名同步更新，避免整改位置与打印页眉继续使用旧名
+                self.conn.execute("UPDATE finding SET document_title = ? WHERE document_id = ?", (new_title, document_id))
+                rows = self.conn.execute(
+                    "SELECT id, related_docs_json FROM finding WHERE case_id = ?", (int(doc["case_id"]),)
+                ).fetchall()
+                for row in rows:
+                    try:
+                        related = json.loads(row["related_docs_json"] or "[]")
+                    except (ValueError, TypeError):
+                        continue
+                    if not isinstance(related, list):
+                        continue
+                    changed = False
+                    for item in related:
+                        if isinstance(item, dict) and str(item.get("document_id")) == str(document_id) and item.get("title") != new_title:
+                            item["title"] = new_title
+                            changed = True
+                    if changed:
+                        self.conn.execute(
+                            "UPDATE finding SET related_docs_json = ? WHERE id = ?",
+                            (json.dumps(related, ensure_ascii=False), int(row["id"])),
+                        )
+            self.conn.commit()
 
     def move_document(self, document_id: int, target_case_id: int) -> dict[str, Any]:
         """把识别归属错误的文书移动到另一个病例，并同步迁移其直接问题、清理旧病例中依赖它的跨文书结论。"""
@@ -1468,13 +1535,16 @@ class V8Store:
 
     def delete_document(self, document_id: int) -> None:
         with self._lock:
-            doc = self.conn.execute("SELECT id, case_id, stored_path FROM document WHERE id = ?", (document_id,)).fetchone()
+            doc = self.conn.execute("SELECT id, case_id, stored_path, title FROM document WHERE id = ?", (document_id,)).fetchone()
             self.conn.execute("DELETE FROM document_page WHERE document_id = ?", (document_id,))
             self.conn.execute("DELETE FROM document WHERE id = ?", (document_id,))
             if doc is not None:
                 case_id = int(doc["case_id"])
                 # 仅删除“本问题直接归属该文书”或“跨文书结论依赖该文书”的问题，避免误删无关跨文书结论
-                rows = self.conn.execute("SELECT id, document_id, related_docs_json FROM finding WHERE case_id = ?", (case_id,)).fetchall()
+                rows = self.conn.execute("SELECT id, document_id, document_title, related_docs_json, status FROM finding WHERE case_id = ?", (case_id,)).fetchall()
+                remaining_docs = self.conn.execute("SELECT id, title FROM document WHERE case_id = ?", (case_id,)).fetchall()
+                remaining_titles = {_norm_finding_text(row["title"]) for row in remaining_docs}
+                deleted_title = _norm_finding_text(doc["title"])
                 for row in rows:
                     related_ids: set[int] = set()
                     try:
@@ -1487,6 +1557,11 @@ class V8Store:
                         self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
                     elif related_ids and int(document_id) in related_ids:
                         self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
+                    elif str(row["status"] or "pending") == "pending" and row["document_id"] is None and not related_ids:
+                        # 未绑定文书编号的遗留待办：若删除后再无任何文书，或该文书标题已不存在，则清理无法定位的待办
+                        row_title = _norm_finding_text(row["document_title"])
+                        if not remaining_docs or (row_title and row_title == deleted_title and deleted_title not in remaining_titles):
+                            self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
             self.conn.commit()
             stored_path = str(doc["stored_path"] or "") if doc is not None else ""
         self._remove_document_files(document_id, stored_path)
@@ -1632,8 +1707,8 @@ class V8Store:
         """返回已有问题与本次模型问题的匹配分数；0 表示不是同一问题（需同时匹配文书、标题与证据锚点）。"""
         from difflib import SequenceMatcher
 
-        old_title = _norm_finding_text(existing.get("title"))
-        new_title = _norm_finding_text(incoming.get("title"))
+        old_title = _norm_finding_text(_canonical_finding_title(existing.get("title")))
+        new_title = _norm_finding_text(_canonical_finding_title(incoming.get("title")))
         old_ev_raw = _strip_match_evidence_prefix(existing.get("evidence"))
         new_ev_raw = _strip_match_evidence_prefix(incoming.get("evidence"))
         old_evidence = _norm_finding_text(old_ev_raw)
@@ -1716,7 +1791,16 @@ class V8Store:
             return 0.0
         return SequenceMatcher(None, old_evidence, new_evidence).ratio()
 
-    def merge_findings(self, case_id: int, run_id: int, findings: list[dict[str, Any]], *, scope_document_id: int | None = None) -> dict[str, Any]:
+    def merge_findings(
+        self,
+        case_id: int,
+        run_id: int,
+        findings: list[dict[str, Any]],
+        *,
+        scope_document_id: int | None = None,
+        expected_content_stamp: str | None = None,
+        retract_predicate: Any = None,
+    ) -> dict[str, Any]:
         """本次审核与已有问题对账合并：
 
         - 命中已有问题（匹配度 >= 0.72）则更新内容并保留人工状态；
@@ -1724,14 +1808,39 @@ class V8Store:
         - 已确认(accepted)/已忽略(dismissed)的人工结论始终保留；
         - 未命中的机器 pending 旧问题按本次审核范围清理（全量审核=全病例；聚焦审核=该文书）；
         - 新问题追加为 pending。
+        传入 expected_content_stamp 时在同一把锁内先核对病例/文书内容未变化，
+        并在写入前原子清理本次范围内已撤回的 pending 问题，避免审核中输入变化写错病例。
         """
         now = now_iso()
         added = 0
         matched = 0
         suppressed = 0
         removed = 0
+        purged_retracted = 0
         with self._lock:
+            if expected_content_stamp is not None:
+                try:
+                    current_stamp = self.audit_content_stamp(case_id)
+                except KeyError as exc:
+                    raise AuditInputChangedError("审核期间病例已不存在或已被删除，本次审核结果未写回，请重新审核") from exc
+                if current_stamp != expected_content_stamp:
+                    raise AuditInputChangedError("审核期间病例或文书已发生变化（移入、移出、删除或修改文书），本次审核结果未写回，请重新审核")
             existing = self._rows("SELECT * FROM finding WHERE case_id = ? ORDER BY id", (case_id,))
+            if callable(retract_predicate):
+                kept_rows: list[dict[str, Any]] = []
+                for row in existing:
+                    if str(row.get("status") or "pending") != "pending":
+                        kept_rows.append(row)
+                        continue
+                    if scope_document_id is not None and row.get("document_id") != scope_document_id:
+                        kept_rows.append(row)
+                        continue
+                    if retract_predicate(self._decode_finding(dict(row))):
+                        self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
+                        purged_retracted += 1
+                        continue
+                    kept_rows.append(row)
+                existing = kept_rows
             used: set[int] = set()
             for f in findings:
                 severity = f.get("severity") or "低"
@@ -1802,6 +1911,7 @@ class V8Store:
             "removed": removed,
             "retained": len(existing) - matched - removed - suppressed,
             "total": total,
+            "purged_retracted": purged_retracted,
         }
 
     @staticmethod

@@ -26,7 +26,12 @@ def test_combined_five_char_signature_split_supports_three_plus_two_and_rejects_
     # 2+3 拆法（左侧“张士”以“士”结尾不合法）失败时，回退到 3+2 拆法
     split = _split_combined_name("张士明王芳", [0, 0, 100, 10])
     assert split == [("张士明", [0, 0, 60.0, 10]), ("王芳", [60.0, 0, 100, 10])]
-    assert _split_combined_name("黄蓉崔志星", [0, 0, 100, 10]) == [("黄蓉", [0, 0, 40.0, 10]), ("崔志星", [40.0, 0, 100, 10])]
+    assert _split_combined_name("黄蓉崔志星", [0, 0, 100, 10]) == []
+    # 名单能唯一确定拆法时才自动拆分
+    assert _split_combined_name("黄蓉崔志星", [0, 0, 100, 10], ["黄蓉", "崔志星"]) == [
+        ("黄蓉", [0, 0, 40.0, 10]),
+        ("崔志星", [40.0, 0, 100, 10]),
+    ]
     # 无法拆成两个合法姓名时不硬拆
     assert _split_combined_name("检查者签名", [0, 0, 100, 10]) == []
 

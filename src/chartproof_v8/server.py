@@ -11,6 +11,7 @@ import threading
 import time
 import traceback
 import urllib.parse
+import uuid
 import webbrowser
 from email.parser import BytesParser
 from email.policy import default as email_policy
@@ -88,9 +89,167 @@ class V8App:
         self.progress: dict[str, Any] | None = None
         self._cancel_event: threading.Event | None = None
         self._cancel_pending_until: float = 0.0
+        # 按 task_id 跟踪多窗口审核任务：排队状态、队列位置和取消目标互相隔离
+        self._audit_tasks: dict[str, dict[str, Any]] = {}
+        self._audit_tasks_lock = threading.RLock()
+        self._audit_task_seq = 0
 
     def _set_progress(self, info: dict[str, Any] | None) -> None:
         self.progress = info
+
+    def _audit_task_update(self, task_id: str | None, **fields: Any) -> None:
+        if not task_id:
+            return
+        with self._audit_tasks_lock:
+            task = self._audit_tasks.get(task_id)
+            if task is not None:
+                task.update(fields)
+
+    def _prune_audit_tasks_locked(self) -> None:
+        finished = sorted(
+            (t for t in self._audit_tasks.values() if t.get("state") in ("completed", "cancelled", "failed")),
+            key=lambda t: float(t.get("finished_ts") or 0.0),
+            reverse=True,
+        )
+        for task in finished[40:]:
+            self._audit_tasks.pop(str(task.get("task_id") or ""), None)
+
+    def _audit_tasks_snapshot(self) -> list[dict[str, Any]]:
+        with self._audit_tasks_lock:
+            self._prune_audit_tasks_locked()
+            queued = sorted(
+                (t for t in self._audit_tasks.values() if t.get("state") == "queued"),
+                key=lambda t: int(t.get("seq") or 0),
+            )
+            positions = {str(t.get("task_id")): idx for idx, t in enumerate(queued, start=1)}
+            items: list[dict[str, Any]] = []
+            for task in sorted(self._audit_tasks.values(), key=lambda t: int(t.get("seq") or 0)):
+                state = str(task.get("state") or "queued")
+                items.append(
+                    {
+                        "task_id": str(task.get("task_id") or ""),
+                        "stage": "audit",
+                        "case_id": task.get("case_id"),
+                        "case_code": str(task.get("case_code") or ""),
+                        "patient_name": str(task.get("patient_name") or ""),
+                        "scope_label": str(task.get("scope_label") or ""),
+                        "state": state,
+                        "position": positions.get(str(task.get("task_id"))) if state == "queued" else None,
+                        "cancellable": state in ("queued", "running") and not bool(task.get("cancel_requested")),
+                        "cancel_requested": bool(task.get("cancel_requested")),
+                        "message": str(task.get("message") or ""),
+                        "error": str(task.get("error") or ""),
+                        "batch_index": task.get("batch_index"),
+                        "batch_total": task.get("batch_total"),
+                        "batch_success": int(task.get("batch_success") or 0),
+                        "batch_skipped": int(task.get("batch_skipped") or 0),
+                        "batch_failed": int(task.get("batch_failed") or 0),
+                        "batch_processed": task.get("batch_processed"),
+                        "created_at": task.get("created_at"),
+                        "started_at": task.get("started_at"),
+                        "finished_at": task.get("finished_at"),
+                    }
+                )
+            return items
+
+    def _run_audit_locked(
+        self,
+        *,
+        case_id: int,
+        case_row: dict[str, Any],
+        doc_id: int | None,
+        cancel_event: threading.Event,
+        batch_index: int | None,
+        batch_total: int | None,
+        batch_success: int,
+        batch_skipped: int,
+        batch_processed: int | None,
+        batch_failed: int,
+        batch_prefix: str,
+        scope_label: str,
+        task_id: str,
+    ) -> tuple[int, bytes, str, dict[str, str]]:
+        """在已持有 audit_lock 的前提下执行审核并维护进度/任务状态。"""
+        from .util import now_iso
+
+        if task_id and cancel_event.is_set():
+            self._audit_task_update(task_id, state="cancelled", finished_at=now_iso(), finished_ts=time.monotonic(), message="审核已取消")
+            return json_response({"ok": True, "cancelled": True, "error": "审核已取消", "task_id": task_id})
+        self._cancel_pending_until = 0.0
+        self._cancel_event = cancel_event
+        progress_info = {
+            "stage": "audit",
+            "task_id": task_id or None,
+            "case_id": case_id,
+            "cancellable": True,
+            "batch_index": batch_index,
+            "batch_total": batch_total,
+            "batch_success": batch_success,
+            "batch_skipped": batch_skipped,
+            "batch_processed": batch_processed,
+            "batch_failed": batch_failed,
+            "message": f"正在智能审核{batch_prefix}病例 {case_row.get('case_code') or ''} {case_row.get('patient_name') or ''}（{scope_label}，模型可能耗时 1-2 分钟）…",
+        }
+        self._set_progress(progress_info)
+
+        if task_id:
+            with self._audit_tasks_lock:
+                task = self._audit_tasks.get(task_id)
+                if task is not None:
+                    task.update(
+                        state="running",
+                        started_at=now_iso(),
+                        message=progress_info["message"],
+                        batch_success=batch_success,
+                        batch_skipped=batch_skipped,
+                        batch_processed=batch_processed,
+                        batch_failed=batch_failed,
+                    )
+        task_state = "completed"
+        task_error = ""
+        task_message = "审核完成"
+        try:
+            try:
+                result = run_audit(self.paths, self.store, self.client, case_id, document_id=doc_id, cancel_event=cancel_event)
+            except LlmCancelled:
+                task_state = "cancelled"
+                task_message = "审核已取消"
+                log_warning(self.paths, f"智能审核已取消 case_id={case_id}")
+                # 用 200 + cancelled 标记返回，避免浏览器控制台把主动取消记成 HTTP 4xx 错误
+                return json_response({"ok": True, "cancelled": True, "error": "审核已取消", "task_id": task_id or None})
+            except LlmError as exc:
+                task_state = "failed"
+                task_error = str(exc)
+                task_message = f"审核失败：{exc}"
+                log_error(self.paths, f"智能审核失败 case_id={case_id}", exc)
+                raise ApiError(502, str(exc)) from exc
+            except ValueError as exc:
+                task_state = "failed"
+                task_error = str(exc)
+                task_message = f"审核失败：{exc}"
+                log_warning(self.paths, f"智能审核失败 case_id={case_id}: {exc}")
+                raise ApiError(400, str(exc)) from exc
+            task_message = f"审核完成：发现 {int(result.get('findings_count') or 0)} 条问题"
+            return json_response({"ok": True, "result": result, "task_id": task_id or None})
+        except Exception as exc:  # noqa: BLE001
+            if task_state == "completed":
+                task_state = "failed"
+                task_error = str(exc)
+                task_message = f"审核失败：{exc}"
+            raise
+        finally:
+            if task_id:
+                self._audit_task_update(
+                    task_id,
+                    state=task_state,
+                    error=task_error,
+                    message=task_message,
+                    finished_at=now_iso(),
+                    finished_ts=time.monotonic(),
+                )
+            if self._cancel_event is cancel_event:
+                self._cancel_event = None
+            self._set_progress(None)
 
     def close(self) -> None:
         try:
@@ -274,7 +433,7 @@ class V8App:
             return json_response({"feedback": items})
         if path == "/api/live":
             snap = self.client.live_snapshot()
-            return json_response({"ok": True, "progress": self.progress, **snap})
+            return json_response({"ok": True, "progress": self.progress, "tasks": self._audit_tasks_snapshot(), **snap})
         if path == "/api/settings":
             return json_response(self._settings_payload())
         if path == "/api/llm/calls":
@@ -380,6 +539,8 @@ class V8App:
             return json_response(payload)
         m = re.fullmatch(r"/api/cases/(\d+)/audit", path)
         if m:
+            from .util import now_iso
+
             case_id = _int(m.group(1), 0) or 0
             case_row = self.store.get_case(case_id)
             if case_row is None:
@@ -392,49 +553,101 @@ class V8App:
                     raise ApiError(400, "文书参数不正确")
             batch_index = _int(body.get("batch_index"), None)
             batch_total = _int(body.get("batch_total"), None)
+            batch_success = max(0, _int(body.get("batch_success"), 0) or 0)
+            batch_skipped = max(0, _int(body.get("batch_skipped"), 0) or 0)
+            batch_failed = max(0, _int(body.get("batch_failed"), 0) or 0)
+            batch_processed = _int(body.get("batch_processed"), None)
             batch_prefix = ""
             if batch_index and batch_total and batch_total >= 1 and 1 <= batch_index <= batch_total:
                 batch_prefix = f"第 {batch_index}/{batch_total} 个新病例："
+            task_id = str(body.get("task_id") or "").strip()
+            if task_id:
+                task_id = re.sub(r"[^A-Za-z0-9_.:-]", "", task_id)[:80] or uuid.uuid4().hex
             cancel_event = threading.Event()
-            # 兼容用户点击“取消审核”早于审核请求到达服务端的竞态
-            if time.monotonic() < self._cancel_pending_until:
-                cancel_event.set()
             focus_doc = self.store.get_document(doc_id) if doc_id else None
             scope_label = f"《{focus_doc.get('title') or ''}》" if focus_doc else "全量"
+            if task_id:
+                with self._audit_tasks_lock:
+                    self._prune_audit_tasks_locked()
+                    self._audit_task_seq += 1
+                    self._audit_tasks[task_id] = {
+                        "task_id": task_id,
+                        "seq": self._audit_task_seq,
+                        "case_id": case_id,
+                        "case_code": str(case_row.get("case_code") or ""),
+                        "patient_name": str(case_row.get("patient_name") or ""),
+                        "scope_label": scope_label,
+                        "state": "queued",
+                        "cancel_event": cancel_event,
+                        "cancel_requested": False,
+                        "message": f"{batch_prefix}已进入审核队列，等待前一个审核完成…" if batch_prefix else "已进入审核队列，等待前一个审核完成…",
+                        "batch_index": batch_index,
+                        "batch_total": batch_total,
+                        "batch_success": batch_success,
+                        "batch_skipped": batch_skipped,
+                        "batch_failed": batch_failed,
+                        "batch_processed": batch_processed,
+                        "created_at": now_iso(),
+                        "started_at": None,
+                        "finished_at": None,
+                        "finished_ts": 0.0,
+                        "error": "",
+                    }
+            else:
+                # 兼容旧接口/旧客户端：无 task_id 时沿用全局取消事件与提前取消竞态窗口
+                if time.monotonic() < self._cancel_pending_until:
+                    cancel_event.set()
+            common = {
+                "case_id": case_id,
+                "case_row": case_row,
+                "doc_id": doc_id,
+                "cancel_event": cancel_event,
+                "batch_index": batch_index,
+                "batch_total": batch_total,
+                "batch_success": batch_success,
+                "batch_skipped": batch_skipped,
+                "batch_processed": batch_processed,
+                "batch_failed": batch_failed,
+                "batch_prefix": batch_prefix,
+                "scope_label": scope_label,
+            }
+            if task_id:
+                # 排队任务使用可中断的加锁等待：取消排队后本请求立即返回 cancelled，不阻塞到前一个审核结束
+                while not cancel_event.is_set():
+                    if self.audit_lock.acquire(timeout=0.1):
+                        break
+                if cancel_event.is_set():
+                    self._audit_task_update(task_id, state="cancelled", finished_at=now_iso(), finished_ts=time.monotonic(), message="审核已取消")
+                    return json_response({"ok": True, "cancelled": True, "error": "审核已取消", "task_id": task_id})
+                try:
+                    return self._run_audit_locked(**common, task_id=task_id)
+                finally:
+                    self.audit_lock.release()
             # 取消事件与进度必须在持有 audit_lock 后登记：否则排队的第二个审核请求会换掉正在运行的取消事件，
             # 先结束的请求还会清掉后一个请求的进度。
             with self.audit_lock:
-                self._cancel_pending_until = 0.0
-                self._cancel_event = cancel_event
-                self._set_progress(
-                    {
-                        "stage": "audit",
-                        "case_id": case_id,
-                        "cancellable": True,
-                        "batch_index": batch_index,
-                        "batch_total": batch_total,
-                        "message": f"正在智能审核{batch_prefix}病例 {case_row.get('case_code') or ''} {case_row.get('patient_name') or ''}（{scope_label}，模型可能耗时 1-2 分钟）…",
-                    }
-                )
-                try:
-                    try:
-                        result = run_audit(self.paths, self.store, self.client, case_id, document_id=doc_id, cancel_event=cancel_event)
-                    except LlmCancelled:
-                        log_warning(self.paths, f"智能审核已取消 case_id={case_id}")
-                        # 用 200 + cancelled 标记返回，避免浏览器控制台把主动取消记成 HTTP 4xx 错误
-                        return json_response({"ok": True, "cancelled": True, "error": "审核已取消"})
-                    except LlmError as exc:
-                        log_error(self.paths, f"智能审核失败 case_id={case_id}", exc)
-                        raise ApiError(502, str(exc)) from exc
-                    except ValueError as exc:
-                        log_warning(self.paths, f"智能审核失败 case_id={case_id}: {exc}")
-                        raise ApiError(400, str(exc)) from exc
-                finally:
-                    if self._cancel_event is cancel_event:
-                        self._cancel_event = None
-                    self._set_progress(None)
-            return json_response({"ok": True, "result": result})
+                return self._run_audit_locked(**common, task_id="")
         if path == "/api/audit/cancel":
+            body = req.read_json()
+            task_id = str(body.get("task_id") or "").strip()
+            if task_id:
+                from .util import now_iso
+
+                with self._audit_tasks_lock:
+                    task = self._audit_tasks.get(task_id)
+                    if task is None or task.get("state") not in ("queued", "running"):
+                        return json_response({"ok": True, "cancelled": False, "task_id": task_id, "error": "审核任务不存在或已结束"})
+                    event = task.get("cancel_event")
+                    if isinstance(event, threading.Event):
+                        event.set()
+                    task["cancel_requested"] = True
+                    if task.get("state") == "queued":
+                        task["state"] = "cancelled"
+                        task["message"] = "审核已取消"
+                        task["finished_at"] = now_iso()
+                        task["finished_ts"] = time.monotonic()
+                    state = str(task.get("state") or "")
+                return json_response({"ok": True, "cancelled": True, "task_id": task_id, "state": state})
             event = self._cancel_event
             if event is not None:
                 event.set()

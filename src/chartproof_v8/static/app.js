@@ -60,12 +60,22 @@
     aiBaselineSeq: 0,
     busyCancellable: false,
     stopBatch: false,
+    currentAuditTaskId: null,
+    busyBatch: false,
   };
   let aiLiveTimer = null;
+  let routeSeq = 0;
+  let caseLoadSeq = 0;
   let modalCloseCallback = null;
   const toastQueue = [];
 
   // ------------------------------------------------------------------ 工具
+  function genTaskId() {
+    try {
+      if (window.crypto && typeof window.crypto.randomUUID === "function") return window.crypto.randomUUID();
+    } catch (e) { /* ignore */ }
+    return `task-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`;
+  }
   function esc(v) {
     return String(v === null || v === undefined ? "" : v).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
   }
@@ -167,22 +177,50 @@
       return;
     }
     const stage = String(progress.stage || "");
-    const currentRaw = Number(progress.current ?? progress.batch_index ?? 0);
+    const currentRaw = Number(progress.current ?? progress.index ?? progress.batch_index ?? 0);
     const totalRaw = Number(progress.total ?? progress.batch_total ?? 0);
     const current = Number.isFinite(currentRaw) ? currentRaw : 0;
     const total = Number.isFinite(totalRaw) ? totalRaw : 0;
+    const queued = progress.queued === true || String(progress.state || "") === "queued";
+    const clamp = (value) => Math.max(0, Math.min(total, value));
     let text = "";
     let pct = null;
     if (stage === "import" && total > 0) {
-      const done = Math.max(0, Math.min(total, current));
-      pct = Math.round((done / total) * 100);
-      text = `导入进度 ${done}/${total} 份 PDF（${pct}%）`;
+      const index = Number(progress.index ?? progress.current ?? 0);
+      const safeIndex = Number.isFinite(index) ? Math.max(0, Math.min(total, index)) : 0;
+      const processedRaw = Number(progress.processed);
+      const processed = Number.isFinite(processedRaw) ? clamp(processedRaw) : Math.max(0, safeIndex - 1);
+      pct = Math.round((processed / total) * 100);
+      const phase = String(progress.phase || "");
+      if (safeIndex <= 0) {
+        text = progress.message || `准备解析 ${total} 份 PDF（已解析 0/${total}，0%）`;
+      } else if (phase === "parsed" && processed >= total) {
+        text = `已解析 ${processed}/${total} 份 PDF（${pct}%）`;
+      } else {
+        text = `正在处理第 ${Math.max(1, safeIndex)}/${total} 份 PDF（已解析 ${processed}/${total}，${pct}%）`;
+      }
     } else if (stage === "audit" && total > 0) {
-      const index = Math.max(1, Math.min(total, current));
-      pct = Math.round(((index - 1) / total) * 100);
-      text = `审核队列：第 ${index}/${total} 个病例（已完成 ${index - 1}/${total}）`;
+      const index = Math.max(1, Math.min(total, current || 1));
+      const success = Math.max(0, Number(progress.batch_success || 0));
+      const skipped = Math.max(0, Number(progress.batch_skipped || 0));
+      const failed = Math.max(0, Number(progress.batch_failed || 0));
+      const processedRaw = Number(progress.batch_processed);
+      const processed = Number.isFinite(processedRaw) ? clamp(processedRaw) : Math.max(0, index - 1);
+      pct = Math.round((processed / total) * 100);
+      const counts = [`成功 ${success}`, `跳过 ${skipped}`];
+      if (failed > 0) counts.push(`失败 ${failed}`);
+      if (queued) {
+        text = `审核队列：第 ${index}/${total} 个病例（已排队等待，尚未开始；已处理 ${processed}/${total}）`;
+      } else {
+        text = `审核队列：第 ${index}/${total} 个病例（${counts.join("，")}，已处理 ${processed}/${total}，${pct}%）`;
+      }
     } else if (stage === "audit") {
-      text = "AI 审核中…";
+      if (queued) {
+        text = progress.message || "已进入审核队列，等待前一个审核完成…";
+        pct = null;
+      } else {
+        text = "AI 审核中…";
+      }
     } else if (total > 0) {
       const done = Math.max(0, Math.min(total, current));
       pct = Math.round((done / total) * 100);
@@ -234,23 +272,34 @@
     const pending = Number(c.findings_pending || 0);
     const highPending = Number(c.findings_high_pending || 0);
     const coverage = c.audit_coverage || "none";
-    if (!c.last_audit_at || coverage === "none") return { key: "unreviewed", label: "未审核", desc: "尚未完成 AI 分析" };
+    // 高风险待确认数量与全量覆盖状态分开判断：即使目标病例从未审核或仅部分审核，
+    // 只要存在待确认高严重度问题，工作台高风险统计与筛选都必须能找到它。
     if (pending > 0 && highPending > 0) {
       return { key: "high", label: "高风险", desc: `存在 ${highPending} 条待确认的高严重度问题`, coverage, count: highPending };
+    }
+    if (!c.last_audit_at || coverage === "none") {
+      if (pending > 0) {
+        return { key: "low", label: "待确认", desc: `仍有 ${pending} 条待确认问题；尚未完成全量审核`, coverage, count: pending };
+      }
+      return { key: "unreviewed", label: "未审核", desc: "尚未完成 AI 分析" };
     }
     if (coverage !== "full") {
       const changed = coverage === "changed";
       const desc = changed ? "病例或文书有变化，请重新全量审核" : "尚未覆盖全部文书和页面，请全量审核并核对无文字层页";
       // 尚未全量覆盖但已有待确认问题：卡片用橙色提示仍需处理，同时保留覆盖状态提示。
       if (pending > 0) return { key: "low", label: "待确认", desc: `仍有 ${pending} 条待确认问题；${desc}`, coverage, count: pending };
-      return { key: "unreviewed", label: changed ? "变更待审" : "部分审核", desc };
+      return { key: "unreviewed", label: changed ? "变更待审" : "部分审核", desc, coverage };
     }
-    if (pending === 0 && total > 0) return { key: "done", label: "已处理", desc: "所有问题均已确认或已忽略，无需再处理" };
-    if (pending === 0) return { key: "done", label: "无问题", desc: "AI 分析未发现问题，无需处理" };
+    if (pending === 0 && total > 0) return { key: "done", label: "已处理", desc: "所有问题均已确认或已忽略，无需再处理", coverage };
+    if (pending === 0) return { key: "done", label: "无问题", desc: "AI 分析未发现问题，无需处理", coverage };
     return { key: "low", label: "待确认", desc: `有 ${pending} 条非高严重度问题待确认`, coverage, count: pending };
   }
   function riskTag(risk) {
-    const extra = risk.coverage && risk.coverage !== "full" ? `<span class="case-coverage">${risk.coverage === "changed" ? "变更待审" : "部分审核"}</span>` : "";
+    let extra = "";
+    if (risk.coverage && risk.coverage !== "full") {
+      const coverageLabel = risk.coverage === "changed" ? "变更待审" : risk.coverage === "none" ? "未审核" : "部分审核";
+      extra = `<span class="case-coverage">${coverageLabel}</span>`;
+    }
     const symbol = { high: "high", low: "alert", done: "check", unreviewed: "clock" }[risk.key];
     return `<span class="risk-tag" title="${esc(risk.desc)}">${symbol ? icon(symbol, 13) : ""}${esc(risk.label)}${risk.count ? ` ${risk.count} 条` : ""}</span>${extra}`;
   }
@@ -268,16 +317,19 @@
     return String(f.category || "") === "跨文书矛盾" || !f.document_id;
   }
 
-  // 同一跨文书关联文书可能按页重复出现（旧数据尤其常见），展示/切换时按文书去重并优先保留带页码的一条
+  // 同一跨文书关联文书可能重复列同一页（旧数据尤其常见），展示/切换时按“文书+页码”去重；
+  // 同一文书的不同页（如第 1 页与第 2 页）必须全部保留，不能只留第一页。
   function uniqueRelatedDocs(f) {
     const byKey = new Map();
     for (const d of (f && Array.isArray(f.related_docs) ? f.related_docs : [])) {
       if (!d) continue;
-      const key = d.document_id != null ? `id:${d.document_id}` : `title:${d.title || ""}`;
-      const prev = byKey.get(key);
-      if (!prev || (!prev.page && d.page)) byKey.set(key, d);
+      const pageKey = d.page == null || d.page === "" ? "" : String(d.page);
+      const key = d.document_id != null ? `id:${d.document_id}:${pageKey}` : `title:${d.title || ""}:${pageKey}`;
+      if (!byKey.has(key)) byKey.set(key, d);
     }
-    return Array.from(byKey.values());
+    const values = Array.from(byKey.values());
+    const pagedDocs = new Set(values.filter((d) => d.page != null && d.page !== "").map((d) => (d.document_id != null ? `id:${d.document_id}` : `title:${d.title || ""}`)));
+    return values.filter((d) => (d.page != null && d.page !== "") || !pagedDocs.has(d.document_id != null ? `id:${d.document_id}` : `title:${d.title || ""}`));
   }
 
   async function api(path, options) {
@@ -396,20 +448,56 @@
     pre.textContent = item.text || (item.status === "running" ? "已发送请求，等待模型返回…" : "（无输出内容）");
     pre.scrollTop = pre.scrollHeight;
   }
+  // 只展示当前窗口自己的审核任务（或非审核阶段的全局导入进度），
+  // 避免另一个标签页正在审核时，本窗口排队任务把别人的进度显示成自己的并误取消对方。
+  function busyProgressFor(snap) {
+    const tasks = Array.isArray(snap && snap.tasks) ? snap.tasks : [];
+    const ownId = state.currentAuditTaskId;
+    if (ownId) {
+      const own = tasks.find((t) => t && t.task_id === ownId);
+      if (own) {
+        const taskState = String(own.state || "");
+        if (taskState === "queued") return { ...own, queued: true };
+        if (taskState === "running") return own;
+        return null;
+      }
+      const prog = snap && snap.progress;
+      if (prog && prog.task_id === ownId) return prog;
+      return null;
+    }
+    const prog = snap && snap.progress;
+    if (!prog) return null;
+    if (String(prog.stage || "") === "audit") return null;
+    return prog;
+  }
+  function applyBusyProgress(prog) {
+    if (!prog || typeof prog !== "object") return;
+    const stage = String(prog.stage || "");
+    const taskState = String(prog.state || "");
+    const queued = prog.queued === true || taskState === "queued";
+    if (taskState === "running" && prog.cancel_requested) busyText.textContent = "正在取消审核…";
+    else if (prog.message) busyText.textContent = prog.message;
+    updateBusyProgress(prog);
+    const cancelBtn = document.getElementById("busyCancel");
+    const cancelAllBtn = document.getElementById("busyCancelAll");
+    const isAudit = stage === "audit";
+    const running = isAudit && !queued && (taskState === "running" || !taskState);
+    const cancellable = typeof prog.cancellable === "boolean" ? prog.cancellable : (state.busyCancellable && running);
+    if (cancelBtn && state.busyCancellable) {
+      cancelBtn.classList.toggle("hidden", !cancellable);
+      cancelBtn.textContent = queued ? "取消排队" : (state.busyBatch ? "跳过当前病例" : "取消审核");
+    }
+    if (cancelAllBtn && state.busyCancellable) {
+      const showAll = cancellable && !queued && Number(prog.batch_total || 0) > 1;
+      cancelAllBtn.classList.toggle("hidden", !showAll);
+    }
+  }
   async function pollAiLive() {
     try {
       const snap = await api("/api/live");
       if (!busyEl.classList.contains("hidden")) {
-        if (snap.progress && snap.progress.message) busyText.textContent = snap.progress.message;
-        updateBusyProgress(snap.progress);
-        const cancelBtn = document.getElementById("busyCancel");
-        const cancelAllBtn = document.getElementById("busyCancelAll");
-        if (cancelBtn && state.busyCancellable) {
-          cancelBtn.classList.toggle("hidden", !(snap.progress && snap.progress.cancellable));
-        }
-        if (cancelAllBtn && state.busyCancellable) {
-          cancelAllBtn.classList.toggle("hidden", !(snap.progress && snap.progress.cancellable && snap.progress.batch_total));
-        }
+        const prog = busyProgressFor(snap);
+        if (prog) applyBusyProgress(prog);
         renderAiLive(snap);
       }
     } catch (e) { /* ignore */ }
@@ -424,19 +512,22 @@
   async function withBusy(text, fn, opts) {
     const options = opts || {};
     state.busyCancellable = !!options.cancellable;
+    state.busyBatch = !!options.batch;
     state.stopBatch = false;
     const cancelBtn = document.getElementById("busyCancel");
     const cancelAllBtn = document.getElementById("busyCancelAll");
     if (cancelBtn) {
-      // 仅在服务端进入可取消的审核阶段（progress.cancellable=true）后显示，导入解析阶段不显示
+      // 仅在服务端进入可取消的审核阶段（progress.cancellable/task.cancellable=true）后显示，导入解析阶段不显示
       cancelBtn.classList.add("hidden");
       cancelBtn.disabled = false;
       cancelBtn.textContent = options.batch ? "跳过当前病例" : "取消审核";
       cancelBtn.onclick = async () => {
         if (!state.busyCancellable) return;
         cancelBtn.disabled = true;
-        busyText.textContent = options.batch ? "正在跳过当前病例…" : "正在取消审核…";
-        try { await apiJson("/api/audit/cancel", "POST", {}); } catch (e) { /* ignore */ }
+        const taskId = state.currentAuditTaskId;
+        const queued = cancelBtn.textContent === "取消排队";
+        busyText.textContent = queued ? "正在取消排队中的审核…" : (options.batch ? "正在跳过当前病例…" : "正在取消审核…");
+        try { await apiJson("/api/audit/cancel", "POST", taskId ? { task_id: taskId } : {}); } catch (e) { /* ignore */ }
       };
     }
     if (cancelAllBtn) {
@@ -446,8 +537,9 @@
         if (!state.busyCancellable) return;
         state.stopBatch = true;
         cancelAllBtn.disabled = true;
+        const taskId = state.currentAuditTaskId;
         busyText.textContent = "正在停止全部剩余审核…";
-        try { await apiJson("/api/audit/cancel", "POST", {}); } catch (e) { /* ignore */ }
+        try { await apiJson("/api/audit/cancel", "POST", taskId ? { task_id: taskId } : {}); } catch (e) { /* ignore */ }
       };
     }
     showBusy(text, { batch: !!options.batch });
@@ -455,10 +547,8 @@
     try {
       const live = await api("/api/live");
       state.aiBaselineSeq = live.seq || 0;
-      if (live.progress && live.progress.message) busyText.textContent = live.progress.message;
-      updateBusyProgress(live.progress);
-      if (cancelBtn && state.busyCancellable) cancelBtn.classList.toggle("hidden", !(live.progress && live.progress.cancellable));
-      if (cancelAllBtn && state.busyCancellable) cancelAllBtn.classList.toggle("hidden", !(live.progress && live.progress.cancellable && live.progress.batch_total));
+      const liveProg = busyProgressFor(live);
+      if (liveProg) applyBusyProgress(liveProg);
       renderAiLive(live);
     } catch (e) { state.aiBaselineSeq = 0; }
     startAiLivePolling();
@@ -467,6 +557,8 @@
     } finally {
       stopAiLivePolling();
       state.busyCancellable = false;
+      state.busyBatch = false;
+      state.currentAuditTaskId = null;
       if (cancelBtn) {
         cancelBtn.classList.add("hidden");
         cancelBtn.onclick = null;
@@ -519,6 +611,7 @@
     }
   }
   async function handleRoute() {
+    const seq = ++routeSeq;
     const route = parseHash();
     const prevView = state.view;
     const prevCaseId = state.caseId;
@@ -542,57 +635,84 @@
     mainEl.innerHTML = '<div class="loading-block">正在加载…</div>';
     try {
       await loadOverview();
+      if (seq !== routeSeq) return;
       if (state.view === "cases") {
         state.cases = (await api("/api/cases")).cases || [];
+        if (seq !== routeSeq) return;
         renderCases();
       } else if (state.view === "rectification") {
         await loadRectification();
+        if (seq !== routeSeq) return;
         renderRectification();
       } else if (state.view === "case") {
-        await loadCaseData(state.caseId);
+        const loaded = await loadCaseData(state.caseId, { routeSeq: seq });
+        if (seq !== routeSeq || loaded === false) return;
         renderCasePage();
       } else if (state.view === "feedback") {
         await loadFeedback();
+        if (seq !== routeSeq) return;
         renderFeedback();
       } else if (state.view === "skills") {
         await loadSkills();
+        if (seq !== routeSeq) return;
         renderSkills();
       } else if (state.view === "kb") {
         await loadKb();
+        if (seq !== routeSeq) return;
         renderKb();
       } else if (state.view === "llm") {
         await loadLlmPage();
+        if (seq !== routeSeq) return;
         renderLlmPage();
       }
     } catch (err) {
+      if (seq !== routeSeq) return;
       mainEl.innerHTML = `<div class="error-block"><div style="font-weight:700;margin-bottom:6px;">加载失败</div><div>${esc(err.message)}</div><div style="margin-top:12px;"><button class="btn" data-action="retry-route">重试</button></div></div>`;
     }
   }
 
   // ------------------------------------------------------------------ 数据加载
-  async function loadCaseData(caseId) {
+  async function loadCaseData(caseId, opts) {
+    const options = opts || {};
+    const loadSeq = ++caseLoadSeq;
+    const routeGuard = options.routeSeq != null ? options.routeSeq : null;
+    const isStale = () => loadSeq !== caseLoadSeq
+      || (routeGuard !== null && (routeGuard !== routeSeq || state.view !== "case" || Number(state.caseId) !== Number(caseId)));
     const data = await api(`/api/cases/${caseId}`);
-    state.caseData = data;
+    if (isStale()) return false;
     const docs = data.documents || [];
     const findings = data.findings || [];
-    const docFilterOk = state.docFindingFilter === "all"
-      || (state.docFindingFilter === "cross" && findings.some((f) => isCrossFinding(f)))
-      || docs.some((d) => Number(d.id) === Number(state.docFindingFilter));
-    if (!docFilterOk) state.docFindingFilter = "all";
-    if (!state.selectedDocId || !docs.some((d) => d.id === state.selectedDocId)) {
-      state.selectedDocId = docs.length ? docs[0].id : null;
-      state.pageIndex = 1;
-      state.highlightFindingId = null;
+    let nextDocFilter = state.docFindingFilter;
+    const docFilterOk = nextDocFilter === "all"
+      || (nextDocFilter === "cross" && findings.some((f) => isCrossFinding(f)))
+      || docs.some((d) => Number(d.id) === Number(nextDocFilter));
+    if (!docFilterOk) nextDocFilter = "all";
+    let selectedDocId = state.selectedDocId;
+    let pageIndex = state.pageIndex;
+    let resetHighlight = false;
+    if (!selectedDocId || !docs.some((d) => d.id === selectedDocId)) {
+      selectedDocId = docs.length ? docs[0].id : null;
+      pageIndex = 1;
+      resetHighlight = true;
     }
-    if (state.selectedDocId) {
-      const doc = docs.find((d) => d.id === state.selectedDocId);
+    let pageDetail = null;
+    if (selectedDocId) {
+      const doc = docs.find((d) => d.id === selectedDocId);
       const maxPage = doc ? (doc.page_count || 1) : 1;
-      if (state.pageIndex < 1 || state.pageIndex > maxPage) state.pageIndex = 1;
-      state.pageDetail = await api(`/api/documents/${state.selectedDocId}/pages/${state.pageIndex}`);
-      state.imageStamp = Date.now();
-    } else {
-      state.pageDetail = null;
+      if (pageIndex < 1 || pageIndex > maxPage) pageIndex = 1;
+      pageDetail = await api(`/api/documents/${selectedDocId}/pages/${pageIndex}`);
+      if (isStale()) return false;
     }
+    // 慢请求返回时若路由/病例已切换（或已有更新的加载请求），不得写入当前页面状态
+    if (isStale()) return false;
+    state.caseData = data;
+    state.docFindingFilter = nextDocFilter;
+    state.selectedDocId = selectedDocId;
+    state.pageIndex = pageIndex;
+    if (resetHighlight) state.highlightFindingId = null;
+    state.pageDetail = pageDetail;
+    if (selectedDocId) state.imageStamp = Date.now();
+    return true;
   }
   async function loadPageDetail(docId, pageIndex) {
     state.pageDetail = await api(`/api/documents/${docId}/pages/${pageIndex}`);
@@ -1628,6 +1748,10 @@
         let skipped = 0;
         let cancelled = false;
         let skippedCurrent = 0;
+        let successCount = 0;
+        let skipCount = 0;
+        let failedCount = 0;
+        let processedCount = 0;
         const newCases = (data.cases || []).filter((entry) => entry.created_case);
         let audited = 0;
         for (const entry of data.cases || []) {
@@ -1638,32 +1762,58 @@
           // 点击后仅锁定本例的跳过按钮，下一例仍可继续单独跳过。
           const skipButton = document.getElementById("busyCancel");
           if (skipButton) skipButton.disabled = false;
-          updateBusyProgress({ stage: "audit", batch_index: audited, batch_total: newCases.length });
+          const taskId = genTaskId();
+          state.currentAuditTaskId = taskId;
+          updateBusyProgress({
+            stage: "audit", batch_index: audited, batch_total: newCases.length,
+            batch_success: successCount, batch_skipped: skipCount, batch_failed: failedCount, batch_processed: processedCount,
+          });
           busyText.textContent = `正在智能审核第 ${audited}/${newCases.length} 个新病例：${entry.case.case_code || ""} ${entry.case.patient_name || ""}（模型可能耗时 1-2 分钟；“跳过当前病例”将继续审核其余病例，“停止全部”终止队列）…`;
           try {
-            const auditedRes = await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", { batch_index: audited, batch_total: newCases.length });
+            const auditedRes = await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", {
+              task_id: taskId,
+              batch_index: audited,
+              batch_total: newCases.length,
+              batch_success: successCount,
+              batch_skipped: skipCount,
+              batch_failed: failedCount,
+              batch_processed: processedCount,
+            });
             if (auditedRes && auditedRes.cancelled) {
               cancelled = true;
               skippedCurrent += 1;
+              skipCount += 1;
+              processedCount += 1;
               auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${state.stopBatch ? "已停止全部剩余审核" : "已跳过当前病例，继续审核其余病例"}`);
               if (state.stopBatch) break;
               continue;
             }
             if (auditedRes && auditedRes.result && auditedRes.result.no_text) {
+              skipCount += 1;
+              processedCount += 1;
               auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${auditedRes.result.message || "无有效文字层，未进行有效审核"}`);
+              continue;
             }
+            successCount += 1;
+            processedCount += 1;
           } catch (err) {
             if (String(err.message || "").includes("审核已取消")) {
               cancelled = true;
               skippedCurrent += 1;
+              skipCount += 1;
+              processedCount += 1;
               auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${state.stopBatch ? "已停止全部剩余审核" : "已跳过当前病例，继续审核其余病例"}`);
               if (state.stopBatch) break;
               continue;
             }
+            failedCount += 1;
+            processedCount += 1;
             auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${err.message}`);
+          } finally {
+            if (state.currentAuditTaskId === taskId) state.currentAuditTaskId = null;
           }
         }
-        return { data, auditErrors, skipped, cancelled, skippedCurrent, stopped: state.stopBatch };
+        return { data, auditErrors, skipped, cancelled, skippedCurrent, stopped: state.stopBatch, auditSuccess: successCount, auditSkipped: skipCount, auditFailed: failedCount, auditProcessed: processedCount };
       }, { cancellable: true, batch: true });
       const data = res.data;
       const errs = data.errors || [];
@@ -1679,6 +1829,12 @@
         const bits = [`已导入 ${docCount} 份 PDF，自动建立/归并 ${data.cases.length} 个病例`];
         if (duplicates.length) bits.push(`跳过重复 ${duplicates.length} 份`);
         if (res.skipped) bits.push("归并到已有病例的文书未自动审核，请选择“审核此文书”或“全量智能审核”");
+        if (res.auditProcessed) {
+          const auditBits = [`审核成功 ${res.auditSuccess || 0} 个`];
+          if (res.auditSkipped) auditBits.push(`跳过 ${res.auditSkipped} 个`);
+          if (res.auditFailed) auditBits.push(`失败 ${res.auditFailed} 个`);
+          bits.push(`新病例审核：${auditBits.join("、")}`);
+        }
         if (res.cancelled) bits.push(res.stopped ? "已停止剩余病例审核" : `已跳过 ${res.skippedCurrent} 个病例`);
         if (state.view === "cases") {
           if (data.cases.length === 1) {
@@ -1846,12 +2002,14 @@
       if (!doc) { toast("文书不存在，请刷新页面后重试", "err"); return; }
     }
     const docTitle = doc ? (doc.title || "未命名文书") : "";
+    const taskId = genTaskId();
+    state.currentAuditTaskId = taskId;
     try {
       const res = await withBusy(
         doc
           ? `正在聚焦审核《${docTitle}》并调用大模型（实时输出见下方）…`
           : "正在组装全量病例摘要、技能包与知识库条款并调用大模型（实时输出见下方）…",
-        () => apiJson(`/api/cases/${caseId}/audit`, "POST", doc ? { document_id: doc.id } : {}),
+        () => apiJson(`/api/cases/${caseId}/audit`, "POST", { ...(doc ? { document_id: doc.id } : {}), task_id: taskId }),
         { cancellable: true }
       );
       if (res && res.cancelled) {
@@ -1897,6 +2055,8 @@
       }
       toast(err.message, "err");
       showErrorModal(doc ? `《${docTitle}》智能审核失败` : "全量智能审核失败", err.message);
+    } finally {
+      if (state.currentAuditTaskId === taskId) state.currentAuditTaskId = null;
     }
   }
 
@@ -2036,9 +2196,9 @@
         <div class="field"><label>标签（逗号分隔，可选）</label><input class="input" id="draftTags" placeholder="疼痛评估,分娩镇痛"></div>
       </div>
       <div class="field" style="margin-top:10px;"><label>修改说明（摘要）</label><input class="input" id="draftSummary" placeholder="一句话说明本次纠偏要点"></div>
-      <div class="field" style="margin-top:10px;"><label>Markdown 正文（可直接编辑；保存后立即生效并生成新版本）</label><textarea class="textarea" id="draftContent" rows="12" placeholder="点击“AI 生成修改草稿”自动填入，或在这里手动编写 Markdown 正文……"></textarea></div>
+      <div class="field" style="margin-top:10px;"><label>Markdown 正文（可直接编辑；保存后生成新版本；仅已启用的技能/知识条目参与审核）</label><textarea class="textarea" id="draftContent" rows="12" placeholder="点击“AI 生成修改草稿”自动填入，或在这里手动编写 Markdown 正文……"></textarea></div>
       <div class="row" style="margin-top:10px;">
-        <button class="btn btn-primary" id="fbApplyBtn">保存并生效</button>
+        <button class="btn btn-primary" id="fbApplyBtn">保存</button>
         ${fb.status === "pending" ? `<button class="btn" id="fbDismissBtn">忽略此反馈</button>` : ""}
       </div>`;
     openModal({
@@ -2082,7 +2242,7 @@
             mask.querySelector("#draftTags").value = (d.tags || []).join(",");
             mask.querySelector("#draftSummary").value = d.summary || "";
             mask.querySelector("#draftContent").value = d.content || "";
-            toast("已生成草稿，请核对后点击“保存并生效”");
+            toast("已生成草稿，请核对后点击“保存”");
           } catch (err) { toast(err.message, "err"); }
         });
         mask.querySelector("#fbApplyBtn").addEventListener("click", async () => {
@@ -2944,7 +3104,7 @@
           <span class="muted xs">已纠正/已忽略的误报默认不纳入。</span>
         </div>
         <div class="row" style="margin:8px 0; gap:8px;">
-          <input class="input inline-input" id="rcSearch" data-change="rc-search" style="width:240px;" placeholder="搜索姓名 / 住院号 / 病例编号 / 床号" value="${esc(state.rcKeyword || "")}">
+          <input class="input inline-input" id="rcSearch" style="width:240px;" placeholder="搜索姓名 / 住院号 / 病例编号 / 床号" value="${esc(state.rcKeyword || "")}">
           <button class="btn btn-sm" data-action="rc-case-all">全选有可导出问题的病例</button>
           <button class="btn btn-sm" data-action="rc-case-none">清空选择</button>
           <span class="muted xs">已选 <b id="rcSelectedCount">${selected.size}</b> 个病例</span>
@@ -3290,10 +3450,6 @@
       else if (action === "rc-export-one") await rcExport("pdf", parseInt(el.dataset.idx, 10));
       else if (action === "audit-case") await runCaseAudit();
       else if (action === "audit-doc") { e.stopPropagation(); await runCaseAudit(id); }
-      else if (action === "audit-current-doc") {
-        if (state.selectedDocId) await runCaseAudit(state.selectedDocId);
-        else toast("请先在文书列表中选择要审核的文书", "err");
-      }
       else if (action === "upload-pdf") { const input = document.getElementById("pdfUpload"); if (input) input.click(); }
       else if (action === "select-doc") await selectDocument(id, 1);
       else if (action === "edit-doc-type") { e.stopPropagation(); openDocTypeModal(id); }
@@ -3449,9 +3605,6 @@
         state.rcPreview = null;
         renderRectification();
       }
-    } else if (el.dataset.change === "rc-search") {
-      state.rcKeyword = String(el.value || "").trim();
-      refreshRcCaseList({ resetScroll: true });
     } else if (el.dataset.change === "rc-assign-select") {
       const nid = parseInt(el.value, 10);
       if (nid) await rcAssignGroupToNurse(parseInt(el.dataset.idx, 10), nid);
