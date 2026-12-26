@@ -1290,8 +1290,10 @@ class V8Store:
         self._backfill_document_hashes(None)
         return self._one(sql, (file_hash,))
 
-    def update_document(self, document_id: int, data: dict[str, Any]) -> None:
-        allowed = {}
+    @staticmethod
+    def validate_document_update(data: dict[str, Any]) -> dict[str, Any]:
+        """校验并整理文书可修改字段；只校验不写库，供接口层在移动文书前先校验，避免半提交。"""
+        allowed: dict[str, Any] = {}
         if "doc_type" in data:
             raw_type = str(data.get("doc_type") or "").strip().upper() or None
             if raw_type is not None and raw_type not in DOC_TYPE_CODES:
@@ -1299,6 +1301,10 @@ class V8Store:
             allowed["doc_type"] = raw_type
         if "title" in data:
             allowed["title"] = str(data.get("title") or "").strip() or "未命名文书"
+        return allowed
+
+    def update_document(self, document_id: int, data: dict[str, Any]) -> None:
+        allowed = self.validate_document_update(data)
         if not allowed:
             return
         sets = ", ".join(f"{k} = ?" for k in allowed)

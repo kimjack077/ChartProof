@@ -1,0 +1,24 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 104 82" fill="none">
+  <defs>
+    <linearGradient id="cover" x1="0" y1="0" x2=".55" y2="1">
+      <stop stop-color="#5de1cd"/><stop offset="1" stop-color="#0eab9b"/>
+    </linearGradient>
+    <linearGradient id="sheet" x1="0" y1="0" x2=".2" y2="1">
+      <stop stop-color="#fff"/><stop offset="1" stop-color="#cef6f1"/>
+    </linearGradient>
+  </defs>
+  <ellipse cx="49" cy="71" rx="42" ry="5" fill="#268b83" opacity=".12"/>
+  <circle cx="53" cy="40" r="36" fill="#cbf3ed"/>
+  <path d="M10 21a5 5 0 0 1 5-5h20l7 7h34a5 5 0 0 1 5 5v35a6 6 0 0 1-6 6H20a6 6 0 0 1-6-6Z" fill="#068a8a"/>
+  <g transform="rotate(-8 49 41)">
+    <rect x="25" y="9" width="45" height="52" rx="5" fill="#9de3df"/>
+    <rect x="29" y="8" width="45" height="52" rx="5" fill="url(#sheet)" stroke="#a6dfdf"/>
+    <path d="M39 18h13m-13 6h25m-25 6h21" stroke="#80cfc9" stroke-width="3" stroke-linecap="round"/>
+  </g>
+  <path d="M23 36q1-4 6-4h56q6 0 4 6l-9 27q-1.5 5-8 5H19q-4 0-5-4Z" fill="url(#cover)"/>
+  <path d="m16 60 7-24q1-4 6-4h55" stroke="#85ead9" stroke-width="1.5"/>
+  <path d="M48 41h6v6h6v6h-6v6h-6v-6h-6v-6h6Z" fill="#fff" transform="skewX(-9) translate(8)"/>
+  <circle cx="79" cy="58" r="14" fill="#087c7b" stroke="#edfffe" stroke-width="3"/>
+  <path d="M79 64V52m-5 5 5-5 5 5" stroke="white" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="M88 12v9m-4.5-4.5h9M9 40v6m-3-3h6" stroke="#4ec5b9" stroke-width="2.4" stroke-linecap="round"/>
+</svg>

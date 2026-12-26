@@ -5,6 +5,109 @@ const path = require("node:path");
 const fs = require("node:fs/promises");
 const [base, dir, fid] = process.argv.slice(2);
 
+async function checkWorkbench(page) {
+  const values = () => page.locator('.metric-value strong').allTextContents();
+  const entries = page.locator('.case-entry');
+  const search = page.locator('#caseSearch');
+  const filter = page.locator('#caseFilter');
+  const metrics = ['27', '26', '1', '4', '1'];
+  await page.locator('.workbench').waitFor();
+  assert.doesNotMatch(await page.locator('.workbench').innerText(), /tokens?/i);
+  assert.deepEqual(await values(), metrics);
+  assert.match(await page.locator('.metric-all').innerText(), /文书 6 份/);
+  assert.match(await page.locator('.metric-incomplete').innerText(), /已全审 1 例（3\.7%）/);
+  assert.match(await page.locator('.metric-pending').innerText(), /涉及 2 个病例/);
+  assert.match(await page.locator('.metric-high').innerText(), /2 条/);
+  assert.equal(await page.locator('.pcase').count(), 24);
+  assert(await page.locator('.metric-icon svg').evaluateAll(icons => icons.every(icon => icon.getBBox().width > 0)));
+  await page.click('.metric-incomplete');
+  assert.equal(await filter.inputValue(), 'incomplete');
+  assert.equal(await entries.filter({ hasText: '已全审' }).count(), 0);
+  await page.getByRole('button', { name: '下一页' }).click();
+  assert.equal(await entries.count(), 2);
+  await page.click('.metric-high');
+  assert.equal(await entries.count(), 1);
+  assert.match(await entries.innerText(), /高风险 2 条/);
+  assert.match(await entries.innerText(), /部分审核/);
+  await page.click('.metric-pending');
+  assert.equal(await entries.count(), 2);
+  await search.fill('已全审');
+  await search.press('Enter');
+  assert.equal(await entries.count(), 1);
+  assert.match(await entries.innerText(), /低风险/);
+  assert.deepEqual(await values(), metrics);
+  await page.click('[data-view="list"]');
+  assert.equal(await page.locator('.case-card').count(), 1);
+  await search.fill('不存在的测试病例');
+  await page.click('[data-action="case-search"]');
+  assert.match(await page.locator('.case-empty').innerText(), /没有符合条件/);
+  await page.click('[data-action="case-search-reset"]');
+  assert.equal(await entries.count(), 15);
+  await filter.selectOption('full');
+  assert.equal(await entries.count(), 1);
+  assert.match(await entries.innerText(), /已全审/);
+  await filter.selectOption('changed');
+  assert.equal(await entries.count(), 1);
+  assert.match(await entries.innerText(), /变更待审/);
+  await filter.selectOption('partial');
+  assert.equal(await entries.count(), 2);
+  await filter.selectOption('none');
+  await search.fill('test00');
+  await search.press('Enter');
+  assert.equal(await entries.count(), 1);
+  await page.click('.case-delete');
+  await page.click('#cfmNo');
+  await page.click('.case-open');
+  await page.click('[data-action="back-cases"]');
+  await search.waitFor();
+  assert.equal(await search.inputValue(), 'test00');
+  assert.equal(await filter.inputValue(), 'none');
+  await page.click('.metric-all');
+  assert.equal(await search.inputValue(), '');
+  assert.equal(await entries.count(), 15);
+  await page.click('.metric-feedback');
+  await page.locator('.feedback-card').first().waitFor();
+  assert.equal(await page.locator('.feedback-card').count(), 1);
+  assert.match(await page.locator('.feedback-card').innerText(), /等待处理的模拟反馈/);
+  assert.equal(await page.locator('#navFeedback').innerText(), '1');
+  await page.click('[data-action="dismiss-feedback"]');
+  await page.locator('#navFeedback').waitFor({ state: 'hidden' });
+  assert.equal(await page.locator('.feedback-card').count(), 0);
+  await page.click('[data-action="feedback-filter"][data-filter="dismissed"]');
+  await page.click('[data-action="reopen-feedback"]');
+  await page.locator('#navFeedback').waitFor();
+  assert.equal(await page.locator('#navFeedback').innerText(), '1');
+  await page.click('[data-nav="llm"]');
+  await page.locator('.stat-label').filter({ hasText: /累计消耗 tokens/ }).waitFor();
+  await page.click('[data-nav="cases"]');
+  await page.waitForSelector('.case-card');
+  await page.reload();
+  await page.waitForSelector('.case-card');
+  // 覆盖常见电脑浏览器的可用空间，以及 1888 × 910 在 125% 缩放下的等效视口。
+  for (const view of ['list', 'card']) {
+    await page.click(`[data-view="${view}"]`);
+    for (const [width, height, cols] of [[1280, 720, 4], [1366, 680, 4], [1440, 820, 4], [1510, 728, 4], [1888, 910, 5]]) {
+      await page.setViewportSize({ width, height });
+      const layout = await page.evaluate(() => {
+        const grid = document.querySelector('.case-grid, .case-list');
+        const rows = [...grid.children];
+        const fields = document.querySelectorAll('.case-entry, .case-name, .case-code, .case-meta, .case-counts, .case-foot');
+        return {
+          overflow: document.documentElement.scrollWidth > innerWidth || [...fields].some(el => el.scrollWidth > el.clientWidth + 1),
+          columns: rows.filter(row => row.offsetTop === rows[0].offsetTop).length,
+          visible: rows.filter(row => row.getBoundingClientRect().bottom <= innerHeight).length,
+        };
+      });
+      const label = `${view} ${width}x${height}`;
+      assert.equal(layout.overflow, false, `Overflow: ${label}`);
+      assert.equal(layout.columns, view === 'card' ? cols : 1, `Columns: ${label}`);
+      if (view === 'card') assert(layout.visible >= cols * 2, `Expected two complete rows: ${label}`);
+    }
+  }
+  await page.click('.metric-high'); // 批量上传成功应解除当前筛选
+  console.log('PASS: whole-ward statistics, overlapping risk/coverage, search, pagination, feedback, token visibility, desktop views');
+}
+
 async function test() {
   const browser = await chromium.launch({ headless: true, executablePath: process.env.CHARTPROOF_TEST_BROWSER || undefined });
   const page = await browser.newPage({ acceptDownloads: true, viewport: { width: 1500, height: 950 } });
@@ -20,7 +123,10 @@ async function test() {
     await card.waitFor();
     assert.match(await card.innerText(), /部分审核(?!样例)/);
     assert.doesNotMatch(await card.innerText(), /低风险/);
-    await page.setInputFiles("#homePdfUpload", [0, 1, 2].map(i => path.join(dir, `case${i}.pdf`)));
+    await checkWorkbench(page);
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser"), page.click("#uploadZone")]);
+    assert(chooser.isMultiple());
+    await chooser.setFiles([0, 1, 2].map(i => path.join(dir, `case${i}.pdf`)));
     for (let index = 1; index <= 2; index++) {
       await page.locator("#busyText").filter({ hasText: `${index}/3` }).waitFor();
       const cancelled = page.waitForResponse(res => res.url().endsWith("/audit") && res.request().postDataJSON().batch_index === index);
@@ -29,6 +135,8 @@ async function test() {
     }
     await page.getByRole("button", { name: "知道了" }).click();
     assert.deepEqual(audits, [1, 2, 3]);
+    assert.equal(await page.locator("#caseFilter").inputValue(), "all");
+    assert.equal(await page.locator(".metric-all strong").innerText(), "30");
     const cases = (await (await page.request.get(`${base}/api/cases`)).json()).cases;
     assert.deepEqual(cases.filter(c => c.patient_name.startsWith("模拟患者")).map(c => c.last_audit_status).sort(), ["cancelled", "cancelled", "ok"]);
     console.log("PASS: partial coverage; three PDF uploads; skip twice, finish third");

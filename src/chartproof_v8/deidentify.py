@@ -18,7 +18,23 @@ from typing import Any
 # 注意：不能用 \b —— Python 中汉字属于 \w，身份证号/日期紧挨汉字（如“身份证110101...”）时 \b 不成立
 _ID_CARD_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?![\dA-Za-z])")
 _PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
-_DATE_YMD_RE = re.compile(r"(?<!\d)(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)")
+# 年份兼容 19xx（如出生日期 1978-05-03）与 20xx，避免历史日期明文外发
+_DATE_YMD_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)")
+
+
+def _edge_is_word(ch: str) -> bool:
+    return ch == "_" or (ch.isascii() and ch.isalnum())
+
+
+def _bounded_replace(text: str, raw: str, token: str) -> str:
+    """按 ASCII 字母/数字边界替换，避免住院号/床号/日期作为更长数字或编号的一部分被截断替换。"""
+    if not raw or raw not in text:
+        return text
+    prefix = r"(?<![0-9A-Za-z_])" if _edge_is_word(raw[0]) else ""
+    suffix = r"(?![0-9A-Za-z_])" if _edge_is_word(raw[-1]) else ""
+    if not prefix and not suffix:
+        return text.replace(raw, token)
+    return re.sub(prefix + re.escape(raw) + suffix, lambda _m: token, text)
 
 
 @dataclass
@@ -97,7 +113,7 @@ class MaskSession:
             if raw in out:
                 token = self.forward[raw]
                 if raw != token:
-                    out = out.replace(raw, token)
+                    out = _bounded_replace(out, raw, token)
 
         # 1.5 上下文脱敏（如短数字床号，仅在“床号：XX”或“XX床”语境下脱敏）
         for pattern, repl in self._context_patterns:

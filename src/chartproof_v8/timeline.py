@@ -22,6 +22,8 @@ _TS_MD_RE = re.compile(r"(?<!\d)(\d{1,2})[-/.](\d{1,2})\s+(\d{1,2}):(\d{2})(?!\d
 _LEAD_FULL_DATE_RE = re.compile(r"^\s*(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?:\s*(\d{1,2})[:：](\d{2}))?")
 _LEAD_MD_DT_RE = re.compile(r"^\s*(\d{1,2})[.](\d{1,2})\s+(\d{1,2})[:：](\d{2})(?!\d)")
 _LEAD_MD_ONLY_RE = re.compile(r"^\s*(\d{1,2})-(\d{1,2})\s*$")
+# 点号/斜杠分隔的纯日期行（“12.20”“12/20”）；仅当下一行是时间行时才当日期行，避免把“5.8”之类数值误当日期
+_LEAD_MD_ONLY_LOOSE_RE = re.compile(r"^\s*(\d{1,2})[/.](\d{1,2})\s*$")
 _LEAD_TIME_RE = re.compile(r"^\s*(\d{1,2})[:：](\d{2})(?!\d)")
 # 日期列被窄列拆成两行的 HIS 版面：'2026.1' + '1.28' → 2026-11-28
 _SPLIT_DATE_HEAD_RE = re.compile(r"^\s*(20\d{2})\.(\d)\s*$")
@@ -385,7 +387,7 @@ def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: in
             return f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(hh):02d}:{int(mm):02d}"
     date_val = None
     for candidate in (re.sub(r"\s+", "", date_text), re.sub(r"\s+", "", combined[:40])):
-        md_date = re.search(r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})", candidate)
+        md_date = _FULL_DATE_ANY_RE.search(candidate)
         if md_date:
             date_val = _valid_date(int(md_date.group(1)), int(md_date.group(2)), int(md_date.group(3)))
             if date_val:
@@ -395,6 +397,15 @@ def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: in
         hh, mm = int(mt.group(1)), int(mt.group(2))
         if 0 <= hh <= 23 and 0 <= mm <= 59:
             return f"{date_val[0]:04d}-{date_val[1]:02d}-{date_val[2]:02d} {hh:02d}:{mm:02d}"
+    if not mt:
+        # 只有日期列、没有时间列的表格（各类评估单）：保留日期级时间戳，避免整表进不了时间线
+        if date_val:
+            return f"{date_val[0]:04d}-{date_val[1]:02d}-{date_val[2]:02d}"
+        md_only = re.search(r"(?<!\d)(\d{1,2})[-/.月](\d{1,2})日?(?!\d)", date_text)
+        if md_only:
+            md = _valid_date(int(default_year), int(md_only.group(1)), int(md_only.group(2)))
+            if md:
+                return f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d}"
     return ""
 
 
@@ -493,8 +504,12 @@ def _page_records(page_text: str, default_year: int | None = None, previous: tup
     records: list[tuple[str, str]] = []
     for headers, rows in tables:
         synthetic = _markdown_table_record_lines(headers, rows, default_year, previous)
+        # 合成行已是“时间戳 列名=值”的确定格式，直接拆成记录；只有日期没有时间的行也保留日期级时间戳
+        for line in synthetic:
+            m = re.match(r"^(\d{4}-\d{2}-\d{2}(?: \d{2}:\d{2})?) (.+)$", line)
+            if m:
+                records.append((m.group(1), m.group(2).strip()))
         if synthetic:
-            records.extend(_parse_plain_page_records("\n".join(synthetic), default_year))
             previous = _record_date(synthetic[-1])
     plain = _remove_markdown_table_lines(page_text)
     if plain.strip():
@@ -543,11 +558,20 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None, p
             full_marks.append((i, md_full))
             if current_date is None:
                 current_date = md_full
+    def _date_only_match(idx: int) -> re.Match[str] | None:
+        m = _LEAD_MD_ONLY_RE.match(lines[idx])
+        if m:
+            return m
+        m = _LEAD_MD_ONLY_LOOSE_RE.match(lines[idx])
+        if m and idx + 1 < len(lines) and _LEAD_TIME_RE.match(lines[idx + 1]):
+            return m
+        return None
+
     yearless_items: list[tuple[int, int, int]] = []
     for i, ln in enumerate(lines):
         if _FULL_DATE_ANY_RE.search(ln):
             continue
-        ym = _LEAD_MD_DT_RE.match(ln) or _LEAD_MD_ONLY_RE.match(ln) or _TS_MD_RE.search(ln)
+        ym = _LEAD_MD_DT_RE.match(ln) or _date_only_match(i) or _TS_MD_RE.search(ln)
         if ym:
             yearless_items.append((i, int(ym.group(1)), int(ym.group(2))))
     if previous:
@@ -608,7 +632,7 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None, p
                 current_date = md
                 start(f"{md[0]:04d}-{md[1]:02d}-{md[2]:02d} {int(mmd.group(3)):02d}:{int(mmd.group(4)):02d}", ln[mmd.end():].strip())
                 continue
-        mdo = _LEAD_MD_ONLY_RE.match(ln)
+        mdo = _date_only_match(i)
         if mdo:
             md = _valid_date(line_years.get(i, default_year), int(mdo.group(1)), int(mdo.group(2)))
             if md:
@@ -709,6 +733,7 @@ def _pain_metrics(text: str) -> tuple[int, int]:
     width = 0
     lines = text.splitlines()
     for i, line in enumerate(lines):
+        handled_scores = handled_analgesia = False
         if "|" in line:
             cells = _split_md_table_row(line)
             if _MD_TABLE_SEP_RE.match(line):
@@ -720,21 +745,28 @@ def _pain_metrics(text: str) -> tuple[int, int]:
                 score_cols, analgesia_cols, width = score_headers, pain_headers, len(cells)
                 continue
             if width == len(cells):
-                scores += sum(bool(re.fullmatch(r"(?:10|[0-9])\s*分?", cells[j])) for j in score_cols)
-                analgesia += sum(cells[j] in ("是", "有", "已行", "已实施", "√") for j in analgesia_cols)
+                if score_cols:
+                    scores += sum(bool(re.fullmatch(r"(?:10|[0-9])\s*分?", cells[j])) for j in score_cols)
+                    handled_scores = True
+                if analgesia_cols:
+                    analgesia += sum(cells[j] in ("是", "有", "已行", "已实施", "√") for j in analgesia_cols)
+                    handled_analgesia = True
         else:
             width = 0
-        scores += len(re.findall(r"疼痛(?:评分|等级)[\s|｜:：=]{0,8}(?:10|[0-9])(?!\d|\s*[-~～]\s*\d)", line))
-        for m in re.finditer("分娩镇痛", line):
-            before = line[:m.start()].rstrip()
-            after = line[m.end():].lstrip(" ：:|｜=")
-            if re.search(r"(?:无|未|未行|未用|未采用|未实施|未进行|未予|未接受|拒绝|不行|不予)$", before):
-                continue
-            if re.match(r"(?:否|无|未|不|拒绝|是\s*[/、|｜ ]+\s*否)", after):
-                continue
-            if not after and not before.strip("|｜ "):
-                continue
-            analgesia += 1
+        # 已按表格列计数的评分/镇痛不再从同一行文字里重复计数（如备注列写着“分娩镇痛后缓解”）
+        if not handled_scores:
+            scores += len(re.findall(r"疼痛(?:评分|等级)[\s|｜:：=]{0,8}(?:10|[0-9])(?!\d|\s*[-~～]\s*\d)", line))
+        if not handled_analgesia:
+            for m in re.finditer("分娩镇痛", line):
+                before = line[:m.start()].rstrip()
+                after = line[m.end():].lstrip(" ：:|｜=")
+                if re.search(r"(?:无|未|未行|未用|未采用|未实施|未进行|未予|未接受|拒绝|不行|不予)$", before):
+                    continue
+                if re.match(r"(?:否|无|未|不|拒绝|是\s*[/、|｜ ]+\s*否)", after):
+                    continue
+                if not after and not before.strip("|｜ "):
+                    continue
+                analgesia += 1
     return analgesia, scores
 
 
@@ -841,7 +873,7 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
             analgesia, scores = _pain_metrics(page_text)
             analgesia_count += analgesia
             pain_score_count += scores
-            if analgesia:
+            if analgesia or scores:
                 detected_events.add("疼痛评估")
         if "缩宫素" in full_text or "催产素" in full_text:
             detected_events.add("缩宫素催产")

@@ -969,18 +969,24 @@ def _verify_evidence(
         targets = _doc_ids_for_tag(tag, doc_list) if tag else []
         if tag and (not targets or (document_id is not None and document_id not in targets)):
             return False
-        pages = [
-            text for (did, pno), text in masked_pages.items()
+        # 证据前缀里的页码可能写错：优先核对标注页，未命中再在同范围其余页查找（与 _locate_evidence_page 的页码纠偏一致）
+        candidates = [
+            (pno, text) for (did, pno), text in masked_pages.items()
             if (document_id is None or did == document_id) and (not tag or did in targets)
-            and (seg_page is None or pno == seg_page)
         ]
-        if any(_page_matches_segment(segment, text, doc_list) for text in pages):
+        if seg_page is not None:
+            candidates.sort(key=lambda item: item[0] != seg_page)
+        if any(_page_matches_segment(segment, text, doc_list) for _pno, text in candidates):
             continue
-        # 明确带来源的时间线行允许使用列名=值的合成写法，仍需同一行和同一页。
-        if document_id is None and tag and any(
-            _digest_tagged_line_hit(q, tag, masked_digest, seg_page) for q in _segment_text_candidates(segment, doc_list)
-        ):
-            continue
+        # 明确带来源的时间线行允许使用列名=值的合成写法，仍需同一行；页码不符时回退到同 TAG 的任意页
+        if document_id is None and tag:
+            digest_pages = [seg_page, None] if seg_page is not None else [None]
+            if any(
+                _digest_tagged_line_hit(q, tag, masked_digest, digest_page)
+                for digest_page in digest_pages
+                for q in _segment_text_candidates(segment, doc_list)
+            ):
+                continue
         return False
     return bool(segments)
 
@@ -999,26 +1005,61 @@ def _locate_evidence_page(masked_pages: dict[tuple[Any, int], str], document_id:
     return preferred_page
 
 
-def _related_evidence_docs(docs: list[dict[str, Any]], masked_pages: dict[tuple[Any, int], str], q: str, text_hint: str, matched_doc: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """逐段查实际证据页；标题只表示依赖，不用第 1 页占位抢走后续段的定位。"""
-    hinted = [d for d in docs if d.get("title") and d["title"] in text_hint]
-    related: dict[tuple[Any, int | None], dict[str, Any]] = {}
+def _doc_title_variants(doc: dict[str, Any]) -> list[str]:
+    """文书的真实标题与提示词中给模型看的脱敏标题（model 只回显脱敏标题时也要能匹配/去前缀）。"""
+    out: list[str] = []
+    for key in ("title", "masked_title"):
+        value = str(doc.get(key) or "").strip()
+        if value and value not in out:
+            out.append(value)
+    return out
+
+
+def _related_evidence_docs(
+    docs: list[dict[str, Any]],
+    masked_pages: dict[tuple[Any, int], str],
+    q: str,
+    text_hint: str,
+    matched_doc: dict[str, Any] | None,
+    preferred_page: int | None = None,
+) -> list[dict[str, Any]]:
+    """逐段查实际证据页；标题只表示依赖，不用第 1 页占位抢走后续段的定位。
+
+    同一文书多页都命中同一段证据（如每页重复的页眉）时只记一条：优先证据段自带的页码，
+    其次模型标注的页码，再其次最先命中的页，避免问题卡片和整改位置重复显示同一文书。
+    """
+    hinted = [d for d in docs if any(title in text_hint for title in _doc_title_variants(d))]
+    related: dict[Any, dict[str, Any]] = {}
+    explicit_pages: set[Any] = set()
     dependencies: dict[Any, dict[str, Any]] = {}
     for tag, seg_page, segment in _split_evidence_segments(q, known_tags=set(_doc_tag_map(docs))):
         ids = _doc_ids_for_tag(tag, docs) if tag else []
         targets = [d for d in docs if d["id"] in ids] if tag else docs
-        hits = []
+        hits: list[tuple[dict[str, Any], int]] = []
         for d in targets:
             did = d["id"]
-            pages = [pno for (key, pno), text in masked_pages.items() if key == did and _page_matches_segment(segment, text, docs)]
+            pages = sorted(pno for (key, pno), text in masked_pages.items() if key == did and _page_matches_segment(segment, text, docs))
+            if not pages:
+                continue
             if seg_page in pages:
                 pages = [seg_page]
+            elif preferred_page is not None and preferred_page in pages:
+                pages = [int(preferred_page)]
+            else:
+                pages = [pages[0]]
             hits.extend((d, pno) for pno in pages)
         if not tag and hinted and any(d in hinted for d, _ in hits):
             hits = [(d, pno) for d, pno in hits if d in hinted]
         for doc, pno in hits:
             did = doc["id"]
-            related[did, pno] = {"document_id": did, "title": doc.get("title") or "", "page": pno}
+            explicit = seg_page is not None and pno == seg_page
+            if did not in related:
+                related[did] = {"document_id": did, "title": doc.get("title") or "", "page": pno}
+                if explicit:
+                    explicit_pages.add(did)
+            elif explicit and did not in explicit_pages:
+                related[did]["page"] = pno
+                explicit_pages.add(did)
         # 同类型多份文书时，已通过证据区分来源，不能把其他同类型文书也列成依赖。
         if not tag or not hits:
             for d in (targets if tag else hinted):
@@ -1026,8 +1067,8 @@ def _related_evidence_docs(docs: list[dict[str, Any]], masked_pages: dict[tuple[
     if not related and not dependencies and matched_doc:
         dependencies[matched_doc["id"]] = matched_doc
     for did, doc in dependencies.items():
-        if not any(k == did for k, _ in related):
-            related[did, None] = {"document_id": did, "title": doc.get("title") or "", "page": None}
+        if did not in related:
+            related[did] = {"document_id": did, "title": doc.get("title") or "", "page": None}
     return list(related.values())
 
 
@@ -1072,17 +1113,18 @@ def _match_document(
 
     ranked: list[tuple[float, int, dict[str, Any]]] = []
     for idx, d in enumerate(docs):
-        dt = str(d.get("title") or "").strip()
-        dt_low = dt.lower()
         code = str(d.get("doc_type") or "").upper()
         score = 0.0
         if clean_title:
-            if dt_low and dt_low == clean_low:
-                score = 120.0
-            elif dt_low and dt in clean_title:
-                score = 70.0 + len(dt)
-            elif dt_low and clean_low in dt_low:
-                score = 50.0 + len(clean_title)
+            # 标题与脱敏标题都参与比对：模型只看得到脱敏标题，回显时可能不带方括号代码标签
+            for dt in _doc_title_variants(d):
+                dt_low = dt.lower()
+                if dt_low == clean_low:
+                    score = max(score, 120.0)
+                elif dt in clean_title:
+                    score = max(score, 70.0 + len(dt))
+                elif clean_low in dt_low:
+                    score = max(score, 50.0 + len(clean_title))
         if code_hint:
             if code != code_hint:
                 continue
@@ -1205,9 +1247,9 @@ def _doc_ids_for_tag(tag: str, docs: list[dict[str, Any]]) -> list[Any]:
         if doc_id is None:
             continue
         code = str(d.get("doc_type") or "").strip().upper()
-        title = str(d.get("title") or "").strip()
         hash_id = f"{code}#{doc_id}"
-        if raw in (code, title.upper(), hash_id):
+        titles = {t.upper() for t in _doc_title_variants(d)}
+        if raw in (code, hash_id) or raw in titles:
             ids.append(doc_id)
     return ids
 
@@ -1251,13 +1293,15 @@ def _strip_evidence_prefixes(segment: str, docs: list[dict[str, Any]]) -> str:
     while changed:
         changed = False
         for d in docs or []:
-            title = str(d.get("title") or "").strip()
-            if title and text.startswith(title):
-                rest = text[len(title):].lstrip("：:—- ")
-                if rest and rest != text:
-                    text = rest
-                    changed = True
-                    break
+            for title in _doc_title_variants(d):
+                if title and text.startswith(title):
+                    rest = text[len(title):].lstrip("：:—- ")
+                    if rest and rest != text:
+                        text = rest
+                        changed = True
+                        break
+            if changed:
+                break
         page_stripped = _EVID_PAGE_PREFIX_RE.sub("", text)
         if page_stripped != text and page_stripped.strip():
             text = page_stripped.strip()
@@ -1342,8 +1386,7 @@ def _doc_tag_map(docs: list[dict[str, Any]]) -> dict[str, Any]:
         tag = str(doc.get("doc_type") or "").upper()
         if tag:
             mapping[tag] = doc_id
-        title = str(doc.get("title") or "").strip()
-        if title:
+        for title in _doc_title_variants(doc):
             mapping[title] = doc_id
     return mapping
 
@@ -1362,6 +1405,19 @@ def _parse_findings(
     raw = data.get("findings") if isinstance(data, dict) else None
     if not isinstance(raw, list):
         raise ValueError("模型返回格式不正确：缺少 findings 数组")
+    # 提示词中给模型的是脱敏标题；解析时保留“真实标题 + 脱敏标题”两份，保证模型回显脱敏标题也能归属和去前缀
+    work_docs: list[dict[str, Any]] = []
+    for d in docs or []:
+        title_value = str(d.get("title") or "")
+        masked_title = str(session.mask(title_value)) if session is not None else title_value
+        work_docs.append({**d, "masked_title": masked_title} if masked_title and masked_title != title_value else d)
+    work_scope: dict[str, Any] | None = None
+    if scope_doc is not None:
+        work_scope = next((d for d in work_docs if d.get("id") == scope_doc.get("id")), None)
+        if work_scope is None:
+            title_value = str(scope_doc.get("title") or "")
+            masked_title = str(session.mask(title_value)) if session is not None else title_value
+            work_scope = {**scope_doc, "masked_title": masked_title}
     parsed: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
@@ -1377,17 +1433,21 @@ def _parse_findings(
         severity = _normalize_severity(item.get("severity"))
         category = _normalize_category(item.get("category"))
         doc_title_raw = str(item.get("document_title") or item.get("document") or "").strip()
+        doc_title = session.restore(doc_title_raw) if doc_title_raw else ""
         page: int | None = None
         try:
             if item.get("page") not in (None, ""):
                 page = int(item.get("page"))
         except (TypeError, ValueError):
             page = None
-        doc = _match_document(doc_title_raw, docs, evidence=evidence, page=page, masked_pages=masked_pages)
-        if doc is None and scope_doc is not None:
+        doc = _match_document(doc_title, work_docs, evidence=evidence, page=page, masked_pages=masked_pages)
+        if doc is None and doc_title != doc_title_raw:
+            # 真实标题与脱敏标题都匹配不到时再退回模型原始输出（如模型把脱敏标题写得不完整）
+            doc = _match_document(doc_title_raw, work_docs, evidence=evidence, page=page, masked_pages=masked_pages)
+        if doc is None and work_scope is not None:
             # 单文书聚焦审核时所有问题都归属被审核的那份文书
-            doc = scope_doc
-        if scope_doc is not None and category == "跨文书矛盾":
+            doc = work_scope
+        if work_scope is not None and category == "跨文书矛盾":
             category = "其他"  # 仍归本次文书，不让前端将其隐藏到跨文书筛选中
         is_cross = category == "跨文书矛盾"
         related_docs: list[dict[str, Any]] = []
@@ -1398,13 +1458,14 @@ def _parse_findings(
                 page = 1
         q = _strip_punct_ws(evidence)
         if is_cross:
-            related_docs = _related_evidence_docs(docs, masked_pages, evidence, f"{doc_title_raw} {evidence} {reason}", doc)
+            text_hint = f"{doc_title} {session.restore(evidence)} {session.restore(reason)}"
+            related_docs = _related_evidence_docs(work_docs, masked_pages, evidence, text_hint, doc, preferred_page=page)
             # 跨文书矛盾统一不挂单一 document_id，前端按跨文书筛选/定位/删除依赖处理
             doc = None
             page = None
         elif doc is not None and q:
-            page = _locate_evidence_page(masked_pages, doc.get("id"), page, evidence, docs)
-        verified = _verify_evidence(evidence, doc.get("id") if doc else None, page, masked_pages, "", docs=docs, masked_digest=masked_digest)
+            page = _locate_evidence_page(masked_pages, doc.get("id"), page, evidence, work_docs)
+        verified = _verify_evidence(evidence, doc.get("id") if doc else None, page, masked_pages, "", docs=work_docs, masked_digest=masked_digest)
         suggestion = str(item.get("suggestion") or "").strip()
         rule_ref = str(item.get("rule_ref") or item.get("kb_ref") or item.get("skill_ref") or "").strip()
         title = session.restore(title)  # 只还原完整占位符，不把维生素D3等当作日期
@@ -1424,7 +1485,7 @@ def _parse_findings(
                 "category": category,
                 "title": title[:120],
                 "document_id": doc["id"] if doc else None,
-                "document_title": doc["title"] if doc else (doc_title_raw or "跨文书"),
+                "document_title": doc["title"] if doc else (doc_title or "跨文书"),
                 "page": page,
                 "evidence": evidence,
                 "reason": reason,
@@ -1865,26 +1926,40 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
         target = "skill"
     else:
         target = "skill" if data.get("target_id") in [s["id"] for s in all_skills] else "knowledge"
-    doc_types = data.get("doc_types") or ([] if not doc_type else [doc_type])
-    if isinstance(doc_types, str):
-        doc_types = [x.strip() for x in doc_types.split(",") if x.strip()]
-    tags = data.get("tags") or []
-    if isinstance(tags, str):
-        tags = [x.strip() for x in tags.split(",") if x.strip()]
-    content = _generalize_feedback_text(data.get("content"), session).strip()
-    if not content:
-        raise ValueError("模型未返回有效草稿内容")
+    raw_doc_types = data.get("doc_types")
+    if isinstance(raw_doc_types, str):
+        raw_doc_types = [x.strip() for x in raw_doc_types.split(",") if x.strip()]
+    doc_types = [str(x).strip() for x in (raw_doc_types if isinstance(raw_doc_types, list) else []) if str(x).strip()]
     target_id = str(data.get("target_id") or "").strip()
+    collection = store.skills if target == "skill" else store.knowledge
+    existing = collection.get(target_id) if target_id else None
+    # 更新已有条目时，模型未返回的适用文书类型/标签/分类/标题沿用原条目，不能用反馈单文书类型或空值覆盖
+    if not doc_types and existing is not None:
+        doc_types = [str(x).strip() for x in (existing.get("doc_types") or []) if str(x).strip()]
+    if not doc_types:
+        doc_types = [doc_type] if doc_type else []
     if target == "skill" and not target_id:
         matched_skill = _unique_matching_skill(store, doc_types)
         if matched_skill is not None:
             target_id = matched_skill["id"]
+            existing = existing or matched_skill
+    raw_tags = data.get("tags")
+    if isinstance(raw_tags, str):
+        raw_tags = [x.strip() for x in raw_tags.split(",") if x.strip()]
+    tags = [str(x).strip() for x in (raw_tags if isinstance(raw_tags, list) else []) if str(x).strip()]
+    if not tags and existing is not None:
+        tags = [str(x).strip() for x in (existing.get("tags") or []) if str(x).strip()]
+    content = _generalize_feedback_text(data.get("content"), session).strip()
+    if not content:
+        raise ValueError("模型未返回有效草稿内容")
+    existing_title = str((existing or {}).get("name" if target == "skill" else "title") or "").strip()
+    existing_category = str((existing or {}).get("category") or "").strip()
     clean_tags = [_generalize_feedback_text(t, session).strip() for t in tags]
     return {
         "target": target,
         "target_id": target_id,
-        "title": _generalize_feedback_text(data.get("title"), session).strip() or "未命名草稿",
-        "category": _generalize_feedback_text(data.get("category"), session).strip() or "专科经验",
+        "title": _generalize_feedback_text(data.get("title"), session).strip() or existing_title or "未命名草稿",
+        "category": _generalize_feedback_text(data.get("category"), session).strip() or existing_category or "专科经验",
         "doc_types": doc_types,
         "tags": [t for t in clean_tags if t],
         "content": content,
@@ -1918,14 +1993,18 @@ def apply_feedback_draft(store: V8Store, feedback_id: int, draft: dict[str, Any]
     content = _generalize_feedback_text(draft.get("content")).strip()
     if not content:
         raise ValueError("草稿内容不能为空")
-    doc_types = draft.get("doc_types") or ["*"]
-    if isinstance(doc_types, str):
-        doc_types = [x.strip() for x in doc_types.split(",") if x.strip()]
+    raw_doc_types = draft.get("doc_types")
+    if isinstance(raw_doc_types, str):
+        raw_doc_types = [x.strip() for x in raw_doc_types.split(",") if x.strip()]
+    doc_types = [str(x).strip() for x in (raw_doc_types if isinstance(raw_doc_types, list) else []) if str(x).strip()]
     target_id = str(draft.get("target_id") or "").strip()
     # AI 建议更新的 ID 已在草稿中展示；用户清空 ID 或手动留空始终表示新建。
     existing = collection.get(target_id) if target_id else None
     if target_id and not existing:
         raise ValueError("目标条目不存在，请重新选择；如需新建，请清空目标条目 ID")
+    if not doc_types:
+        # 草稿未给适用文书类型时沿用原条目，避免把通用条目误改成其他类型
+        doc_types = [str(x).strip() for x in ((existing or {}).get("doc_types") or []) if str(x).strip()] or ["*"]
     warning = ""
     if target == "skill" and existing is not None and not existing.get("enabled", True):
         warning = "该技能当前处于停用状态，新规则保存后暂不参与审核，请到“技能包”页启用该技能"

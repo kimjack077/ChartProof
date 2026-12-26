@@ -399,22 +399,24 @@ class V8App:
             # 兼容用户点击“取消审核”早于审核请求到达服务端的竞态
             if time.monotonic() < self._cancel_pending_until:
                 cancel_event.set()
-            self._cancel_pending_until = 0.0
-            self._cancel_event = cancel_event
             focus_doc = self.store.get_document(doc_id) if doc_id else None
             scope_label = f"《{focus_doc.get('title') or ''}》" if focus_doc else "全量"
-            self._set_progress(
-                {
-                    "stage": "audit",
-                    "case_id": case_id,
-                    "cancellable": True,
-                    "batch_index": batch_index,
-                    "batch_total": batch_total,
-                    "message": f"正在智能审核{batch_prefix}病例 {case_row.get('case_code') or ''} {case_row.get('patient_name') or ''}（{scope_label}，模型可能耗时 1-2 分钟）…",
-                }
-            )
-            try:
-                with self.audit_lock:
+            # 取消事件与进度必须在持有 audit_lock 后登记：否则排队的第二个审核请求会换掉正在运行的取消事件，
+            # 先结束的请求还会清掉后一个请求的进度。
+            with self.audit_lock:
+                self._cancel_pending_until = 0.0
+                self._cancel_event = cancel_event
+                self._set_progress(
+                    {
+                        "stage": "audit",
+                        "case_id": case_id,
+                        "cancellable": True,
+                        "batch_index": batch_index,
+                        "batch_total": batch_total,
+                        "message": f"正在智能审核{batch_prefix}病例 {case_row.get('case_code') or ''} {case_row.get('patient_name') or ''}（{scope_label}，模型可能耗时 1-2 分钟）…",
+                    }
+                )
+                try:
                     try:
                         result = run_audit(self.paths, self.store, self.client, case_id, document_id=doc_id, cancel_event=cancel_event)
                     except LlmCancelled:
@@ -427,10 +429,10 @@ class V8App:
                     except ValueError as exc:
                         log_warning(self.paths, f"智能审核失败 case_id={case_id}: {exc}")
                         raise ApiError(400, str(exc)) from exc
-            finally:
-                if self._cancel_event is cancel_event:
-                    self._cancel_event = None
-                self._set_progress(None)
+                finally:
+                    if self._cancel_event is cancel_event:
+                        self._cancel_event = None
+                    self._set_progress(None)
             return json_response({"ok": True, "result": result})
         if path == "/api/audit/cancel":
             event = self._cancel_event
@@ -697,17 +699,25 @@ class V8App:
                 raise ApiError(404, "文书不存在")
             body = req.read_json()
             with self.lock:
-                if body.get("case_id") not in (None, ""):
+                update_body = {k: v for k, v in body.items() if k != "case_id"}
+                has_target = body.get("case_id") not in (None, "")
+                target_case_id: int | None = None
+                if has_target:
                     target_case_id = _int(body.get("case_id"), None)
                     if target_case_id is None:
                         raise ApiError(400, "目标病例参数不正确")
+                # 先校验全部字段再落库：移动文书后若字段非法，不能留下“已移动但返回 400”的半提交状态
+                try:
+                    self.store.validate_document_update(update_body)
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+                if has_target:
                     try:
-                        self.store.move_document(doc_id, target_case_id)
+                        self.store.move_document(doc_id, int(target_case_id))
                     except KeyError as exc:
                         raise ApiError(404, str(exc)) from exc
                     except ValueError as exc:
                         raise ApiError(400, str(exc)) from exc
-                update_body = {k: v for k, v in body.items() if k != "case_id"}
                 if update_body:
                     try:
                         self.store.update_document(doc_id, update_body)

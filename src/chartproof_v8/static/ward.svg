@@ -1,0 +1,30 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 220 175" fill="none">
+  <defs>
+    <linearGradient id="a" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="#f7fcfc"/><stop offset="1" stop-color="#d0f0ed"/>
+    </linearGradient>
+    <pattern id="b" width="13" height="15" patternUnits="userSpaceOnUse">
+      <rect x="1" y="1" width="6" height="8" rx="1" fill="#bee7e4"/>
+    </pattern>
+  </defs>
+  <circle cx="132" cy="93" r="78" fill="#f5fbfb"/>
+  <path d="M0 118Q35 90 89 106T220 80v95H0Z" fill="#e8f7f5"/>
+  <g stroke="#cae7e6" stroke-linejoin="round" stroke-width="1.3">
+    <path fill="#f6fcfb" d="M45 148V87l49-8v69m21 1V77l67 12v60"/>
+    <path fill="url(#b)" d="M49 90h119v51H49Z" stroke="none"/>
+    <path fill="url(#a)" d="M75 146V53l54-15 19 9v100Z"/>
+    <path d="M129 39v104m18-95v97"/>
+    <path fill="#f7fcfc" d="M81 149v-27h42v27m-48-26h54v-6H75z"/>
+    <path fill="#d6efed" d="M90 146v-18h24v18m-12-18v18"/>
+    <path d="M84 83h36v6H84zm0 15h36v6H84z" fill="#c1e9e4"/>
+    <path d="M98 55h7v6h6v7h-6v6h-7v-6h-6v-7h6Z" fill="#81d2c7" stroke="none"/>
+    <path d="M19 56c-1-4 2-8 7-8 3-13 21-12 22 0q8 0 8 8ZM154 26q-1-6 5-6c3-9 15-9 18 0q7-1 7 6Z" fill="white"/>
+  </g>
+  <g fill="#bae6df">
+    <ellipse cx="30" cy="116" rx="10" ry="21"/><ellipse cx="187" cy="110" rx="11" ry="25"/>
+    <ellipse cx="169" cy="127" rx="8" ry="15"/><ellipse cx="52" cy="130" rx="9" ry="15"/>
+  </g>
+  <path d="M30 151v-37m157-8v45m-18-26v26m-117 0v-22" stroke="#94d6cf" stroke-width="2" stroke-linecap="round"/>
+  <path d="M0 134c65 30 111-7 220 7v34H0Z" fill="#d6f2ed"/>
+  <path d="M0 146c65-24 145 32 220 2v27H0Z" fill="#e9f8f5"/>
+</svg>

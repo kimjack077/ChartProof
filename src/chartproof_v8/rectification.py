@@ -882,10 +882,18 @@ def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str,
     if doc_id:
         dto["location"] = f"{dto['document_title']} 第 {dto['page_index']} 页"
     else:
-        locations = [
-            f"{d.get('title') or '文书'}" + (f" 第 {d['page']} 页" if d.get("page") else "（页码待核）")
-            for d in dto["related_docs"] if isinstance(d, dict)
-        ]
+        locations: list[str] = []
+        seen_docs: set[Any] = set()
+        for d in dto["related_docs"]:
+            if not isinstance(d, dict):
+                continue
+            # 历史数据里同一文书可能按页重复出现多条，整改单上同一文书只打印一次
+            key = d.get("document_id")
+            if key is not None:
+                if key in seen_docs:
+                    continue
+                seen_docs.add(key)
+            locations.append(f"{d.get('title') or '文书'}" + (f" 第 {d['page']} 页" if d.get("page") else "（页码待核）"))
         dto["location"] = "；".join(locations) or f"{dto['document_title'] or '跨文书'}（页码待核）"
     # 指纹不含可人工调整的责任人；状态、原文、患者和审核批次必须与预览一致。
     # 未再次命中的已确认问题会保留旧 run_id，仍须让上次预览在重审后失效。
