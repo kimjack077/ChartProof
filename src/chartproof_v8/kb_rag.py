@@ -86,7 +86,8 @@ class KbChunk:
 
     def to_prompt_line(self) -> str:
         loc = f"P{self.page_no}" if self.page_no else self.category
-        return f"[{self.chunk_id} | {self.source_name} / {loc}] {self.text}"
+        scope = ",".join(self.doc_types) or "*"
+        return f"[{self.chunk_id} | {self.source_name} / {loc} | 适用文书：{scope}] {self.text}"
 
 
 class KbRagService:

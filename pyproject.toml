@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "chartproof-v8"
-version = "0.1.0"
+version = "0.1.1"
 description = "ChartProof V8：本地知识库 + 大语言模型的护理文书智能审核网页版"
 readme = "README.md"
 requires-python = ">=3.11,<3.12"

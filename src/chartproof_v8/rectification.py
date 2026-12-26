@@ -10,6 +10,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import html
 import io
 import json
@@ -22,6 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import V8Paths
+from .evidence import contains_quote, normalize_quote
 from .pdf import fangsong_font_path
 from .store import DOC_TYPE_NAMES, V8Store
 from .util import now_iso
@@ -90,23 +92,6 @@ def _strip_evidence_citations(value: str) -> str:
     text = re.sub(r"^[\[【]\s*[A-Za-z0-9_#]+\s*(?:P\s*\d+)?\s*[\]】]\s*", "", text)
     text = re.sub(r"^[^|；;\n：:]{1,60}?\s*(?:P\s*\d+|第\s*\d+\s*页)\s*[：:]\s*", "", text)
     return text.strip()
-
-
-def _contains_standalone(haystack: str, token: str) -> bool:
-    if not haystack or not token or token not in haystack:
-        return False
-    if not re.fullmatch(r"[0-9./-]+", token):
-        return True
-    start = 0
-    while True:
-        pos = haystack.find(token, start)
-        if pos < 0:
-            return False
-        before = haystack[pos - 1] if pos > 0 else ""
-        after = haystack[pos + len(token)] if pos + len(token) < len(haystack) else ""
-        if not before.isdigit() and not after.isdigit():
-            return True
-        start = pos + 1
 
 
 def _document_pdf_path(paths: V8Paths, doc: dict[str, Any]) -> Path | None:
@@ -554,7 +539,7 @@ def _row_group_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             continue
         mid = (float(box[1]) + float(box[3])) / 2
         height = max(float(box[3]) - float(box[1]), 0.004)
-        row = next((r for r in rows if abs(r["mid"] - mid) <= max(height, r["h"]) * 1.2), None)
+        row = next((r for r in rows if abs(r["mid"] - mid) <= max(height, r["h"]) * 0.6), None)
         if row is None:
             row = {"mid": mid, "h": height, "items": []}
             rows.append(row)
@@ -588,54 +573,29 @@ def _finding_hit_blocks(blocks: list[dict[str, Any]], finding: dict[str, Any]) -
             box = [float(v) for v in bbox]
         except (TypeError, ValueError):
             continue
-        indexed.append((idx, block, _norm_text(text), box))
+        indexed.append((idx, block, normalize_quote(text), box))
     if not indexed:
         return out
-    counts = Counter(norm for _idx, _block, norm, _box in indexed if norm)
-
-    def add_indices(indices: list[int]) -> None:
-        found = {idx for idx in indices}
-        for idx, block, _norm, _box in indexed:
-            if idx in found:
-                out.append(block)
-
+    # 不在重复记录中任选一行：必须整段在同一行成立，且命中行唯一。
+    rows = _row_group_items([{"block": block, "norm": norm, "bbox": box} for _, block, norm, box in indexed if norm])
     for raw_seg in re.split(r"[；;\n]+", raw):
         core = _strip_evidence_citations(raw_seg)
         if not core:
             continue
-        if "|" in core or "｜" in core:
-            tokens = [tk for tk in (_norm_text(part) for part in re.split(r"[|｜]", core)) if len(tk) >= 2]
-            if len(tokens) >= 2:
-                if _header_only_tokens(tokens, core):
-                    continue
-                matched_items: list[dict[str, Any]] = []
-                for idx, block, norm, box in indexed:
-                    if any(norm == tk or (len(tk) >= 4 and (tk in norm or norm in tk)) for tk in tokens):
-                        matched_items.append({"idx": idx, "norm": norm, "bbox": box, "block": block})
-                best_items: list[dict[str, Any]] = []
-                for row in _row_group_items(matched_items):
-                    if len(row["items"]) > len(best_items):
-                        best_items = row["items"]
-                if len(best_items) >= min(2, len(tokens)):
-                    add_indices([it["idx"] for it in best_items])
-                    continue
-        quote = _norm_text(core)
-        if not quote:
-            continue
-        min_len = max(2, min(4, len(quote) * 0.15))
-        matched: list[dict[str, Any]] = []
-        for idx, block, norm, box in indexed:
-            if len(norm) < min_len:
-                continue
-            if norm in quote or quote in norm or _contains_standalone(quote, norm):
-                matched.append({"idx": idx, "norm": norm, "bbox": box, "block": block})
-        if not matched:
-            continue
-        rows = _row_group_items(matched)
-        keep = [row for row in rows if any(counts.get(it["norm"]) == 1 for it in row["items"])]
-        if not keep:
-            keep = [max(rows, key=lambda row: sum(len(it["norm"]) for it in row["items"]))]
-        add_indices([it["idx"] for row in keep for it in row["items"]])
+        tokens = [normalize_quote(t) for t in re.split(r"[|｜]", core) if normalize_quote(t)]
+        if _header_only_tokens(tokens, core) or len(_norm_text(core)) < 2:
+            return []
+        matches = []
+        for row in rows:
+            items = sorted(row["items"], key=lambda item: item["bbox"][0])
+            joined = normalize_quote("|".join(it["norm"] for it in items))
+            if tokens and all(contains_quote(joined, tk) for tk in tokens):
+                matches.append(items)
+        if len(matches) != 1:
+            if not matches and not finding.get("document_id"):
+                continue  # 跨文书的另一段证据可来自其他页
+            return []
+        out.extend(it["block"] for it in matches[0])
     return out
 
 
@@ -657,25 +617,22 @@ def _signer_from_row_hits(row_signers: list[dict[str, Any]], hit_blocks: list[di
     """按证据命中的记录行匹配该行签名；定位不到记录行时返回 None，不按出现次数或位置猜测责任人。"""
     if not row_signers or not hit_blocks:
         return None
-    ordered = sorted(row_signers, key=lambda s: (float(s["bbox"][1]) + float(s["bbox"][3])) / 2)
-    hit_rows = _row_group_items([{"bbox": b.get("bbox"), "block": b} for b in hit_blocks if isinstance(b.get("bbox"), list) and len(b["bbox"]) == 4])
-    if not hit_rows:
-        return None
-    votes: Counter[str] = Counter()
-    chosen_by_name: dict[str, dict[str, Any]] = {}
-    for row in sorted(hit_rows, key=lambda r: r["mid"]):
-        y = float(row["mid"])
-        candidates = [s for s in ordered if (float(s["bbox"][1]) + float(s["bbox"][3])) / 2 <= y + 8.0]
+    confirmed: dict[str, dict[str, Any]] = {}
+    for hit in hit_blocks:
+        box = hit["bbox"]
+        mid = (box[1] + box[3]) / 2
+        # 签名和文字的中心须在同一行附近，禁止沿用上一条记录的签名。
+        candidates = []
+        for signer in row_signers:
+            sb = signer["bbox"]
+            tolerance = max(8.0, min(14.0, 0.75 * max(box[3] - box[1], sb[3] - sb[1])))
+            if abs((sb[1] + sb[3]) / 2 - mid) <= tolerance:
+                candidates.append(signer)
         if not candidates:
-            continue
-        chosen = candidates[-1]
-        name = str(chosen.get("name") or "")
-        votes[name] += 1
-        chosen_by_name.setdefault(name, chosen)
-    if not votes:
-        return None
-    top_name = votes.most_common(1)[0][0]
-    return chosen_by_name.get(top_name)
+            return None
+        for signer in candidates:
+            confirmed[signer["name"]] = signer
+    return next(iter(confirmed.values())) if len(confirmed) == 1 else None
 
 
 def _pending_signer_info() -> dict[str, Any]:
@@ -733,17 +690,23 @@ def resolve_finding_signer(
     """识别一个问题对应的责任人签名。返回 name/score/source/role/confidence 等。"""
     document_id = finding.get("document_id")
     if not document_id:
-        related: list[dict[str, Any]] = []
-        try:
-            related = json.loads(str(finding.get("related_docs_json") or "[]"))
-        except ValueError:
-            related = []
+        related = finding.get("related_docs")
+        if not isinstance(related, list):
+            try:
+                related = json.loads(str(finding.get("related_docs_json") or "[]"))
+            except ValueError:
+                related = []
         had_signers = False
+        matches: dict[str, dict[str, Any]] = {}
+        unresolved = False
         for item in related:
             doc_id = item.get("document_id") if isinstance(item, dict) else None
             if not doc_id:
                 continue
-            page_no = int(item.get("page") or 1)
+            if not item.get("page"):
+                unresolved = True
+                continue
+            page_no = int(item["page"])
             signers = get_page_signers(paths, store, int(doc_id), page_no, memory=page_memory)
             row_signers = signers.get("row_signers") or []
             bottom_signers = signers.get("bottom_signers") or []
@@ -753,7 +716,9 @@ def resolve_finding_signer(
             if row_signers:
                 row_info = _locate_row_signer(store, signers, int(doc_id), page_no, finding, source="cross_doc_row")
                 if row_info:
-                    return row_info
+                    matches[row_info["name"]] = row_info
+                else:
+                    unresolved = True
                 # 有行签名但证据未命中具体记录行：不猜测，继续核对其他相关文书
                 continue
             bottom = _primary_bottom_signer(bottom_signers)
@@ -762,8 +727,11 @@ def resolve_finding_signer(
                 blocks = page.get("blocks") if page else []
                 if not _finding_hit_blocks(blocks or [], finding):
                     # 跨文书无法确认证据出自该文书时，不直接采用该文书的底部签名
+                    unresolved = True
                     continue
-                return {"name": bottom["name"], "score": bottom.get("score", 0.0), "source": "cross_doc_bottom", "role": bottom.get("role") or "bottom"}
+                matches[bottom["name"]] = {"name": bottom["name"], "score": bottom.get("score", 0.0), "source": "cross_doc_bottom", "role": bottom.get("role") or "bottom"}
+        if len(matches) == 1 and not unresolved:
+            return next(iter(matches.values()))
         if had_signers:
             return _pending_signer_info()
         return {"name": UNKNOWN_SIGNER, "score": 0.0, "source": "unknown", "role": ""}
@@ -900,7 +868,8 @@ def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str,
         "document_title": str(finding.get("document_title") or (doc or {}).get("title") or ""),
         "doc_type": doc_type,
         "doc_type_name": DOC_TYPE_NAMES.get(doc_type, doc_type or "跨文书"),
-        "page_index": int(finding.get("page_index") or 1),
+        "page_index": int(finding.get("page_index") or 1) if doc_id else None,
+        "related_docs": finding.get("related_docs") or [],
         "severity": str(finding.get("severity") or "低"),
         "category": str(finding.get("category") or "其他"),
         "title": str(finding.get("title") or ""),
@@ -910,6 +879,19 @@ def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str,
         "evidence_verified": bool(finding.get("evidence_verified")),
         "status": str(finding.get("status") or "pending"),
     }
+    if doc_id:
+        dto["location"] = f"{dto['document_title']} 第 {dto['page_index']} 页"
+    else:
+        locations = [
+            f"{d.get('title') or '文书'}" + (f" 第 {d['page']} 页" if d.get("page") else "（页码待核）")
+            for d in dto["related_docs"] if isinstance(d, dict)
+        ]
+        dto["location"] = "；".join(locations) or f"{dto['document_title'] or '跨文书'}（页码待核）"
+    # 指纹不含可人工调整的责任人；状态、原文、患者和审核批次必须与预览一致。
+    # 未再次命中的已确认问题会保留旧 run_id，仍须让上次预览在重审后失效。
+    latest = store.last_audit_run(case_id) or {}
+    snapshot = json.dumps([finding.get("run_id"), latest.get("id"), latest.get("status"), dto], sort_keys=True, ensure_ascii=False)
+    dto["stamp"] = hashlib.sha256(snapshot.encode()).hexdigest()
     if signer_info is not None:
         dto["signer"] = str(signer_info.get("name") or UNKNOWN_SIGNER)
         dto["signer_score"] = float(signer_info.get("score") or 0.0)
@@ -1033,7 +1015,7 @@ def build_rectification_preview(
     group_items: list[dict[str, Any]] = []
     for bucket in buckets.values():
         findings = bucket["findings"]
-        findings.sort(key=lambda f: (severity_rank.get(f["severity"], 9), f["case_id"], f["document_id"] or 0, f["page_index"], f["id"]))
+        findings.sort(key=lambda f: (severity_rank.get(f["severity"], 9), f["case_id"], f["document_id"] or 0, f["page_index"] or 0, f["id"]))
         cases = {f["case_id"] for f in findings}
         scores = [float(f.get("signer_score") or 0.0) for f in findings if f.get("signer_source") not in ("unknown", "unlocated", "row_fallback", "bottom_fallback")]
         notes = bucket["match_notes"]
@@ -1216,7 +1198,7 @@ def _render_group_pdf(signer_name: str, findings: list[dict[str, Any]], generate
             safe_title = html.escape(str(f.get("title") or "未命名问题"))
             header_html = f"<font color='{color}'>【{html.escape(severity)} · {html.escape(str(f.get('category') or '其他'))}】</font> {seq}. {safe_title}"
             story.append(Paragraph(header_html, finding_title_style))
-            doc_line = f"所属文书：{f.get('document_title') or '—'}　第 {int(f.get('page_index') or 1)} 页　（{f.get('doc_type_name') or '—'}）"
+            doc_line = f"所属文书：{f['location']}　（{f.get('doc_type_name') or '—'}）"
             story.append(_pdf_paragraph(doc_line, sub_style))
             story.append(_pdf_paragraph(f"问题说明：{f.get('reason') or '—'}", body_style))
             story.append(_pdf_paragraph(f"整改建议：{f.get('suggestion') or '请核对 HIS 原始记录并按规范修改。'}", body_style))
@@ -1259,48 +1241,38 @@ def _render_group_pdf(signer_name: str, findings: list[dict[str, Any]], generate
     return buf.getvalue()
 
 
-def _load_export_groups(store: V8Store, groups: Any) -> list[dict[str, Any]]:
+def _load_export_groups(store: V8Store, groups: Any, statuses: Any = None) -> list[dict[str, Any]]:
     if not isinstance(groups, list) or not groups:
         raise ValueError("请先生成整改文档预览并确认责任人分组")
-    merged: dict[str, dict[str, Any]] = {}
-    order: list[str] = []
+    selected = _normalize_statuses(statuses)
+    merged: dict[int, dict[str, Any]] = {}
+    assigned: dict[int, int] = {}
     for raw in groups:
         if not isinstance(raw, dict):
-            continue
-        name = str(raw.get("name") or raw.get("signer") or "").strip() or UNKNOWN_SIGNER
-        normalized_name = re.sub(r"\s+", "", name)
-        if normalized_name in (UNKNOWN_SIGNER, PENDING_SIGNER):
-            raise ValueError(f"分组“{name}”尚未确认责任人，请先在预览中指定责任人后再导出")
-        key = normalized_name or UNKNOWN_SIGNER
-        ids: list[int] = []
+            raise ValueError("责任人分组不完整，请重新生成预览")
+        name = str(raw.get("name") or raw.get("signer") or "").strip()
+        nurse_id = int(raw.get("roster_id") or 0)
+        nurse = store.get_nurse(nurse_id)
+        if not nurse or name != nurse["name"] or name in (UNKNOWN_SIGNER, PENDING_SIGNER):
+            raise ValueError(f"分组“{name}”尚未确认责任人或名单已变更，请重新指定名单护士后再导出")
+        stamps = raw.get("stamps") or {}
         for raw_id in raw.get("finding_ids") or []:
-            try:
-                fid = int(raw_id)
-            except (TypeError, ValueError):
+            fid = int(raw_id)
+            if fid in assigned:
+                if assigned[fid] != nurse_id:
+                    raise ValueError(f"问题 #{fid} 被重复分配，请重新确认责任人")
                 continue
-            if fid > 0 and fid not in ids:
-                ids.append(fid)
-        if not ids:
-            continue
-        if key not in merged:
-            merged[key] = {"name": name, "finding_ids": []}
-            order.append(key)
-        for fid in ids:
-            if fid not in merged[key]["finding_ids"]:
-                merged[key]["finding_ids"].append(fid)
-    if not order:
-        raise ValueError("没有可导出的问题")
-    out: list[dict[str, Any]] = []
-    for key in order:
-        group = merged[key]
-        findings: list[dict[str, Any]] = []
-        for fid in group["finding_ids"]:
             row = store.get_finding(fid)
             if row is None:
                 raise ValueError(f"问题 #{fid} 不存在或已被删除，请重新生成预览")
-            findings.append(_finding_dto(store, row))
-        out.append({"name": group["name"], "findings": findings})
-    return out
+            dto = _finding_dto(store, row)
+            if dto["status"] not in selected or not isinstance(stamps, dict) or stamps.get(str(fid)) != dto["stamp"]:
+                raise ValueError(f"问题 #{fid} 的状态、内容或审核批次已变化，请重新生成预览并核对责任人")
+            assigned[fid] = nurse_id
+            merged.setdefault(nurse_id, {"name": name, "findings": []})["findings"].append(dto)
+    if not merged:
+        raise ValueError("没有可导出的问题")
+    return list(merged.values())
 
 
 def export_rectification(
@@ -1308,12 +1280,15 @@ def export_rectification(
     store: V8Store,
     mode: str,
     groups: Any,
+    statuses: Any = None,
 ) -> tuple[bytes, str, str]:
     """导出整改文档：mode=pdf（单个责任人）、zip（每个责任人一个 PDF）或 combined（合并 PDF，责任人另起一页）。"""
     mode = str(mode or "zip").strip().lower()
     if mode not in ("pdf", "zip", "combined"):
         raise ValueError("不支持的导出方式")
-    loaded = _load_export_groups(store, groups)
+    loaded = _load_export_groups(store, groups, statuses)
+    if mode == "pdf" and len(loaded) != 1:
+        raise ValueError("单份 PDF 只能选择一名责任人")
     generated_at = now_iso()
     timestamp = datetime.now().strftime("%Y%m%d_%H%M")
     pdf_items: list[tuple[str, bytes]] = []

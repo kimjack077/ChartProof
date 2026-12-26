@@ -18,9 +18,9 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+from . import __version__
 from .audit import (
     apply_feedback_draft,
-    auto_import_pdf,
     auto_import_pdf_batch,
     ensure_page_image,
     generate_feedback_draft,
@@ -146,7 +146,7 @@ class V8App:
                 return 200, logo.read_bytes(), "image/png", {"Cache-Control": "public, max-age=3600"}
             raise ApiError(404, "图标不存在")
         if path == "/api/health":
-            return json_response({"ok": True, "service": "chartproof-v8", "version": "0.1.0-v8"})
+            return json_response({"ok": True, "service": "chartproof-v8", "version": __version__})
         if path == "/api/overview":
             cases = self.store.list_cases()
             feedback = self.store.list_feedback()
@@ -372,65 +372,12 @@ class V8App:
             _fields, files = self._read_upload(req)
             if not files:
                 raise ApiError(400, "请选择至少一个 PDF 文件")
-            docs = []
-            reassigned = []
-            warnings = []
-            errors = []
             with self.lock:
-                for idx, (filename, payload) in enumerate(files, start=1):
-                    self._set_progress({"stage": "import", "current": idx, "total": len(files), "name": filename, "message": f"正在解析并导入第 {idx}/{len(files)} 份 PDF：{filename}"})
-                    try:
-                        result = auto_import_pdf(self.paths, self.store, filename, payload, fallback_case_id=case_id)
-                    except Exception as exc:  # noqa: BLE001
-                        errors.append({"name": filename, "error": str(exc)})
-                        continue
-                    doc = result["document"]
-                    if result.get("duplicate"):
-                        dup_case_code = str(doc.get("case_code") or "")
-                        dup_title = doc.get("title") or "未命名文书"
-                        dup_msg = (
-                            f"该 PDF 与病例 {dup_case_code} 的文书《{dup_title}》内容相同，已跳过重复导入"
-                            if dup_case_code
-                            else f"该 PDF 与已有文书《{dup_title}》内容相同，已跳过重复导入"
-                        )
-                        warnings.append(
-                            {
-                                "document_id": doc.get("id"),
-                                "name": filename,
-                                "message": dup_msg,
-                            }
-                        )
-                        continue
-                    if result.get("reassigned"):
-                        reassigned.append(
-                            {
-                                "document": doc,
-                                "case": result["case"],
-                                "identity": result["identity"],
-                                "created_case": bool(result.get("created_case")),
-                            }
-                        )
-                    else:
-                        docs.append(doc)
-                        if result.get("identity_unverified"):
-                            warnings.append(
-                                {
-                                    "document_id": doc["id"],
-                                    "name": filename,
-                                    "message": "未识别到姓名或病案号，已按当前病例保存，请人工核对文书归属",
-                                }
-                            )
+                try:
+                    payload = auto_import_pdf_batch(self.paths, self.store, files, on_progress=self._set_progress, fallback_case_id=case_id)
+                finally:
                     self._set_progress(None)
-            self._set_progress(None)
-            return json_response(
-                {
-                    "ok": bool(docs) or bool(reassigned) or bool(warnings),
-                    "documents": docs,
-                    "reassigned": reassigned,
-                    "warnings": warnings,
-                    "errors": errors,
-                }
-            )
+            return json_response(payload)
         m = re.fullmatch(r"/api/cases/(\d+)/audit", path)
         if m:
             case_id = _int(m.group(1), 0) or 0
@@ -634,6 +581,7 @@ class V8App:
                         self.store,
                         str(body.get("mode") or "zip"),
                         body.get("groups"),
+                        body.get("statuses"),
                     )
                 except ValueError as exc:
                     raise ApiError(400, str(exc)) from exc

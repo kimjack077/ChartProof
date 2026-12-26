@@ -681,7 +681,7 @@ def test_v8_skill_versions_feedback_draft_unique_and_restore_api(tmp_path):
         assert store.skills.get("skill-BZ")["name"] == "临时改名技能"
 
         fb = store.create_feedback({"content": "更新 BZ 技能口径", "feedback_type": "判定不准"})
-        draft = {"target": "skill", "target_id": "", "title": "危重护理记录单审核技能", "doc_types": ["BZ"], "content": "## 检查重点\n- 唯一同类技能应更新而非新建"}
+        draft = {"target": "skill", "target_id": "skill-BZ", "title": "危重护理记录单审核技能", "doc_types": ["BZ"], "content": "## 检查重点\n- 明确指定技能后更新"}
         applied = apply_feedback_draft(store, fb["id"], draft)
         assert applied["id"] == "skill-BZ"
         assert len([s for s in store.skills.list() if "BZ" in [str(x).upper() for x in s.get("doc_types") or []]]) == 1
@@ -690,6 +690,10 @@ def test_v8_skill_versions_feedback_draft_unique_and_restore_api(tmp_path):
         draft_client = FakeClient({"target": "skill", "target_id": "", "title": "危重护理记录单审核技能", "doc_types": ["BZ"], "content": "## 检查重点\n- 自动填目标 ID", "summary": "自动匹配"})
         generated = generate_feedback_draft(paths, store, draft_client, fb2["id"])
         assert generated["target"] == "skill" and generated["target_id"] == "skill-BZ"
+        # 人工清空 AI 推荐的目标 ID 表示新建，不能覆盖唯一同类技能。
+        before = store.skills.get("skill-BZ")
+        saved = apply_feedback_draft(store, fb2["id"], {**generated, "target_id": ""})
+        assert saved["id"] != "skill-BZ" and store.skills.get("skill-BZ") == before
     finally:
         store.close()
 
@@ -712,8 +716,9 @@ def test_v8_skill_versions_feedback_draft_unique_and_restore_api(tmp_path):
 
     try:
         status, data = call("/api/skills?doc_type=BZ")
-        assert status == 200 and data["total"] == 13
+        assert status == 200 and data["total"] == 14
         ids = {s["id"] for s in data["skills"]}
+        assert saved["id"] in ids
         assert "skill-BZ" in ids and "skill-general" in ids and "skill-TW" not in ids
         status, detail = call("/api/skills/skill-BZ")
         assert "path:" not in detail["versions"][0]["content"]

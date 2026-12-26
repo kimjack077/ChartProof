@@ -1,0 +1,37 @@
+"""审核核验与整改定位共用的原文匹配规则。"""
+
+from __future__ import annotations
+
+import re
+
+
+def normalize_quote(value: str) -> str:
+    """忽略排版符号，但不能把 36.5 变成 365 或将相邻两列数字拼成新值。"""
+    value = re.sub(r"(?<=\d)\.(?=\d)", "·", value)
+    value = re.sub(r"(?<=\d)[\s|｜，,、;；]+(?=\d)", "¦", value)
+    return re.sub(r"[\s，。；：、（）()【】\[\],.;:!?！？\"'“”‘’|｜]", "", value)
+
+
+def contains_quote(text: str, quote: str) -> bool:
+    """参数均已规范化。临床数值必须完整，不能用 14 命中 140 或用 5 命中 36.5。"""
+    if not quote:
+        return False
+    start = 0
+    while (pos := text.find(quote, start)) >= 0:
+        end = pos + len(quote)
+        if not (
+            (quote[0].isdigit() and pos and (text[pos - 1].isdigit() or text[pos - 1] == "·"))
+            or (quote[-1].isdigit() and end < len(text) and (text[end].isdigit() or text[end] == "·"))
+        ):
+            return True
+        start = pos + 1
+    return False
+
+
+_FREQ_KEYWORDS = ("记录频次", "频次不足", "记录空档", "空档", "记录间隔", "长时间无记录", "间隔过长", "未按频次")
+
+
+def is_frequency_finding(title: str, reason: str) -> bool:
+    """识别“记录频次不足/空档/间隔过长”类问题，去重时保留日期、时段不同的原因。"""
+    text = f"{title or ''} {reason or ''}"
+    return any(keyword in text for keyword in _FREQ_KEYWORDS)

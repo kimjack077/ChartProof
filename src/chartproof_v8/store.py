@@ -2,14 +2,17 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import re
 import sqlite3
 import threading
+import uuid
 from pathlib import Path
 from typing import Any
 
 from .config import V8Paths
+from .evidence import is_frequency_finding
 from .util import now_iso
 
 # ------------------------------------------------------------------ 文书类型与默认技能
@@ -728,8 +731,6 @@ _BUILTIN_SKILL_OFFICIAL_HASHES: dict[str, str] = {
 
 
 def _write_skill_files(paths: V8Paths, collection: MarkdownCollection) -> int:
-    import hashlib
-
     count = 0
     for item in DEFAULT_SKILLS:
         existing = collection.get(item["id"])
@@ -1028,7 +1029,7 @@ class V8Store:
             )
             # 兼容旧库：补充反馈关联问题的快照字段，避免原问题/文书被删除后反馈找不到上下文
             existing_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(feedback)").fetchall()}
-            for col in ("finding_title", "finding_reason", "finding_evidence"):
+            for col in ("finding_title", "finding_reason", "finding_evidence", "finding_snapshot"):
                 if col not in existing_cols:
                     self.conn.execute(f"ALTER TABLE feedback ADD COLUMN {col} TEXT")
             # 兼容旧库：记录审核范围（空=全量审核，非空=聚焦该文书）
@@ -1038,6 +1039,7 @@ class V8Store:
             for col, ddl in (
                 ("pages_total", "INTEGER DEFAULT 0"),
                 ("pages_included", "INTEGER DEFAULT 0"),
+                ("input_stamp", "TEXT"),
             ):
                 if col not in run_cols:
                     self.conn.execute(f"ALTER TABLE audit_run ADD COLUMN {col} {ddl}")
@@ -1079,8 +1081,15 @@ class V8Store:
             row.update(self.case_stats(row["id"]))
         return rows
 
+    @staticmethod
+    def audit_input_stamp(case: dict[str, Any], docs: list[dict[str, Any]]) -> str:
+        """绑定本次送审的病例信息与文书集合，不能用秒级时间或单文书审核推断全量完成。"""
+        fields = [case.get(k) for k in ("patient_name", "inpatient_no", "bed_no", "admission_date", "department")]
+        inputs = [(d["id"], d.get("doc_type"), d.get("title"), d.get("page_count")) for d in docs]
+        return hashlib.sha256(json.dumps([fields, sorted(inputs)]).encode()).hexdigest()
+
     def case_stats(self, case_id: int) -> dict[str, Any]:
-        docs = self._one("SELECT COUNT(*) AS n FROM document WHERE case_id = ?", (case_id,)) or {"n": 0}
+        docs = self.list_documents(case_id)
         findings = self._rows("SELECT severity, status, COUNT(*) AS n FROM finding WHERE case_id = ? GROUP BY severity, status", (case_id,))
         counts: dict[str, int] = {}
         high_total = 0
@@ -1096,9 +1105,21 @@ class V8Store:
         total = sum(counts.values())
         last_any = self._one("SELECT status, finished_at, created_at FROM audit_run WHERE case_id = ? ORDER BY id DESC LIMIT 1", (case_id,))
         last_ok = self._one("SELECT finished_at, created_at FROM audit_run WHERE case_id = ? AND status = 'ok' ORDER BY id DESC LIMIT 1", (case_id,))
+        full = self._one(
+            "SELECT input_stamp, pages_included, pages_total FROM audit_run "
+            "WHERE case_id = ? AND status = 'ok' AND document_id IS NULL ORDER BY id DESC LIMIT 1", (case_id,),
+        )
+        coverage = "partial" if last_ok and docs else "none"
+        if docs and full and full["input_stamp"]:
+            current = self._one("SELECT * FROM case_group WHERE id = ?", (case_id,)) or {}
+            if full["input_stamp"] != self.audit_input_stamp(current, docs):
+                coverage = "changed"
+            elif full["pages_total"] and full["pages_total"] == full["pages_included"]:
+                coverage = "full"
         last_audit_at = (last_ok or {}).get("finished_at") or (last_ok or {}).get("created_at") or ""
         return {
-            "documents": docs["n"],
+            "documents": len(docs),
+            "audit_coverage": coverage,
             "findings_total": total,
             "findings_pending": counts.get("pending", 0),
             "findings_accepted": counts.get("accepted", 0),
@@ -1165,17 +1186,14 @@ class V8Store:
         # 同步清理本机文件：原始 PDF、页面预览缓存；历史反馈记录与反馈 Markdown 归档保留
         for row in doc_rows:
             self._remove_document_files(int(row["id"]), str(row["stored_path"] or ""))
-        case_originals = self.paths.originals_dir / str(case_id)
+        # 旧版本移出的 PDF 可能仍由其他病例引用，不递归删除整个原病例目录。
         try:
-            if case_originals.exists():
-                import shutil
-
-                shutil.rmtree(case_originals, ignore_errors=True)
+            (self.paths.originals_dir / str(case_id)).rmdir()
         except OSError:
             pass
 
     def _remove_document_files(self, document_id: int, stored_path: str) -> None:
-        if stored_path:
+        if stored_path and not self._one("SELECT id FROM document WHERE stored_path = ?", (stored_path,)):
             try:
                 p = Path(stored_path)
                 if not p.is_absolute():
@@ -1224,8 +1242,6 @@ class V8Store:
 
     def _backfill_document_hashes(self, case_id: int | None = None) -> None:
         """旧库文书 file_hash 为空时按原始文件补算哈希，供查重使用。"""
-        import hashlib
-
         sql = "SELECT id, stored_path FROM document WHERE (file_hash IS NULL OR file_hash = '')"
         params: tuple[Any, ...] = ()
         if case_id is not None:
@@ -1291,30 +1307,60 @@ class V8Store:
     def move_document(self, document_id: int, target_case_id: int) -> dict[str, Any]:
         """把识别归属错误的文书移动到另一个病例，并同步迁移其直接问题、清理旧病例中依赖它的跨文书结论。"""
         with self._lock:
-            doc = self.conn.execute("SELECT id, case_id FROM document WHERE id = ?", (document_id,)).fetchone()
+            doc = self.get_document(document_id)
             if doc is None:
                 raise KeyError("文书不存在")
-            target = self.conn.execute("SELECT id FROM case_group WHERE id = ?", (target_case_id,)).fetchone()
-            if target is None:
+            if not self._one("SELECT id FROM case_group WHERE id = ?", (target_case_id,)):
                 raise ValueError("目标病例不存在")
             old_case_id = int(doc["case_id"])
             target_id = int(target_case_id)
             if old_case_id == target_id:
-                return self.get_document(document_id) or {}
-            now = now_iso()
-            self.conn.execute("UPDATE document SET case_id = ? WHERE id = ?", (target_id, document_id))
-            self.conn.execute("UPDATE finding SET case_id = ? WHERE document_id = ?", (target_id, document_id))
-            rows = self.conn.execute("SELECT id, related_docs_json FROM finding WHERE case_id = ? AND document_id IS NULL", (old_case_id,)).fetchall()
-            for row in rows:
+                return doc
+            stored = doc["stored_path"]
+            source = (self.paths.data_dir / stored).resolve()
+            target_dir = self.paths.originals_dir / str(target_id)
+            copied = None
+            try:
+                # 先复制，再提交归属，最后清旧副本。数据库失败时原件仍在。
+                if source.is_file() and source.is_relative_to(self.paths.originals_dir.resolve()) and source.parent != target_dir.resolve():
+                    import shutil
+
+                    target_dir.mkdir(parents=True, exist_ok=True)
+                    copied = target_dir / f"{uuid.uuid4().hex}.pdf"
+                    shutil.copy2(source, copied)
+                    stored = copied.relative_to(self.paths.data_dir).as_posix()
+                with self.conn:
+                    self.conn.execute("UPDATE document SET case_id = ?, stored_path = ? WHERE id = ?", (target_id, stored, document_id))
+                    self.conn.execute("UPDATE finding SET case_id = ? WHERE document_id = ?", (target_id, document_id))
+                    for row in self.list_findings(old_case_id):
+                        if row["document_id"] is None and any(isinstance(d, dict) and str(d.get("document_id")) == str(document_id) for d in row["related_docs"]):
+                            self.conn.execute("DELETE FROM finding WHERE id = ?", (row["id"],))
+                    self.conn.execute("UPDATE case_group SET updated_at = ? WHERE id IN (?, ?)", (now_iso(), old_case_id, target_id))
+            except Exception:
+                if copied:
+                    copied.unlink(missing_ok=True)
+                raise
+            if copied and not self._one("SELECT id FROM document WHERE stored_path = ?", (doc["stored_path"],)):
                 try:
-                    related = json.loads(row["related_docs_json"] or "[]")
-                except (ValueError, TypeError):
-                    related = []
-                if any(isinstance(item, dict) and item.get("document_id") is not None and int(item["document_id"]) == int(document_id) for item in related):
-                    self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
-            self.conn.execute("UPDATE case_group SET updated_at = ? WHERE id IN (?, ?)", (now, old_case_id, target_id))
-            self.conn.commit()
-        return self.get_document(document_id) or {}
+                    source.unlink(missing_ok=True)
+                except OSError:
+                    pass  # 目标文件和数据库已提交
+            return self.get_document(document_id) or {}
+
+    def restore_missing_pdf(self, document_id: int, uploaded: Path) -> bool:
+        """旧版移动后原件已丢失时，只用完全同内容的重复上传补回原件，保留原 ID。"""
+        with self._lock:
+            doc = self.get_document(document_id)
+            if not doc or (self.paths.data_dir / doc["stored_path"]).is_file():
+                return False
+            if hashlib.sha256(uploaded.read_bytes()).hexdigest() != doc["file_hash"]:
+                return False
+            folder = self.paths.originals_dir / str(doc["case_id"])
+            folder.mkdir(parents=True, exist_ok=True)
+            target = folder / f"{uuid.uuid4().hex}.pdf"
+            uploaded.replace(target)
+            self._exec("UPDATE document SET stored_path = ? WHERE id = ?", (target.relative_to(self.paths.data_dir).as_posix(), document_id))
+            return True
 
     def delete_document(self, document_id: int) -> None:
         with self._lock:
@@ -1386,10 +1432,10 @@ class V8Store:
         return row
 
     # ---- 审核与问题
-    def create_audit_run(self, case_id: int, document_id: int | None = None) -> int:
+    def create_audit_run(self, case_id: int, document_id: int | None = None, *, input_stamp: str | None = None) -> int:
         return self._exec(
-            "INSERT INTO audit_run (case_id, document_id, status, created_at) VALUES (?, ?, 'running', ?)",
-            (case_id, document_id, now_iso()),
+            "INSERT INTO audit_run (case_id, document_id, status, created_at, input_stamp) VALUES (?, ?, 'running', ?, ?)",
+            (case_id, document_id, now_iso(), input_stamp),
         )
 
     def finish_audit_run(self, run_id: int, *, status: str, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0, total_tokens: int = 0, skills: list[str] | None = None, kb_ids: list[str] | None = None, findings_count: int = 0, pages_total: int = 0, pages_included: int = 0, error: str = "") -> None:
@@ -1457,7 +1503,10 @@ class V8Store:
             except ValueError:
                 related = []
         if isinstance(related, list):
-            ids = sorted(str(d.get("document_id")) for d in related if isinstance(d, dict) and d.get("document_id") is not None)
+            ids = sorted({
+                f"{d['document_id']}:{d.get('page') or '?'}" for d in related
+                if isinstance(d, dict) and d.get("document_id") is not None
+            })
             if ids:
                 return ("cross", ",".join(ids))
         return ("cross", "")
@@ -1485,13 +1534,17 @@ class V8Store:
         new_evidence = _norm_finding_text(incoming.get("evidence"))
         same_doc = V8Store._finding_doc_key(existing) == V8Store._finding_doc_key(incoming)
         same_category = str(existing.get("category") or "") == str(incoming.get("category") or "")
-        if not (old_title and new_title):
+        if not (same_doc and same_category and old_title and new_title):
+            return 0.0
+        old_page = existing.get("page_index") or existing.get("page")
+        new_page = incoming.get("page_index") or incoming.get("page")
+        if existing.get("document_id") and old_page and new_page and int(old_page) != int(new_page):
             return 0.0
         title_equal = old_title == new_title
         evidence_equal = bool(new_evidence) and old_evidence == new_evidence
         # 关键事件锚点（时间/数值）完全不同时，即使标题相同也不得视为同一条问题（防止新事件顶替旧问题）
-        old_anchors = V8Store._numeric_anchors(old_evidence)
-        new_anchors = V8Store._numeric_anchors(new_evidence)
+        old_anchors = V8Store._numeric_anchors(existing.get("evidence"))
+        new_anchors = V8Store._numeric_anchors(incoming.get("evidence"))
         if old_anchors and new_anchors and not (old_anchors & new_anchors):
             return 0.0
         old_times, old_dates = V8Store._event_anchors(existing.get("evidence"))
@@ -1500,9 +1553,23 @@ class V8Store:
             return 0.0
         if old_dates and new_dates and not (old_dates & new_dates):
             return 0.0
-        if evidence_equal and (same_doc or title_equal):
+        if existing.get("status") in ("accepted", "dismissed"):
+            # 人工结论不能仅凭相似度继承。同一行可有多项问题，同一时间也可有不同数值。
+            same_reason = existing.get("reason") == incoming.get("reason")
+            if not same_reason and any(is_frequency_finding(f.get("title"), f.get("reason")) for f in (existing, incoming)):
+                return 0.0  # 频次问题的日期和时段可能只写在原因中
+            same_reason_only = not old_evidence and not new_evidence and same_reason
+            if not title_equal or old_anchors != new_anchors or not (evidence_equal or same_reason_only):
+                return 0.0
+        title_ratio = SequenceMatcher(None, old_title, new_title).ratio()
+        # 一行可同时涉及多个问题；相同引文不能单独继承人工结论。
+        if not title_equal and title_ratio < 0.72:
+            shared_terms = re.findall(r"[a-z]+/[a-z一-龥]+", str(existing.get("title") or "").lower()) if existing.get("category") == "术语规范" else []
+            if not any(term in str(incoming.get("title") or "").lower() for term in shared_terms):
+                return 0.0
+        if evidence_equal:
             return 1.0
-        if same_doc and old_evidence and new_evidence:
+        if old_evidence and new_evidence:
             shorter, longer = sorted((old_evidence, new_evidence), key=len)
             if len(shorter) >= 8 and shorter in longer:
                 if title_equal:
@@ -1510,20 +1577,19 @@ class V8Store:
                 evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio()
                 if evidence_ratio >= 0.35:
                     return 0.92
-        if title_equal and same_doc:
+        if title_equal:
             if old_evidence and new_evidence:
                 evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio()
                 return 0.8 + evidence_ratio * 0.2 if evidence_ratio >= 0.72 else 0.0
             return 0.8 if same_category else 0.0
-        title_ratio = SequenceMatcher(None, old_title, new_title).ratio()
         evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio() if old_evidence and new_evidence else 0.0
-        if same_doc and same_category and title_ratio >= 0.8:
+        if title_ratio >= 0.8:
             if old_evidence and new_evidence and evidence_ratio < 0.5:
                 return title_ratio * 0.5
             return title_ratio
-        if same_doc and same_category and evidence_ratio >= 0.8:
+        if evidence_ratio >= 0.8:
             return evidence_ratio
-        if same_doc and title_ratio >= 0.72 and evidence_ratio >= 0.7:
+        if title_ratio >= 0.72 and evidence_ratio >= 0.7:
             return min(title_ratio, evidence_ratio)
         return 0.0
 
@@ -1571,6 +1637,8 @@ class V8Store:
                 best_score = 0.0
                 best_ev = 0.0
                 for row in existing:
+                    if scope_document_id is not None and row.get("document_id") != scope_document_id:
+                        continue
                     if int(row["id"]) in used:
                         continue
                     score = self._finding_match_score(row, f)
@@ -1827,13 +1895,14 @@ class V8Store:
         if not content:
             raise ValueError("反馈内容不能为空")
         finding_id = data.get("finding_id") or None
-        finding_title = finding_reason = finding_evidence = None
+        finding_title = finding_reason = finding_evidence = snapshot = None
         doc_type = str(data.get("doc_type") or "").strip() or None
         case_code = None
         if finding_id:
             finding = self.get_finding(int(finding_id))
             if finding:
                 # 提交时固化问题快照，原问题后续被合并/清理后反馈仍能展示当时上下文
+                snapshot = json.dumps({k: finding.get(k) for k in ("title", "reason", "evidence", "severity", "category", "document_title", "page_index", "suggestion")}, ensure_ascii=False)
                 finding_title = finding.get("title")
                 finding_reason = finding.get("reason")
                 finding_evidence = finding.get("evidence")
@@ -1847,7 +1916,7 @@ class V8Store:
             case = self.get_case(int(case_id))
             case_code = str((case or {}).get("case_code") or "") or None
         fid = self._exec(
-            "INSERT INTO feedback (case_id, case_code, finding_id, finding_title, finding_reason, finding_evidence, doc_type, feedback_type, content, expected, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,'pending',?)",
+            "INSERT INTO feedback (case_id, case_code, finding_id, finding_title, finding_reason, finding_evidence, finding_snapshot, doc_type, feedback_type, content, expected, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?)",
             (
                 case_id,
                 case_code,
@@ -1855,6 +1924,7 @@ class V8Store:
                 finding_title,
                 finding_reason,
                 finding_evidence,
+                snapshot,
                 doc_type,
                 str(data.get("feedback_type") or "其他").strip(),
                 content,

@@ -11,6 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import V8Paths
+from .evidence import contains_quote, is_frequency_finding, normalize_quote
 from .llm import LlmCancelled, LlmClient
 from .log import log_error, log_info, log_warning
 from .store import V8Store, guess_doc_type
@@ -19,9 +20,6 @@ from .util import now_iso, safe_filename
 ALLOWED_CATEGORIES = ("跨文书矛盾", "记录缺失", "临床逻辑", "时间错误", "术语规范", "其他")
 ALLOWED_SEVERITIES = ("高", "中", "低")
 MARKDOWN_FORMAT_MARK = "解析增强版v2"  # 解析格式标记：缺少该标记的旧文书在下次审核时按新版解析重建 Markdown
-# 超大病例保护：云端模型上下文约 1M tokens（中文约 1 字≈1 token）；摘要包超过阈值时按文书轮流压缩表格原文，避免整包超限
-MAX_DIGEST_CHARS = 800_000
-MAX_TABLE_CHARS_WHEN_LARGE = 500_000
 
 
 # ------------------------------------------------------------------ PDF 导入与预览
@@ -313,6 +311,7 @@ def import_pdf_bytes(paths: V8Paths, store: V8Store, case_id: int, filename: str
             page_count=parsed["page_count"],
             parse_note=parsed["parse_note"],
             pages=parsed["pages"],
+            file_hash=hashlib.sha256(data).hexdigest(),
         )
         doc = store.get_document(doc_id)
         if doc is None:
@@ -437,12 +436,14 @@ def auto_import_pdf(paths: V8Paths, store: V8Store, filename: str, data: bytes, 
         # 全库查重优先于建病例：避免未识别身份的 PDF 每次重复导入都新建空白病例
         existing = store.find_document_by_hash(prep["file_hash"])
         if existing is not None:
+            restored = store.restore_missing_pdf(existing["id"], prep["temp_path"])
             try:
                 prep["temp_path"].unlink(missing_ok=True)
             except OSError:
                 pass
             existing_case = store.get_case(int(existing.get("case_id") or 0)) if existing.get("case_id") else None
             return {
+                "restored": restored,
                 "case": existing_case or {"id": existing.get("case_id"), "case_code": existing.get("case_code") or ""},
                 "document": existing,
                 "identity": identity,
@@ -471,8 +472,10 @@ def auto_import_pdf(paths: V8Paths, store: V8Store, filename: str, data: bytes, 
         raise
 
 
-def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str, bytes]], on_progress: Any = None) -> dict[str, Any]:
-    """首页批量导入：先解析全部 PDF，再统一归属病例；未识别身份的文件优先归入本批唯一已识别病例并提示。"""
+def auto_import_pdf_batch(
+    paths: V8Paths, store: V8Store, files: list[tuple[str, bytes]], on_progress: Any = None, *, fallback_case_id: int | None = None,
+) -> dict[str, Any]:
+    """首页和病例详情共用同一批量归属逻辑；详情上传的匿名文书优先归到用户指定病例。"""
     prepared: list[dict[str, Any]] = []
     errors: list[dict[str, str]] = []
     total_files = len(files)
@@ -491,6 +494,7 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
     warnings: list[dict[str, str]] = []
     unverified: list[dict[str, Any]] = []
     duplicates: list[dict[str, Any]] = []
+    reassigned: list[dict[str, Any]] = []
     try:
         def record_duplicate(prep: dict[str, Any], existing: dict[str, Any], target_case: dict[str, Any] | None = None) -> None:
             title = existing.get("title") or "未命名文书"
@@ -500,7 +504,9 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
                 msg = f"该 PDF 与病例 {existing_case_code} 的文书《{title}》内容相同，已跳过重复导入"
             else:
                 msg = f"该 PDF 与已有文书《{title}》内容相同，已跳过重复导入"
-            warnings.append({"name": prep["original_name"], "message": msg})
+            if prep["temp_path"].is_file() and store.restore_missing_pdf(existing["id"], prep["temp_path"]):
+                msg = f"已为病例 {existing_case_code} 的文书《{title}》补回缺失原件，保留原审核记录"
+            warnings.append({"document_id": existing["id"], "name": prep["original_name"], "message": msg})
             duplicates.append(
                 {
                     "name": prep["original_name"],
@@ -512,21 +518,42 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
                 }
             )
 
-        # 全库查重优先：命中已有病例/文书时直接跳过，不再为未识别身份 PDF 新建空白病例
+        # 在创建任何病例之前排除同批重复文件，避免同名歧义导致空病例或重复文书。
+        unique: dict[str, dict[str, Any]] = {}
         for prep in prepared:
-            existing = store.find_document_by_hash(prep["file_hash"])
+            file_hash = prep["file_hash"]
+            if file_hash in unique:
+                prep["_repeat"] = True
+                continue
+            unique[file_hash] = prep
+            existing = store.find_document_by_hash(file_hash)
             if existing is not None:
                 prep["_global_dup"] = existing
-        verified_ids: set[int] = set()
-        for prep in prepared:
-            if prep.get("_global_dup") is not None or not prep["has_identity"]:
-                continue
-            case, created = _resolve_identity_case(store, prep["identity"])
+        # 重复件也提供本批患者身份；先处理所有明确主号，再决定弱身份能否唯一归属。
+        # 匿名重复件可阻止误归给另一个患者，但不能独自成为新匿名件的患者身份依据。
+        verified_ids = {int(p["_global_dup"]["case_id"]) for p in unique.values() if p.get("_global_dup")}
+        identified = [p for p in unique.values() if not p.get("_global_dup") and p["has_identity"]]
+        numbers_by_name: dict[str, set[str]] = {}
+        for identity in [*store.list_cases(), *(p["identity"] for p in identified)]:
+            name = _normalize_patient_name(identity.get("patient_name"))
+            number = _main_inpatient_no(identity.get("inpatient_no"))
+            if name and number:
+                numbers_by_name.setdefault(name, set()).add(number)
+        for prep in sorted(identified, key=lambda item: item["weak_identity"]):
+            identity = prep["identity"]
+            name = _normalize_patient_name(identity.get("patient_name"))
+            if not prep["weak_identity"] and len(numbers_by_name.get(name, ())) > 1 and not _find_import_case(store, {"inpatient_no": identity["inpatient_no"]}):
+                # 同名多主号时，不能将已有的无号病例补成批次中恰好排首位的主号。
+                case, created = store.create_case(identity), True
+            else:
+                case, created = _resolve_identity_case(store, identity)
             prep["_case"] = case
             prep["_created"] = created
             verified_ids.add(int(case["id"]))
-        primary_case_id = next(iter(verified_ids)) if len(verified_ids) == 1 else None
-        for prep in prepared:
+        primary_case_id = fallback_case_id
+        if not primary_case_id and len(verified_ids) == 1 and any(p["has_identity"] for p in unique.values()):
+            primary_case_id = next(iter(verified_ids))
+        for prep in unique.values():
             if prep.get("_global_dup") is not None or prep["has_identity"]:
                 continue
             if primary_case_id is not None:
@@ -536,6 +563,8 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
                     prep["_created"] = False
                     prep["_merged_batch"] = True
         for prep in prepared:
+            if prep.get("_repeat"):
+                prep["_global_dup"] = store.find_document_by_hash(prep["file_hash"])
             if prep.get("_global_dup") is not None:
                 record_duplicate(prep, prep["_global_dup"])
                 continue
@@ -561,6 +590,8 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
                     store.delete_case(int(case["id"]))
                 continue
             doc = result["document"]
+            if fallback_case_id and int(case["id"]) != fallback_case_id:
+                reassigned.append({"document": doc, "case": result["case"], "identity": result["identity"], "created_case": created})
             entry = cases_map.setdefault(int(case["id"]), {"case": case, "documents": [], "created_case": created})
             entry["documents"].append(doc)
             if created:
@@ -572,7 +603,9 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
                     if merged
                     else "未识别到姓名或病案号，已单独建立“未填姓名”病例，请核对文书归属"
                 )
-                warnings.append({"name": prep["original_name"], "message": msg})
+                if fallback_case_id:
+                    msg = "未识别到姓名或病案号，已按当前病例保存，请人工核对文书归属"
+                warnings.append({"document_id": doc["id"], "name": prep["original_name"], "message": msg})
                 unverified.append(
                     {
                         "name": prep["original_name"],
@@ -585,12 +618,21 @@ def auto_import_pdf_batch(paths: V8Paths, store: V8Store, files: list[tuple[str,
             elif prep.get("weak_identity"):
                 warnings.append(
                     {
+                        "document_id": doc["id"],
                         "name": prep["original_name"],
                         "message": f"仅识别到姓名（未识别到住院号/病案号），已归入病例 {case.get('case_code') or ''}，请核对文书归属",
                     }
                 )
         for entry in cases_map.values():
             entry["case"] = store.get_case(entry["case"]["id"]) or entry["case"]
+        if fallback_case_id:
+            return {
+                "ok": bool(cases_map) or bool(warnings),
+                "documents": cases_map.get(fallback_case_id, {}).get("documents", []),
+                "reassigned": reassigned,
+                "warnings": warnings,
+                "errors": errors,
+            }
         return {
             "ok": bool(cases_map) or bool(warnings),
             "cases": list(cases_map.values()),
@@ -717,7 +759,11 @@ def retrieve_kb(store: V8Store, query_text: str, doc_codes: list[str], event_tag
     if not entries:
         return []
     chunks: list[KbChunk] = []
+    scope = {str(code).strip().upper() for code in doc_codes if code}
     for e in entries:
+        targets = {str(code).strip().upper() for code in e.get("doc_types") or ["*"]}
+        if scope and "*" not in scope and "*" not in targets and not targets.intersection(scope):
+            continue  # 适用范围是审核的硬约束，关键词/事件分数不得越界
         text = e["body"]
         manual_tags = [str(t).strip() for t in (e.get("tags") or []) if str(t).strip()]
         chunks.append(
@@ -736,21 +782,7 @@ def retrieve_kb(store: V8Store, query_text: str, doc_codes: list[str], event_tag
         kb.upsert_chunks(chunks)
         hits = kb.retrieve(query_text=query_text, doc_types=doc_codes, event_tags=event_tags, top_k=top_k)
         if not hits:
-            wanted = {str(c).strip().upper() for c in doc_codes if str(c or "").strip() and str(c).strip().upper() != "*"}
-            if wanted:
-                def _rank(chunk: Any) -> int:
-                    types = {str(d).strip().upper() for d in (chunk.doc_types or []) if str(d or "").strip()}
-                    if (types - {"*"}) & wanted:
-                        return 0
-                    if "*" in types:
-                        return 1
-                    return 2
-
-                ordered = sorted(chunks, key=_rank)
-                preferred = [c for c in ordered if _rank(c) < 2] or ordered
-            else:
-                preferred = list(chunks)
-            hits = preferred[:top_k]
+            hits = chunks[:top_k]
         return hits
     finally:
         kb.close()
@@ -872,7 +904,7 @@ def _build_audit_prompt(
 ## 二、审核技能（请严格遵循其中的检查重点、可忽略项与重点检查项）
 {skill_block}
 
-## 三、本地知识库条款（RAG 检索；rule_ref 只能引用下方方括号内实际给出的条目 ID）
+## 三、本地知识库条款（仅用于各条款列明的适用文书，* 通用；RAG 检索；rule_ref 只能引用下方方括号内实际给出的条目 ID）
 {kb_block}
 
 ## 四、患者跨文书摘要包（已脱敏；日期可能平移为【D0】【D1】…等占位符，请按相对日期理解）
@@ -884,7 +916,7 @@ def _build_audit_prompt(
 {{"findings":[{{"severity":"高|中|低","category":"跨文书矛盾|记录缺失|临床逻辑|时间错误|术语规范|其他","title":"简短问题标题","document_title":"对应文书标题或方括号标签（同类型多份时保留 #编号，需与文书清单/摘要一致）或“跨文书”","page":1,"evidence":"逐字引用摘要包/原文中的证据","reason":"为什么是问题","suggestion":"回 HIS 修改或核实建议","rule_ref":"仅限第二、三节实际列出的技能或知识条目 ID，无依据则留空"}}]}}
 
 要求：
-1. 只报告确实存在、临床质控需要核实或修改的问题，最多 50 条，按严重程度从高到低排序；
+1. 只报告确实存在、临床质控需要核实或修改的问题，按严重程度从高到低排序；
 2. evidence 必须逐字来自上面的摘要包或对应文书，不得改写、编造，也不得自加“[TW] 2pdf 第1页：”“[时间 | 文书 P1]”等文书标签/页码引用前缀；表格类证据必须引用**包含具体数值或文字的实际数据行/单元格内容**（如某日某时的数值行），不得仅抄 Markdown 表头行（如 |日期|时间|胎心|宫缩|胎动|备注|）充当 evidence；记录缺失、不完整、频次不足类问题必须引用相关列已有的实际单元格值或相邻数据行作为依据；
 3. rule_ref 只能填写上方第二节技能（如方括号/标题后列出的 skill- 开头 ID）或第三节知识条目方括号中**实际列出**的 ID，原样照抄，严禁编造未列出的编号；没有明确引用依据时必须留空字符串 ""。document_title 在同类型多份文书时请带上对应 #编号 标签或确保 evidence 能唯一定位该文书；
 {focus_rule}{missing_no}. 判断某信息“未记录/缺失/未见”前，必须核对该文书全部字段与全部列，不得只看备注列就判定缺失：①逐列核对表格中独立的剂量、滴数/滴速、血压、胎位、检查者/签名、备注等列（例如“遵医嘱静滴缩宫素”所在行的剂量列、滴数列已有数值时，不得判为“未记录剂量、滴速”）；②核对页首/页眉与其他字段（出生时间、性别、病案号、清宫术过程与效果、镇痛效果等常记录在开头或备注中）；③核对前后相邻时间行的复查与转归（处理后下一行已记录胎心恢复、NST 反应型或效果评价时，不得判为“无复查/无处理闭环”；异常所在行或相邻行已记录吸氧、停滴/调速缩宫素、改变体位、汇报医师等任一措施时即视为已处理，不得因“仅吸氧”“未停滴”判“处理措施不完整”；确需提示时只指出具体哪次异常后缺少处理或评价）；④分娩记录已写“分娩镇痛：椎管内麻醉”时不得称“未记录给药/镇痛方式”（只可指出具体药物、疼痛评分或效果评价缺失）；备注已记述清宫术过程与清出组织量、产后观察记录已列阴道出血量时，不得称“清宫/出血量缺失”；
@@ -892,9 +924,9 @@ def _build_audit_prompt(
 ⑥所有文书类型的手写签名、手写勾选痕迹、手写日期通常不体现在 PDF 文字层：不得因文字层看不到就判定“签名空白/记录者签名缺失/未勾选/核查结果缺失”，确需提示只能列为低严重级别并注明“需人工核对原图签名”，且 evidence 不得仅引用签名栏标签；只有全文所有相关位置均无该信息时才可报告，并在 reason 中写明已核对的列/位置；
 {thorough_no}. evidence 必须逐字引用摘要包或原文中包含关键数值/字段的片段（表格行请带列名或整行关键字段及具体值），不得改写或编造，不得带文书标签/页码前缀，不得仅引用表头行；evidence 无法在原文核实的条目不要输出；
 {dedupe_no}. 同一问题只输出一条：同一缺失项、同一异常事件或同一句话的不同表述必须合并（例如“无疼痛评分”与“缺复评记录”合并为一条），保留信息最全的表述，禁止换一种说法重复列出；
-{freq_no}. 报告“记录频次不足/间隔不连续/长时间空档”前，必须逐日逐时段核对原文中的记录时间点，并在 reason 中写明缺失的具体日期或时段；未逐条核实不得凭印象报告（例如原文每日实际记录多次体温时，不得称“仅1-2次/日”）；
+{freq_no}. 报告“记录频次不足/间隔不连续/长时间空档”前，必须逐日逐时段核对原文中的记录时间点，并在 reason 中写明缺失的具体日期或时段；不同指标、记录行、时段或责任人不得合并；未逐条核实不得凭印象报告（例如原文每日实际记录多次体温时，不得称“仅1-2次/日”）；
 {delivery_no}. 核对产程时限时按 24 小时制仔细计算：若第一、第二、第三产程时长之和等于总产程，且各产程时长与宫缩规律、宫口开全、胎儿娩出、胎盘娩出时间点相符，不得报告“产程时限不自洽”；破膜晚于宫口开全属于常见正常过程，不得判为时间颠倒或矛盾；核对出血量/出入量等合计时须逐项相加（“未测量”项不参与求和），相加结果与合计一致时不得报告“合计与逐次之和不符”；
-{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON（最多 50 条）；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告（正常过程白名单：临产/破膜/规律宫缩早于入院登记属于常见就诊过程，不得判为时间倒置；同一记录行合并书写产后结局概要，或记录行末患者已分娩，不得判为时间矛盾或要求后续复查；患者转床换床、短时多次调泵属于正常时序推进，不得仅凭此判矛盾）；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；生命体征每 4 小时记录频次仅适用于危重/病重患者，非危重患者不得套用病重频次标准；入院表头/首页诊断中的孕周为入院时点，病程记录中的孕周为动态值，两者相差≤1周不判矛盾，≥2周或方向相反才提示；确定临产时间以安全核查表“确定临产”阶段为准，不要用分娩记录的“宫缩规律时间”反推；产程记录异常事件处理后下一行已记录 NST 反应型、胎心恢复或效果好转时，不得判为无复查/无处理闭环（例如 22:15 NST 反应欠佳→22:24 静推二联→22:40 NST 反应型属于已闭环）；催产/待产/产程记录中异常胎心后，只要后续任一时间行再次记录了胎心（含恢复正常的数值）即视为已复查，不得判“无复查”；末次异常胎心距分娩<10分钟时，也不判“无复查”；{tw_rule}
+{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON，不要因数量省略已核实问题；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告（正常过程白名单：临产/破膜/规律宫缩早于入院登记属于常见就诊过程，不得判为时间倒置；同一记录行合并书写产后结局概要，或记录行末患者已分娩，不得判为时间矛盾或要求后续复查；患者转床换床、短时多次调泵属于正常时序推进，不得仅凭此判矛盾）；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；生命体征每 4 小时记录频次仅适用于危重/病重患者，非危重患者不得套用病重频次标准；入院表头/首页诊断中的孕周为入院时点，病程记录中的孕周为动态值，两者相差≤1周不判矛盾，≥2周或方向相反才提示；确定临产时间以安全核查表“确定临产”阶段为准，不要用分娩记录的“宫缩规律时间”反推；产程记录异常事件处理后下一行已记录 NST 反应型、胎心恢复或效果好转时，不得判为无复查/无处理闭环（例如 22:15 NST 反应欠佳→22:24 静推二联→22:40 NST 反应型属于已闭环）；催产/待产/产程记录中异常胎心后，只要后续任一时间行再次记录了胎心（含恢复正常的数值）即视为已复查，不得判“无复查”；末次异常胎心距分娩<10分钟时，也不判“无复查”；{tw_rule}
 {confirmed_no}. findings 只允许输出经核实**确实成立**的问题；如果核实后不成立、予以撤回或无需修改，必须直接从 findings 数组中删除，严禁输出“此条不成立/予以撤回/无需修改”这类对象；
 {no_finding_no}. 没有发现问题时输出 {{"findings":[]}}。"""
     return system, prompt
@@ -906,6 +938,19 @@ def _real_page_text(text: str) -> str:
     return "\n".join(lines)
 
 
+def _page_matches_segment(segment: str, text: str, docs: list[dict[str, Any]]) -> bool:
+    """连续引文和多列词覆盖都必须在一条原文记录内成立，不能跨行拼接。"""
+    candidates = _segment_text_candidates(segment, docs)
+    if not candidates:
+        return False
+    raw = _EVID_ELLIPSIS_RE.sub("", _EVID_LABEL_PREFIX_RE.sub("", _strip_evidence_prefixes(segment, docs))).strip()
+    for line in _real_page_text(text).splitlines():
+        row = normalize_quote(line)
+        if any(contains_quote(row, q) for q in candidates) or _tokens_covered(raw, row):
+            return True
+    return False
+
+
 def _verify_evidence(
     evidence: str,
     document_id: Any,
@@ -915,62 +960,29 @@ def _verify_evidence(
     docs: list[dict[str, Any]] | None = None,
     masked_digest: str = "",
 ) -> bool:
-    """逐段核验证据。
-
-    摘要包证据常写成 ``[BZ P60] 01:00 …；[BZ P60] 04:00 …``，整条字符串不可能在页文本中连续出现；
-    这里按“；/换行”切段、去掉 [TAG P#] 前缀后逐段核验，跨文书证据按 TAG 映射到对应文书。
-    """
+    """逐段独立核验，不能用去掉换行的整份摘要或空候选证明引用成立。"""
     if "本页全空列" in str(evidence or ""):
         return False
     doc_list = docs or []
     segments = _split_evidence_segments(evidence, known_tags=set(_doc_tag_map(doc_list)))
-    if not segments:
-        return False
-
-    def _segment_ok(tag: str, seg_page: int | None, segment: str) -> bool:
-        candidates_text = _segment_text_candidates(segment, doc_list)
-        if not candidates_text:
-            return True
-        # 词覆盖兜底需要保留原始分隔符，不能用已去标点的候选文本
-        raw_for_tokens = _EVID_ELLIPSIS_RE.sub("", _EVID_LABEL_PREFIX_RE.sub("", _strip_evidence_prefixes(segment, doc_list))).strip()
-        target_ids: list[Any] = []
-        if document_id is not None:
-            target_ids = [document_id]
-        elif tag:
-            target_ids = _doc_ids_for_tag(tag, doc_list)
-        if target_ids:
-            # 已归属到具体文书（或证据段自带 TAG）：只在该文书内核验，不能借用其他文书的同名片段蒙混过关
-            for target_id in target_ids:
-                exact = [
-                    text
-                    for (did, pno), text in masked_pages.items()
-                    if did == target_id and seg_page is not None and pno == seg_page
-                ]
-                page_norms = [
-                    _strip_punct_ws(_real_page_text(text))
-                    for text in (exact or [text for (did, _pno), text in masked_pages.items() if did == target_id])
-                ]
-                for q in candidates_text:
-                    if any(q in page_norm for page_norm in page_norms):
-                        return True
-                    # 跨文书时间线行由页面原文合成（“[BZ P22] 列名=值 | …”），带 TAG 命中同样有依据
-                    if document_id is None and _digest_tagged_line_hit(q, tag, masked_digest):
-                        return True
-                    # 同一页内按词覆盖兜底：模型常把一行多列合并书写，整句不连续但每个词都在该页
-                    if any(_tokens_covered(raw_for_tokens, page_norm) for page_norm in page_norms):
-                        return True
+    for tag, seg_page, segment in segments:
+        targets = _doc_ids_for_tag(tag, doc_list) if tag else []
+        if tag and (not targets or (document_id is not None and document_id not in targets)):
             return False
-        # 跨文书且无标签：先查摘要包，再查全部页文本（同页词覆盖兜底）
-        for q in candidates_text:
-            if q in masked_digest_norm:
-                return True
-        for text in masked_pages.values():
-            page_norm = _strip_punct_ws(_real_page_text(text))
-            if any(q in page_norm for q in candidates_text) or _tokens_covered(raw_for_tokens, page_norm):
-                return True
+        pages = [
+            text for (did, pno), text in masked_pages.items()
+            if (document_id is None or did == document_id) and (not tag or did in targets)
+            and (seg_page is None or pno == seg_page)
+        ]
+        if any(_page_matches_segment(segment, text, doc_list) for text in pages):
+            continue
+        # 明确带来源的时间线行允许使用列名=值的合成写法，仍需同一行和同一页。
+        if document_id is None and tag and any(
+            _digest_tagged_line_hit(q, tag, masked_digest, seg_page) for q in _segment_text_candidates(segment, doc_list)
+        ):
+            continue
         return False
-
-    return all(_segment_ok(tag, seg_page, segment) for tag, seg_page, segment in segments)
+    return bool(segments)
 
 
 def _locate_evidence_page(masked_pages: dict[tuple[Any, int], str], document_id: Any, preferred_page: int | None, q: str, docs: list[dict[str, Any]] | None = None) -> int | None:
@@ -979,64 +991,44 @@ def _locate_evidence_page(masked_pages: dict[tuple[Any, int], str], document_id:
     if not segments:
         return preferred_page
     _, seg_page, segment = segments[0]
-    candidates_text = _segment_text_candidates(segment, docs or [])
-    if not candidates_text:
-        return seg_page or preferred_page
-    pages = sorted(pno for (did, pno) in masked_pages if did == document_id)
-    page_norm = {pno: _strip_punct_ws(_real_page_text(masked_pages.get((document_id, pno), ""))) for pno in pages}
-    if preferred_page is not None and preferred_page in pages:
-        if any(cand in page_norm[preferred_page] for cand in candidates_text):
-            return preferred_page
+    pages = [pno for did, pno in masked_pages if did == document_id]
+    pages.sort(key=lambda n: (n != (seg_page or preferred_page), n))
     for pno in pages:
-        if any(cand in page_norm[pno] for cand in candidates_text):
+        if _page_matches_segment(segment, masked_pages[document_id, pno], docs or []):
             return pno
-    return seg_page or preferred_page
+    return preferred_page
 
 
 def _related_evidence_docs(docs: list[dict[str, Any]], masked_pages: dict[tuple[Any, int], str], q: str, text_hint: str, matched_doc: dict[str, Any] | None) -> list[dict[str, Any]]:
-    """跨文书问题关联的实际证据文书与页码列表（用于前端跨文书筛选、定位、删除依赖）。"""
-    related: list[dict[str, Any]] = []
-    seen: set[Any] = set()
-    by_id = {d.get("id"): d for d in docs if d.get("id") is not None}
+    """逐段查实际证据页；标题只表示依赖，不用第 1 页占位抢走后续段的定位。"""
+    hinted = [d for d in docs if d.get("title") and d["title"] in text_hint]
+    related: dict[tuple[Any, int | None], dict[str, Any]] = {}
+    dependencies: dict[Any, dict[str, Any]] = {}
     for tag, seg_page, segment in _split_evidence_segments(q, known_tags=set(_doc_tag_map(docs))):
-        candidates_text = _segment_text_candidates(segment, docs)
-        qq = candidates_text[0] if candidates_text else ""
-        targets: list[dict[str, Any]] = []
-        if tag:
-            targets = [by_id[i] for i in _doc_ids_for_tag(tag, docs) if i in by_id]
-        if not targets:
-            # 无标签的跨文书证据段：标题出现在 document_title/evidence/reason 中的文书全部纳入（矛盾至少涉及两份文书）
-            title_targets = [d for d in docs if str(d.get("title") or "") and str(d.get("title") or "") in text_hint]
-            if title_targets:
-                targets = title_targets
-            elif matched_doc is not None:
-                targets = [matched_doc]
-            elif candidates_text:
-                # 标题也无法定位时，按“哪份文书的页面包含该段证据”兜底
-                for d in docs:
-                    did0 = d.get("id")
-                    if did0 is None:
-                        continue
-                    if any(
-                        key == did0 and any(cand in _strip_punct_ws(_real_page_text(text)) for cand in candidates_text)
-                        for key, text in masked_pages.items()
-                    ):
-                        targets.append(d)
-        for target in targets:
-            did = target.get("id")
-            if did is None or did in seen:
-                continue
-            hit_page = seg_page
-            if candidates_text:
-                for (key, pno), text in sorted(masked_pages.items(), key=lambda item: item[0][1]):
-                    if key == did and any(cand in _strip_punct_ws(_real_page_text(text)) for cand in candidates_text):
-                        hit_page = int(pno)
-                        break
-            if hit_page is None:
-                hit_page = 1
-            seen.add(did)
-            related.append({"document_id": did, "title": str(target.get("title") or ""), "page": hit_page})
-    return related
+        ids = _doc_ids_for_tag(tag, docs) if tag else []
+        targets = [d for d in docs if d["id"] in ids] if tag else docs
+        hits = []
+        for d in targets:
+            did = d["id"]
+            pages = [pno for (key, pno), text in masked_pages.items() if key == did and _page_matches_segment(segment, text, docs)]
+            if seg_page in pages:
+                pages = [seg_page]
+            hits.extend((d, pno) for pno in pages)
+        if not tag and hinted and any(d in hinted for d, _ in hits):
+            hits = [(d, pno) for d, pno in hits if d in hinted]
+        for doc, pno in hits:
+            did = doc["id"]
+            related[did, pno] = {"document_id": did, "title": doc.get("title") or "", "page": pno}
+        # 同类型多份文书时，已通过证据区分来源，不能把其他同类型文书也列成依赖。
+        if not tag or not hits:
+            for d in (targets if tag else hinted):
+                dependencies[d["id"]] = d
+    if not related and not dependencies and matched_doc:
+        dependencies[matched_doc["id"]] = matched_doc
+    for did, doc in dependencies.items():
+        if not any(k == did for k, _ in related):
+            related[did, None] = {"document_id": did, "title": doc.get("title") or "", "page": None}
+    return list(related.values())
 
 
 _CODE_TAG_RE = re.compile(r"[\[【(（]\s*([A-Za-z]{2,5})\s*[\]】)）]")
@@ -1114,7 +1106,7 @@ def _match_document(
             exact = [t for (k, pno), t in masked_pages.items() if k == did and page is not None and pno == page]
             all_pages = [t for (k, _pno), t in masked_pages.items() if k == did]
             pool = exact or all_pages
-            if any(q in _strip_punct_ws(t) for t in pool):
+            if any(_page_matches_segment(evidence, t, docs) for t in pool):
                 evidence_matched.append(d)
         if evidence_matched:
             return evidence_matched[0]
@@ -1122,7 +1114,9 @@ def _match_document(
 
 
 _RETRACT_TEXT_RE = re.compile(
-    r"(?:此条|本条|该条|这(?:一)?条|该问题|本问题|上述问题|该项|该发现|此发现)[^。；\n]{0,20}(?:不成立|予以撤回|予以撤销|已撤回|建议撤回|作废|撤回|撤销|无需修改)"
+    r"(?:此条|本条|该条|这(?:一)?条|该问题|本问题|上述问题|该项|该发现|此发现)"
+    r"(?:问题|发现|提示|判断|结论|质疑|审核意见)?[，,、：:\s]*(?:经(?:复核|核实|核对)[，,\s]*)?"
+    r"(?:不成立|予以撤回|予以撤销|已撤回|建议撤回|作废|撤回|撤销|无需修改)"
 )
 _NO_CHANGE_SUGGESTION_RE = re.compile(r"^(?:无需|无须|不需要|不用)(?:修改|处理|调整)[。.!！\s]*$")
 _RETRACT_ONLY_RE = re.compile(r"^(?:予以撤回|予以撤销|已撤回|建议撤回|作废处理|撤回|撤销)[。.!！\s]*$")
@@ -1187,7 +1181,6 @@ def _filter_rule_ref(rule_ref: str, valid_rule_refs: set[str] | None) -> str:
     return "、".join(kept)
 
 
-_FREQ_KEYWORDS = ("记录频次", "频次不足", "记录空档", "空档", "记录间隔", "长时间无记录", "间隔过长", "未按频次")
 _EVID_PREFIX_RE = re.compile(r"^\s*[\[【]\s*([A-Za-z]{2,5}(?:#\d+)?)\s*(?:P\s*(\d+))?\s*[\]】]\s*")
 # 无括号的“BZ P22：…”“DC：…”写法；仅当标签命中已知文书类型/标题时才当作前缀，避免把 NST/GPAL 等正文误当标签
 _BARE_EVID_PREFIX_RE = re.compile(r"^\s*([A-Za-z]{2,5}(?:#\d+)?)\s*(?:P\s*(\d+))?\s*[:：]\s*")
@@ -1197,7 +1190,7 @@ _EVID_LABEL_PREFIX_RE = re.compile(r"^\s*(?:表格列名|表头字段|表格列|
 _EVID_ELLIPSIS_RE = re.compile(r"(?:……|\.\.\.|…)\s*$")
 # 标题之后的页码标记：“危重单 P22：…”“P5：…”；以及“同页08:00 …”“本页 …”
 _EVID_PAGE_PREFIX_RE = re.compile(r"^\s*(?:P\s*\d+|第\s*\d+\s*页)\s*[:：]?\s*")
-_EVID_SAME_PAGE_RE = re.compile(r"^\s*(?:同页|本页)\s*(?:\d{1,2}:\d{2})?\s*[:：]?\s*")
+_EVID_SAME_PAGE_RE = re.compile(r"^\s*(?:同页|本页)\s*[:：]?\s*")
 _EVID_TOKEN_SPLIT_RE = re.compile(r"[\s|｜,，、;；=\-—]+")
 
 
@@ -1220,32 +1213,33 @@ def _doc_ids_for_tag(tag: str, docs: list[dict[str, Any]]) -> list[Any]:
 
 
 def _tokens_covered(candidate: str, page_norm: str) -> bool:
-    """表格行证据常被模型合并多列书写（“17:00 安宝8d/分静滴顺利”），整句不连续但每个词都在同一页。
+    """表格行证据常被模型合并多列书写（“17:00 安宝8d/分静滴顺利”），整句不连续但每个词都在同一行。
 
-    作为整句匹配失败后的兜底：按空白/分隔符切词，长度≥2 的词必须全部出现在同一页文本中。
+    作为整句匹配失败后的兜底：按空白/分隔符切词，所有词必须在同一条记录中，包括一位数的值。
     """
-    tokens = [_strip_punct_ws(t) for t in _EVID_TOKEN_SPLIT_RE.split(str(candidate or "")) if len(t.strip()) >= 2]
+    tokens = [normalize_quote(t) for t in _EVID_TOKEN_SPLIT_RE.split(str(candidate or "")) if t.strip()]
     tokens = [t for t in tokens if t]
-    if not tokens:
+    if len(tokens) < 2 or not any(len(t) >= 2 for t in tokens):
         return False
-    return all(t in page_norm for t in tokens)
+    return all(contains_quote(page_norm, t) for t in tokens)
 
 
-def _digest_tagged_line_hit(candidate: str, tag: str, masked_digest: str) -> bool:
+def _digest_tagged_line_hit(candidate: str, tag: str, masked_digest: str, page: int | None = None) -> bool:
     """跨文书时间线行（“[BZ P22] 列名=值 | …”）由页面原文合成，带 TAG 的时间线行命中同样视为有原文依据。"""
     if not masked_digest or not tag:
         return False
-    prefix_re = re.compile(r"^\s*[\[【]\s*" + re.escape(tag) + r"\s*(?:P\s*\d+)?\s*[\]】]")
+    suffix = rf"P\s*{page}" if page is not None else r"(?:P\s*\d+)?"
+    prefix_re = re.compile(r"^\s*[\[【]\s*" + re.escape(tag) + r"\s*" + suffix + r"\s*[\]】]")
 
     def _norm(value: str) -> str:
         # 时间线行含“列名=值 | …”等分隔符，比对时两侧都去掉全部标点
-        return re.sub(r"[\W_]+", "", str(value or ""))
+        return normalize_quote(str(value or "")).replace("=", "")
 
     target = _norm(candidate)
     if not target:
         return False
     for line in str(masked_digest).splitlines():
-        if prefix_re.match(line) and target in _norm(line):
+        if prefix_re.match(line) and contains_quote(_norm(prefix_re.sub("", line)), target):
             return True
     return False
 
@@ -1297,54 +1291,19 @@ def _segment_text_candidates(segment: str, docs: list[dict[str, Any]]) -> list[s
         current = base
         while True:
             match = _TRAILING_PAREN_RE.search(current)
-            if not match:
+            if not match or not re.search(r"全单|全表|全页|仅此|未见|仅有|仅有此|此处|共\d+条|注[:：]", match.group(0)):
                 break
             current = current[: match.start()].strip()
             if current:
                 variants.append(current)
-        first_paren = re.search(r"[（(]", base)
-        if first_paren and first_paren.start() >= 4:
-            variants.append(base[: first_paren.start()].strip())
     out: list[str] = []
     seen: set[str] = set()
     for variant in variants:
-        q = _strip_punct_ws(variant)
+        q = normalize_quote(variant)
         if len(q) >= 4 and q not in seen:
             seen.add(q)
             out.append(q)
     return out
-
-
-def _normalize_finding_title(title: str) -> str:
-    """归一化问题标题：去掉模型编造的 D 日期标签、具体时间段与页码，用于同一问题去重。"""
-    text = str(title or "")
-    text = re.sub(r"(?<![A-Za-z])D\d+", "", text)
-    text = re.sub(r"\d{1,2}:\d{2}", "HH:MM", text)
-    text = re.sub(r"第?\s*\d+\s*页", "", text)
-    text = re.sub(r"[\s：:，,。.；;、（）()【】\[\]]+", "", text)
-    return text.strip()
-
-
-def _is_frequency_finding(title: str, reason: str) -> bool:
-    """识别“记录频次不足/空档/间隔过长”类问题，后端按文书聚合，避免逐日重复。"""
-    text = f"{title or ''} {reason or ''}"
-    return any(keyword in text for keyword in _FREQ_KEYWORDS)
-
-
-def _restore_title_dates(title: str, session: Any) -> str:
-    """把标题里的裸 D 标签还原为真实日期；超出会话范围的标签改为“某日”，避免 D50 这类幻觉日期直接展示。"""
-    text = str(title or "")
-    reverse = getattr(session, "reverse", {}) or {}
-    date_by_delta: dict[int, str] = {}
-    for token, raw in reverse.items():
-        match = re.fullmatch(r"【D(\d+)(?:_\d+)?】", str(token))
-        if match:
-            date_by_delta[int(match.group(1))] = str(raw)
-
-    def repl(match: re.Match[str]) -> str:
-        return date_by_delta.get(int(match.group(1)), "某日")
-
-    return re.sub(r"(?<![A-Za-z])D(\d+)", repl, text)
 
 
 def _split_evidence_segments(evidence: str, known_tags: set[str] | None = None) -> list[tuple[str, int | None, str]]:
@@ -1403,16 +1362,18 @@ def _parse_findings(
     raw = data.get("findings") if isinstance(data, dict) else None
     if not isinstance(raw, list):
         raise ValueError("模型返回格式不正确：缺少 findings 数组")
-    digest_norm = _strip_punct_ws(masked_digest)
     parsed: list[dict[str, Any]] = []
     for item in raw:
         if not isinstance(item, dict):
-            continue
+            raise ValueError("模型返回了无效问题条目，请重新审核")
+        for key in ("title", "issue", "evidence", "quote", "reason", "description"):
+            if item.get(key) is not None and not isinstance(item[key], str):
+                raise ValueError(f"模型返回的问题字段 {key} 不是文本，本次不清理旧问题")
         title = str(item.get("title") or item.get("issue") or "").strip()
         reason = str(item.get("reason") or item.get("description") or "").strip()
         evidence = str(item.get("evidence") or item.get("quote") or "").strip()
         if not title or not (reason or evidence):
-            continue
+            raise ValueError("模型返回的问题缺少标题、证据或原因，本次不清理旧问题")
         severity = _normalize_severity(item.get("severity"))
         category = _normalize_category(item.get("category"))
         doc_title_raw = str(item.get("document_title") or item.get("document") or "").strip()
@@ -1426,7 +1387,9 @@ def _parse_findings(
         if doc is None and scope_doc is not None:
             # 单文书聚焦审核时所有问题都归属被审核的那份文书
             doc = scope_doc
-        is_cross = category == "跨文书矛盾" and scope_doc is None
+        if scope_doc is not None and category == "跨文书矛盾":
+            category = "其他"  # 仍归本次文书，不让前端将其隐藏到跨文书筛选中
+        is_cross = category == "跨文书矛盾"
         related_docs: list[dict[str, Any]] = []
         if doc is not None:
             if page is not None and not (1 <= page <= int(doc.get("page_count") or 1)):
@@ -1441,10 +1404,10 @@ def _parse_findings(
             page = None
         elif doc is not None and q:
             page = _locate_evidence_page(masked_pages, doc.get("id"), page, evidence, docs)
-        verified = _verify_evidence(evidence, doc.get("id") if doc else None, page, masked_pages, digest_norm, docs=docs, masked_digest=masked_digest)
+        verified = _verify_evidence(evidence, doc.get("id") if doc else None, page, masked_pages, "", docs=docs, masked_digest=masked_digest)
         suggestion = str(item.get("suggestion") or "").strip()
         rule_ref = str(item.get("rule_ref") or item.get("kb_ref") or item.get("skill_ref") or "").strip()
-        title = _restore_title_dates(session.restore(title), session)
+        title = session.restore(title)  # 只还原完整占位符，不把维生素D3等当作日期
         evidence = session.restore(evidence)
         reason = session.restore(reason)
         suggestion = session.restore(suggestion)
@@ -1472,62 +1435,21 @@ def _parse_findings(
             }
         )
 
-    # 1) 频次类问题按文书聚合：模型常把每个夜间空档逐日列成一条，后端合并为一条并列出时段。
-    frequency_groups: dict[tuple[Any, str], list[dict[str, Any]]] = {}
-    normal: list[dict[str, Any]] = []
-    for finding in parsed:
-        if _is_frequency_finding(str(finding.get("title") or ""), str(finding.get("reason") or "")):
-            frequency_groups.setdefault((finding.get("document_id"), str(finding.get("category") or "")), []).append(finding)
-        else:
-            normal.append(finding)
-
+    # 不按文书整组改写频次判断，保留各记录的证据、核验状态、页码及原始建议。
     findings: list[dict[str, Any]] = []
-    seen: set[tuple[str, Any, str, str]] = set()
-    for finding in normal:
+    seen: set[tuple[Any, ...]] = set()
+    for finding in parsed:
         key = (
-            str(finding.get("category") or ""),
-            finding.get("document_id"),
-            _normalize_finding_title(str(finding.get("title") or "")),
-            _strip_punct_ws(str(finding.get("evidence") or "")),
+            finding["category"], finding["document_id"], finding["page"],
+            tuple((d["document_id"], d.get("page")) for d in finding["related_docs"]),
+            normalize_quote(finding["title"]), normalize_quote(finding["evidence"]),
+            finding["reason"] if is_frequency_finding(finding["title"], finding["reason"]) else "",
         )
-        if key in seen:
-            continue
-        seen.add(key)
-        findings.append(finding)
-
-    for (_doc_id, _category), items in frequency_groups.items():
-        severity_order = {"高": 0, "中": 1, "低": 2}
-        items.sort(key=lambda f: (severity_order.get(str(f.get("severity")), 3), str(f.get("title") or "")))
-        base = dict(items[0])
-        if len(items) > 1:
-            spans: list[str] = []
-            for item in items:
-                match = re.search(
-                    r"(?:D\d+\s*)?\d{1,2}:\d{2}\s*(?:至|到|-|—)\s*(?:D\d+\s*)?\d{1,2}:\d{2}",
-                    str(item.get("title") or ""),
-                )
-                span = match.group(0) if match else str(item.get("title") or "")
-                if span and span not in spans:
-                    spans.append(span)
-            base["title"] = f"{base.get('document_title') or '文书'}记录频次不足（{len(items)}处）"
-            base["reason"] = (
-                f"同一文书共 {len(items)} 处记录间隔超过标准："
-                + "；".join(spans[:12])
-                + (f" 等 {len(spans)} 处" if len(spans) > 12 else "")
-                + "。"
-                + str(base.get("reason") or "")
-            )
-            base["suggestion"] = "按病重/病危记录频次要求补全上述时段的记录，或在护理记录中说明未测原因。"
-            # 频次类引用对齐：QS-52 只支持“每班至少 1 次”，每 4 小时要求应引用 skill-BZ 或 QS-106。
-            if "每4小时" in str(base.get("reason") or "") and str(base.get("rule_ref") or "") == "QS-52":
-                base["rule_ref"] = "QS-106" if (valid_rule_refs and "QS-106" in valid_rule_refs) else "skill-BZ"
-        findings.append(base)
-
-    # 2) 按严重程度排序并强制不超过 50 条（提示词要求 max 50，后端兜底）。
+        if key not in seen:
+            seen.add(key)
+            findings.append(finding)
     severity_rank = {"高": 0, "中": 1, "低": 2}
-    findings.sort(key=lambda f: severity_rank.get(str(f.get("severity")), 3))
-    if len(findings) > 50:
-        findings = findings[:50]
+    findings.sort(key=lambda f: severity_rank.get(f["severity"], 3))
     return findings
 
 
@@ -1535,6 +1457,8 @@ def _purge_retracted_findings(store: V8Store, case_id: int, document_id: int | N
     """清理范围限定在本次审核范围（全量审核为整个病例，单文书聚焦仅该文书）。"""
     removed = 0
     for f in store.list_findings(case_id):
+        if f.get("status") != "pending":
+            continue
         if document_id is not None and int(f.get("document_id") or 0) != int(document_id):
             continue
         if _is_retracted_finding(str(f.get("title") or ""), str(f.get("reason") or ""), str(f.get("suggestion") or "")):
@@ -1643,14 +1567,8 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         }
     ]
     session = Deidentifier(enabled=mask_on, shift_dates=shift_dates).create_session(identities=identities, admission_date=case.get("admission_date"))
-    # 当前云端模型支持 1M 上下文：全量/聚焦审核都纳入完整时间线与全部页面原文；超大病例超过阈值时按文书轮流压缩表格原文
+    # 不做静默抽页；模型容量不足应明确失败，不能将部分审核登记为完整审核。
     raw_digest = digest.to_prompt_text(max_timeline_lines=0, max_snippets=0, max_table_chars=0)
-    if len(raw_digest) > MAX_DIGEST_CHARS:
-        raw_digest = digest.to_prompt_text(max_timeline_lines=0, max_snippets=0, max_table_chars=MAX_TABLE_CHARS_WHEN_LARGE)
-        log_warning(
-            paths,
-            f"病例 case_id={case_id} 摘要包超过 {MAX_DIGEST_CHARS} 字符，已按文书轮流压缩表格原文至 {MAX_TABLE_CHARS_WHEN_LARGE} 字符预算",
-        )
     masked_digest = session.mask(raw_digest)
     masked_pages: dict[tuple[int, int], str] = {}
     for doc, packet in zip(docs, packets, strict=True):
@@ -1678,7 +1596,10 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     masked_scope = masked_docs[0] if scope_doc is not None else None
     system, prompt = _build_audit_prompt(masked_case, masked_docs, skills, kb_chunks, masked_digest, scope_doc=masked_scope, date_shifted=shift_dates)
 
-    run_id = store.create_audit_run(case_id, document_id=int(scope_doc["id"]) if scope_doc is not None else None)
+    run_id = store.create_audit_run(
+        case_id, document_id=int(scope_doc["id"]) if scope_doc is not None else None,
+        input_stamp=store.audit_input_stamp(case, docs),
+    )
     scope_desc = f"单文书聚焦 doc_id={scope_doc['id']} title={scope_doc.get('title')}" if scope_doc is not None else "全量审核"
     if pages_included == 0:
         # 纯图片/无有效文字层 PDF 不能当作“审完没问题”，单独标记 no_text 并提示需要人工核对或 OCR
@@ -1729,7 +1650,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         try:
             findings = _parse_findings(answer["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs)
         except ValueError:
-            retry_prompt = prompt + "\n\n注意：上一次输出无法解析为合法 JSON。本次只允许输出一个 JSON 对象，以 {\"findings\": 开头，不要代码块或解释。"
+            retry_prompt = prompt + "\n\n注意：上一次输出格式不完整，每条必须有非空标题及证据或原因。本次只允许输出一个 JSON 对象，以 {\"findings\": 开头，不要代码块或解释。"
             retry = client.complete(
                 retry_prompt,
                 system=system,
@@ -1839,7 +1760,13 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
     if fb is None:
         raise KeyError("反馈不存在")
     case = store.get_case(fb["case_id"]) if fb.get("case_id") else None
-    finding = store.get_finding(fb["finding_id"]) if fb.get("finding_id") else None
+    # 纠偏针对提交反馈时的判断，不能换成重审后的新问题。旧库仅有三个快照字段。
+    if fb.get("finding_snapshot"):
+        finding = json.loads(fb["finding_snapshot"])
+    elif any(fb.get(f"finding_{key}") for key in ("title", "reason", "evidence")):
+        finding = {key: fb.get(f"finding_{key}") for key in ("title", "reason", "evidence")}
+    else:
+        finding = store.get_finding(fb["finding_id"]) if fb.get("finding_id") else None
     doc_type = str(fb.get("doc_type") or "").upper()
     if not doc_type and finding:
         doc = store.get_document(finding["document_id"]) if finding.get("document_id") else None
@@ -1886,9 +1813,10 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
     kb_block = "\n".join(c.to_prompt_line() for c in kb_chunks) or "（暂无相关条目）"
     finding_block = "（无关联具体问题）"
     if finding:
+        page_text = f" 第{finding['page_index']}页" if finding.get("page_index") else ""
         finding_block = (
             f"问题标题：{masked_finding_title}\n严重级别：{finding.get('severity') or ''}\n类别：{finding.get('category') or ''}\n"
-            f"对应文书：{mask_text(finding.get('document_title'))} 第{finding.get('page') or '?'}页\n"
+            f"对应文书：{mask_text(finding.get('document_title'))}{page_text}\n"
             f"证据：{masked_finding_evidence}\n原因：{masked_finding_reason}\n建议：{mask_text(finding.get('suggestion'))}"
         )
     if case:
@@ -1990,16 +1918,14 @@ def apply_feedback_draft(store: V8Store, feedback_id: int, draft: dict[str, Any]
     content = _generalize_feedback_text(draft.get("content")).strip()
     if not content:
         raise ValueError("草稿内容不能为空")
-    doc_types = draft.get("doc_types") or ["*"] if target == "skill" else draft.get("doc_types") or ["*"]
+    doc_types = draft.get("doc_types") or ["*"]
     if isinstance(doc_types, str):
         doc_types = [x.strip() for x in doc_types.split(",") if x.strip()]
     target_id = str(draft.get("target_id") or "").strip()
-    if target == "skill" and not target_id:
-        matched_skill = _unique_matching_skill(store, doc_types)
-        if matched_skill is not None:
-            # 同类文书已有唯一技能时默认更新它，避免误新建 skill-BZ-2 造成同类型技能口径冲突
-            target_id = matched_skill["id"]
+    # AI 建议更新的 ID 已在草稿中展示；用户清空 ID 或手动留空始终表示新建。
     existing = collection.get(target_id) if target_id else None
+    if target_id and not existing:
+        raise ValueError("目标条目不存在，请重新选择；如需新建，请清空目标条目 ID")
     warning = ""
     if target == "skill" and existing is not None and not existing.get("enabled", True):
         warning = "该技能当前处于停用状态，新规则保存后暂不参与审核，请到“技能包”页启用该技能"

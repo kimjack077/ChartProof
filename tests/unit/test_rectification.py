@@ -106,7 +106,7 @@ def test_resolve_finding_signer_converts_normalized_bbox_to_pdf_points(tmp_path,
 
         def fake_get_page_signers(_paths, _store, document_id, page_index, *, refresh=False, memory=None):
             assert int(document_id) == int(doc_id) and page_index == 1
-            return _row_signers([("张甲", 100.0), ("李乙", 300.0)])
+            return _row_signers([("张甲", 100.0), ("李乙", 400.0)])
 
         monkeypatch.setattr(rectification, "get_page_signers", fake_get_page_signers)
         first = rectification.resolve_finding_signer(paths, store, by_title["胎心记录问题"])
@@ -114,6 +114,9 @@ def test_resolve_finding_signer_converts_normalized_bbox_to_pdf_points(tmp_path,
         # 归一化 y=0.13 -> 104pt 命中第一行签名；y=0.51 -> 408pt 命中第二行签名
         assert first["name"] == "张甲" and first["source"] == "row"
         assert second["name"] == "李乙" and second["source"] == "row"
+        # 实际记录在 408pt，上方相距 108pt 的签名不应被借用。
+        monkeypatch.setattr(rectification, "get_page_signers", lambda *a, **kw: _row_signers([("张甲", 100.0), ("李乙", 300.0)]))
+        assert rectification.resolve_finding_signer(paths, store, by_title["宫缩记录问题"])["source"] == rectification.SOURCE_UNLOCATED
     finally:
         store.close()
 
@@ -376,7 +379,7 @@ def test_build_preview_splits_unknown_and_unlocated_groups_and_blocks_export(tmp
         assert all("未识别到责任人签名" in g["match_note"] for g in unknown_groups)
 
         # 有行签名但证据定位不到：进入“待确认责任人”分组，不归给任何护士
-        store.create_nurse("张甲")
+        nurse = store.create_nurse("张甲")
         case_c, _doc_c, findings_c = _seed_case(
             store,
             patient="待确认患者",
@@ -408,7 +411,8 @@ def test_build_preview_splits_unknown_and_unlocated_groups_and_blocks_export(tmp
         assert rectification.match_signer_to_roster(rectification.PENDING_SIGNER, [])["status"] == rectification.MATCH_UNLOCATED
 
         # 人工指定护士后可以正常导出
-        pdf, _ct, filename = rectification.export_rectification(paths, store, "pdf", [{"name": "张甲", "finding_ids": [findings_c[0]["id"]]}])
+        group = _assign(nurse, pending["findings"])
+        pdf, _ct, filename = rectification.export_rectification(paths, store, "pdf", [group])
         assert pdf.startswith(b"%PDF") and "张甲" in filename
     finally:
         store.close()
@@ -575,6 +579,21 @@ def test_build_preview_ambiguous_and_unmatched_roster_groups(tmp_path, monkeypat
         store.close()
 
 
+def _assign(nurse, rows):
+    return {
+        "name": nurse["name"], "roster_id": nurse["id"], "finding_ids": [f["id"] for f in rows],
+        "stamps": {str(f["id"]): f["stamp"] for f in rows},
+    }
+
+
+def _accepted_preview_rows(paths, store, findings):
+    for f in findings:
+        store.update_finding_status(f["id"], "accepted")
+    preview = rectification.build_rectification_preview(paths, store, [findings[0]["case_id"]])
+    by_id = {f["id"]: f for g in preview["groups"] for f in g["findings"]}
+    return [by_id[f["id"]] for f in findings]
+
+
 def _seed_export_store(store: V8Store):
     _case_a, _doc_a, findings_a = _seed_case(
         store,
@@ -599,10 +618,10 @@ def test_export_rectification_single_signer_per_pdf_and_combined(tmp_path):
     store = V8Store(paths)
     try:
         findings_a, findings_b = _seed_export_store(store)
-        groups = [
-            {"name": "张三", "finding_ids": [f["id"] for f in findings_a]},
-            {"name": "李四", "finding_ids": [f["id"] for f in findings_b]},
-        ]
+        zhang, li = store.create_nurse("张三"), store.create_nurse("李四")
+        rows_a = _accepted_preview_rows(paths, store, findings_a)
+        rows_b = _accepted_preview_rows(paths, store, findings_b)
+        groups = [_assign(zhang, rows_a), _assign(li, rows_b)]
         data, content_type, filename = rectification.export_rectification(paths, store, "zip", groups)
         assert content_type == "application/zip" and filename.startswith("整改通知单_") and filename.endswith(".zip")
         zf = zipfile.ZipFile(__import__("io").BytesIO(data))
@@ -622,7 +641,7 @@ def test_export_rectification_single_signer_per_pdf_and_combined(tmp_path):
             paths,
             store,
             "pdf",
-            [{"name": "张三", "finding_ids": [findings_a[0]["id"]]}, {"name": " 张三 ", "finding_ids": [findings_a[1]["id"]]}],
+            [_assign(zhang, rows_a[:1]), _assign({**zhang, "name": " 张三 "}, rows_a[1:])],
         )
         assert merged_name == "整改通知单_张三.pdf" and "张三" in merged_name
         merged_pages = _pdf_pages_text(merged_same)
@@ -642,7 +661,7 @@ def test_export_rectification_single_signer_per_pdf_and_combined(tmp_path):
         with pytest.raises(ValueError):
             rectification.export_rectification(paths, store, "pdf", [])
         with pytest.raises(ValueError):
-            rectification.export_rectification(paths, store, "pdf", [{"name": "张三", "finding_ids": [999999]}])
+            rectification.export_rectification(paths, store, "pdf", [{**groups[0], "finding_ids": [999999]}])
         with pytest.raises(ValueError):
             rectification.export_rectification(paths, store, "bad", groups)
     finally:
@@ -670,7 +689,7 @@ def test_export_rectification_multipage_keeps_single_signer_on_every_page(tmp_pa
             paths,
             store,
             "pdf",
-            [{"name": "张三", "finding_ids": [f["id"] for f in findings]}],
+            [_assign(store.create_nurse("张三"), _accepted_preview_rows(paths, store, findings))],
         )
         pages = _pdf_pages_text(data)
         assert len(pages) >= 2
@@ -743,12 +762,22 @@ def test_rectification_api_routes(tmp_path):
         assert payload["summary"]["finding_count"] == 1
 
         status, headers, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [{"name": "张三", "finding_ids": [fid]}]})
+        assert status == 400 and "尚未确认责任人" in json.loads(body)["error"]
+        status, _headers, body = call_raw("/api/nurses", {"names": ["张三"]})
+        nurse = json.loads(body)["created"][0]
+        group = _assign(nurse, payload["groups"][0]["findings"])
+        request = {"mode": "pdf", "groups": [group], "statuses": payload["statuses"]}
+        status, headers, body = call_raw("/api/rectification/pdf", request)
         assert status == 200 and body.startswith(b"%PDF")
         assert headers.get("Content-Type", "").startswith("application/pdf")
         disposition = headers.get("Content-Disposition", "")
         assert "filename*=UTF-8''" in disposition
         decoded = urllib.parse.unquote(disposition.split("filename*=UTF-8''", 1)[1])
         assert decoded == "整改通知单_张三.pdf"
+
+        app.store.update_finding_status(fid, "dismissed")
+        status, _headers, body = call_raw("/api/rectification/pdf", request)
+        assert status == 400 and "重新生成预览" in json.loads(body)["error"]
 
         status, _headers, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": []})
         assert status == 400

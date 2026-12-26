@@ -398,7 +398,7 @@ def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: in
     return ""
 
 
-def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], default_year: int | None = None) -> list[str]:
+def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], default_year: int | None = None, previous: tuple[int, int, int] | None = None) -> list[str]:
     """把 Markdown 表格的每行还原为“时间戳 + 列名=值”，避免只有数值而丢失列名。"""
     date_idx = next((i for i, h in enumerate(headers) if "日期" in h), None)
     time_idx = next((i for i, h in enumerate(headers) if "时间" in h and "日期" not in h), None)
@@ -420,6 +420,8 @@ def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], defa
             ym = re.search(r"(?<!\d)(\d{1,2})[-/.](\d{1,2})(?!\d)", date_cell)
             if ym:
                 yearless_items.append((r_idx, int(ym.group(1)), int(ym.group(2))))
+    if previous:
+        full_marks.insert(0, (-1, previous))
     row_years = _resolve_yearless_years(yearless_items, full_marks, base_year)
     out: list[str] = []
     for row_idx, row in enumerate(rows):
@@ -483,23 +485,24 @@ def _clip_markdown_table(entry: tuple[str, str, int, str], max_chars: int) -> st
     return "\n".join(kept)
 
 
-def _page_records(page_text: str, default_year: int | None = None) -> list[tuple[str, str]]:
+def _page_records(page_text: str, default_year: int | None = None, previous: tuple[int, int, int] | None = None) -> list[tuple[str, str]]:
     """把页面文本还原为 (时间戳, 记录正文)；Markdown 表格行按列名还原为“列名=值”。"""
     tables = _markdown_tables(page_text or "")
     if not tables:
-        return _parse_plain_page_records(page_text, default_year)
+        return _parse_plain_page_records(page_text, default_year, previous)
     records: list[tuple[str, str]] = []
     for headers, rows in tables:
-        synthetic = _markdown_table_record_lines(headers, rows, default_year)
+        synthetic = _markdown_table_record_lines(headers, rows, default_year, previous)
         if synthetic:
             records.extend(_parse_plain_page_records("\n".join(synthetic), default_year))
+            previous = _record_date(synthetic[-1])
     plain = _remove_markdown_table_lines(page_text)
     if plain.strip():
-        records.extend(_parse_plain_page_records(plain, default_year))
+        records.extend(_parse_plain_page_records(plain, default_year, previous))
     return records
 
 
-def _parse_plain_page_records(page_text: str, default_year: int | None = None) -> list[tuple[str, str]]:
+def _parse_plain_page_records(page_text: str, default_year: int | None = None, previous: tuple[int, int, int] | None = None) -> list[tuple[str, str]]:
     """把纯文本 PDF 文本还原为 (时间戳, 记录正文) 列表，兼容 HIS 表格按列拆行/日期列折行的版面。"""
     default_year = int(default_year) if default_year else _default_year()
     lines = [re.sub(r"\s+", " ", ln).strip() for ln in (page_text or "").splitlines() if ln.strip()]
@@ -527,6 +530,8 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None) -
     current_date: tuple[int, int, int] | None = None
     full_marks: list[tuple[int, tuple[int, int, int]]] = []
     for i, ln in enumerate(lines):
+        if previous and _is_header_noise(ln) and not _LEAD_FULL_DATE_RE.match(ln):
+            continue  # 重复入院日期不是下一页的记录日期
         md_full = None
         if i in resolved:
             md_full = resolved[i]
@@ -545,6 +550,9 @@ def _parse_plain_page_records(page_text: str, default_year: int | None = None) -
         ym = _LEAD_MD_DT_RE.match(ln) or _LEAD_MD_ONLY_RE.match(ln) or _TS_MD_RE.search(ln)
         if ym:
             yearless_items.append((i, int(ym.group(1)), int(ym.group(2))))
+    if previous:
+        full_marks.insert(0, (-1, previous))
+        current_date = previous
     line_years = _resolve_yearless_years(yearless_items, full_marks, default_year)
 
     records: list[tuple[str, str]] = []
@@ -670,10 +678,14 @@ def _balanced_timeline(lines: list[str], max_lines: int) -> list[str]:
     return [lines[i] for i in sorted(selected)]
 
 
-def _parse_timeline_events(doc_code: str, page_no: int, text: str, default_year: int | str | None = None) -> list[tuple[str, str]]:
-    resolved_year = int(default_year) if default_year else _default_year()
+def _record_date(timestamp: str) -> tuple[int, int, int]:
+    value = date_cls.fromisoformat(timestamp[:10])
+    return value.year, value.month, value.day
+
+
+def _parse_timeline_events(doc_code: str, page_no: int, records: list[tuple[str, str]]) -> list[tuple[str, str]]:
     events: list[tuple[str, str]] = []
-    for ts_key, body in _page_records(text, default_year=resolved_year):
+    for ts_key, body in records:
         # 仅保留含临床观察、用药、事件或异常指标的行，避免把空白常规行塞爆上下文
         is_key = any(
             kw in body
@@ -687,6 +699,43 @@ def _parse_timeline_events(doc_code: str, page_no: int, text: str, default_year:
         if is_key or len(body) > 18 or "=" in body:
             events.append((ts_key, f"[{ts_key} | {doc_code} P{page_no}] {body}"))
     return events
+
+
+def _pain_metrics(text: str) -> tuple[int, int]:
+    """同时支持正文、单列/多列评分表及连续无空行的表格；表头本身不算一次记录。"""
+    analgesia = scores = 0
+    score_cols: list[int] = []
+    analgesia_cols: list[int] = []
+    width = 0
+    lines = text.splitlines()
+    for i, line in enumerate(lines):
+        if "|" in line:
+            cells = _split_md_table_row(line)
+            if _MD_TABLE_SEP_RE.match(line):
+                continue
+            score_headers = [j for j, cell in enumerate(cells) if re.fullmatch(r"疼痛(?:评分|等级)(?:[（(].*?[）)])?", cell)]
+            pain_headers = [j for j, cell in enumerate(cells) if cell == "分娩镇痛"]
+            is_header = i + 1 < len(lines) and _MD_TABLE_SEP_RE.match(lines[i + 1])
+            if is_header or (len(cells) == 1 and (score_headers or pain_headers)):
+                score_cols, analgesia_cols, width = score_headers, pain_headers, len(cells)
+                continue
+            if width == len(cells):
+                scores += sum(bool(re.fullmatch(r"(?:10|[0-9])\s*分?", cells[j])) for j in score_cols)
+                analgesia += sum(cells[j] in ("是", "有", "已行", "已实施", "√") for j in analgesia_cols)
+        else:
+            width = 0
+        scores += len(re.findall(r"疼痛(?:评分|等级)[\s|｜:：=]{0,8}(?:10|[0-9])(?!\d|\s*[-~～]\s*\d)", line))
+        for m in re.finditer("分娩镇痛", line):
+            before = line[:m.start()].rstrip()
+            after = line[m.end():].lstrip(" ：:|｜=")
+            if re.search(r"(?:无|未|未行|未用|未采用|未实施|未进行|未予|未接受|拒绝|不行|不予)$", before):
+                continue
+            if re.match(r"(?:否|无|未|不|拒绝|是\s*[/、|｜ ]+\s*否)", after):
+                continue
+            if not after and not before.strip("|｜ "):
+                continue
+            analgesia += 1
+    return analgesia, scores
 
 
 def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) -> CaseDigest:
@@ -745,6 +794,7 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
                 all_events.append((h[label], f"[{h[label]} | {line_code} P1] 事件={label}"))
 
         full_doc_text_parts: list[str] = []
+        previous_date = None  # 只在同一文书内延续上页末条记录日期
         for page_no, page_text in doc.pages:
             doc_page_texts[(line_code, int(page_no))] = page_text
             full_doc_text_parts.append(page_text)
@@ -754,7 +804,10 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
                 markdown_tables.append((line_code, doc.title, int(page_no), str(page_text).strip()))
 
             # 时间线事件抽取
-            all_events.extend(_parse_timeline_events(line_code, page_no, page_text, default_year=case_default_year))
+            records = _page_records(page_text, case_default_year, previous_date)
+            if records:
+                previous_date = _record_date(records[-1][0])
+            all_events.extend(_parse_timeline_events(line_code, page_no, records))
 
             # 统计错别字 / 不规范缩写
             for bad in _TYPO_MAP:
@@ -784,17 +837,12 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
                 outcome_text = outcome_match.group(0).strip()
                 if outcome_text and outcome_text not in key_outcome_parts:
                     key_outcome_parts.append(outcome_text)
-        # 分娩镇痛仅统计肯定性记录，排除“未行分娩镇痛/无分娩镇痛”和栏位标题类否定表述
-        for m in re.finditer(r"分娩镇痛", full_text):
-            prefix_text = full_text[max(0, m.start() - 4): m.start()]
-            if any(k in prefix_text for k in ("未行", "未用", "未采用", "未 ")):
-                continue
-            analgesia_count += 1
-            detected_events.add("疼痛评估")
-        # 疼痛评分：兼容表格列名与数值被 | 分隔，同时排除“疼痛评分0-10”这类说明范围
-        pain_matches = re.findall(r"疼痛(?:评分|等级)[\s|｜:：=]{0,8}(\d{1,2})(?!\s*[-~～]\s*\d)", full_text)
-        if pain_matches:
-            pain_score_count += len(pain_matches)
+        for page_text in full_doc_text_parts:
+            analgesia, scores = _pain_metrics(page_text)
+            analgesia_count += analgesia
+            pain_score_count += scores
+            if analgesia:
+                detected_events.add("疼痛评估")
         if "缩宫素" in full_text or "催产素" in full_text:
             detected_events.add("缩宫素催产")
         if re.search(r"(?:1[6-9]\d|2\d\d)\s*[-~]\s*\d+|10\d\s*[-~]\s*1[4-5]\d", full_text):

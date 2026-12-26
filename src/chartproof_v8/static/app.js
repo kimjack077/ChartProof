@@ -177,16 +177,19 @@
     const total = Number(c.findings_total || 0);
     const pending = Number(c.findings_pending || 0);
     const highPending = Number(c.findings_high_pending || 0);
-    if (!c.last_audit_at) return { key: "unreviewed", label: "未审核", desc: "尚未完成 AI 分析" };
+    if (!c.last_audit_at || c.audit_coverage === "none") return { key: "unreviewed", label: "未审核", desc: "尚未完成 AI 分析" };
     if (pending > 0 && highPending > 0) {
-      return { key: "high", label: "高风险", desc: `存在 ${highPending} 条待确认的高严重度问题` };
+      return { key: "high", label: "高风险", desc: `存在 ${highPending} 条待确认的高严重度问题`, coverage: c.audit_coverage };
     }
+    if (c.audit_coverage === "changed") return { key: "unreviewed", label: "变更待审", desc: "病例或文书有变化，请重新全量审核" };
+    if (c.audit_coverage !== "full") return { key: "unreviewed", label: "部分审核", desc: "尚未覆盖全部文书和页面，请全量审核并核对无文字层页" };
     if (pending === 0 && total > 0) return { key: "done", label: "已处理", desc: "所有问题均已确认或已忽略" };
     if (pending > 0) return { key: "low", label: "低风险", desc: `仅有非高严重度待确认问题（${pending} 条）` };
     return { key: "low", label: "低风险", desc: "AI 分析未发现问题" };
   }
   function riskTag(risk) {
-    return `<span class="risk-tag risk-${risk.key}" title="${esc(risk.desc)}">${esc(risk.label)}</span>`;
+    const extra = risk.coverage && risk.coverage !== "full" ? badge(risk.coverage === "changed" ? "变更待审" : "部分审核", "badge-warn") : "";
+    return `<span class="risk-tag risk-${risk.key}" title="${esc(risk.desc)}">${esc(risk.label)}</span>${extra}`;
   }
   function caseAuditBadge(c) {
     const pending = c.findings_pending || 0;
@@ -194,7 +197,8 @@
     if (c.last_audit_status === "no_text") return badge("无有效文字层，未审", "badge-warn");
     if (c.last_audit_status === "failed") return badge("上次审核失败", "badge-danger");
     if (c.last_audit_status === "cancelled") return badge("上次审核已取消", "badge-muted");
-    if (!c.last_audit_at) return badge("尚未审核", "badge-muted");
+    if (!c.last_audit_at || c.audit_coverage === "none") return badge("尚未审核", "badge-muted");
+    if (c.audit_coverage !== "full") return badge(c.audit_coverage === "changed" ? "变更待审" : "部分审核", "badge-warn");
     return badge("无待确认", "badge-ok");
   }
   function isCrossFinding(f) {
@@ -220,7 +224,7 @@
         const data = await res.json();
         if (data && data.error) message = data.error;
       } catch (e) { /* ignore */ }
-      throw new Error(message);
+      throw Object.assign(new Error(message), { status: res.status });
     }
     const blob = await res.blob();
     let name = fallbackName || "download";
@@ -557,7 +561,7 @@
         </div>
         <div class="case-stats">
           ${badge(`问题 ${c.findings_total || 0}`, "badge-muted")}
-          ${caseAuditBadge(c)}
+          ${pending || c.audit_coverage === "full" || ["failed", "cancelled", "no_text"].includes(c.last_audit_status) ? caseAuditBadge(c) : ""}
           ${badge(`已确认 ${c.findings_accepted || 0}`, "badge-info")}
           ${badge(`已忽略 ${c.findings_dismissed || 0}`, "badge-muted")}
         </div>
@@ -982,7 +986,7 @@
     }).join("");
     const pipelineLabel = page.pipeline === "text_pdf" ? "文本层直接提取（无需 OCR）" : "无有效文字层（MVP 暂不 OCR）";
     const relatedBtns = finding && Array.isArray(finding.related_docs) && finding.related_docs.length > 1
-      ? `<span class="row" style="gap:4px;margin-left:8px;display:inline-flex;vertical-align:middle;">${finding.related_docs.map((d) => `<button class="btn btn-xs" data-action="switch-evidence-doc" data-doc-id="${d.document_id}" data-page="${d.page || 1}" title="切换到该证据来源文书">${esc(d.title || ("文书#" + d.document_id))}${d.page ? " P" + d.page : ""}</button>`).join("")}</span>`
+      ? `<span class="row" style="gap:4px;margin-left:8px;display:inline-flex;vertical-align:middle;">${finding.related_docs.map((d) => `<button class="btn btn-xs" data-action="switch-evidence-doc" data-doc-id="${d.document_id}" data-page="${d.page || ""}" ${d.page ? "" : "disabled"} title="切换到该证据来源文书">${esc(d.title || ("文书#" + d.document_id))}${d.page ? " P" + d.page : " 页码待核"}</button>`).join("")}</span>`
       : "";
     const evidenceBar = finding
       ? `<div class="preview-evidence">${badge(finding.severity || "低", SEV_BADGE[finding.severity] || "badge-muted")} <b>${esc(finding.title || "")}</b>　原文证据：${esc(finding.evidence || "（无原文引用）")}${relatedBtns}</div>`
@@ -1191,7 +1195,8 @@
             <div class="row" style="gap:6px;">
               <button class="btn btn-ghost btn-sm" data-action="back-cases">← 病例列表</button>
               <h1>${esc(c.case_code)}　${esc(c.patient_name || "（未填姓名）")}</h1>
-              ${pending ? badge(`${pending} 条待确认`, "badge-warn") : caseAuditBadge({ ...c, findings_pending: 0 })}
+              ${pending ? badge(`${pending} 条待确认`, "badge-warn") : ""}
+              ${pending && c.audit_coverage === "full" ? badge("全量已审", "badge-ok") : caseAuditBadge({ ...c, findings_pending: 0 })}
             </div>
             <div class="muted xs" style="margin-top:3px;">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · 科室 ${esc(c.department || "—")} · 入院日期 ${esc(c.admission_date || "—")}　<span class="linklike" data-action="edit-case-info">识别有误？编辑患者信息</span></div>
           </div>
@@ -1405,10 +1410,10 @@
     let targetPage = f.page_index;
     if (!targetDocId && Array.isArray(f.related_docs) && f.related_docs.length) {
       // 跨文书问题：跳到第一条关联证据所在文书与页码
-      const hit = f.related_docs.find((d) => d && d.document_id);
+      const hit = f.related_docs.find((d) => d && d.document_id && d.page);
       if (hit) {
         targetDocId = hit.document_id;
-        targetPage = hit.page || 1;
+        targetPage = hit.page;
       }
     }
     if (targetDocId && targetPage) {
@@ -1502,6 +1507,9 @@
           if (!entry.created_case) { skipped += 1; continue; }
           if (state.stopBatch) break;
           audited += 1;
+          // 点击后仅锁定本例的跳过按钮，下一例仍可继续单独跳过。
+          const skipButton = document.getElementById("busyCancel");
+          if (skipButton) skipButton.disabled = false;
           busyText.textContent = `正在智能审核第 ${audited}/${newCases.length} 个新病例：${entry.case.case_code || ""} ${entry.case.patient_name || ""}（模型可能耗时 1-2 分钟；“跳过当前病例”将继续审核其余病例，“停止全部”终止队列）…`;
           try {
             const auditedRes = await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", { batch_index: audited, batch_total: newCases.length });
@@ -1526,7 +1534,7 @@
             auditErrors.push(`${entry.case.case_code || ""} ${entry.case.patient_name || ""}：${err.message}`);
           }
         }
-        return { data, auditErrors, skipped, cancelled, skippedCurrent };
+        return { data, auditErrors, skipped, cancelled, skippedCurrent, stopped: state.stopBatch };
       }, { cancellable: true, batch: true });
       const data = res.data;
       const errs = data.errors || [];
@@ -1541,7 +1549,7 @@
         const bits = [`已导入 ${docCount} 份 PDF，自动建立/归并 ${data.cases.length} 个病例`];
         if (duplicates.length) bits.push(`跳过重复 ${duplicates.length} 份`);
         if (res.skipped) bits.push("归并到已有病例的文书未自动审核，请选择“审核此文书”或“全量智能审核”");
-        if (res.cancelled) bits.push(res.skippedCurrent > 1 ? "已停止剩余病例审核" : "已取消/跳过部分病例审核");
+        if (res.cancelled) bits.push(res.stopped ? "已停止剩余病例审核" : `已跳过 ${res.skippedCurrent} 个病例`);
         if (state.view === "cases") {
           if (data.cases.length === 1) {
             const firstNew = (data.cases[0].documents || [])[0];
@@ -1577,13 +1585,13 @@
         noticeLines.push("【导入提醒】");
         warnings.forEach((w) => noticeLines.push(`• ${w.name}：${w.message}`));
       }
-      const realAuditErrors = res.auditErrors.filter((e) => !e.includes("审核已取消"));
+      const realAuditErrors = res.auditErrors.length - (res.skippedCurrent || 0);
       if (res.auditErrors.length) {
         noticeLines.push("【智能审核未完成】");
         res.auditErrors.forEach((e) => noticeLines.push(`• ${e}`));
       }
       if (noticeLines.length) {
-        const hasFailure = !!errs.length || !!realAuditErrors.length;
+        const hasFailure = !!errs.length || realAuditErrors > 0;
         showNoticeModal(hasFailure ? "导入/审核结果（有失败项）" : "导入完成（有提醒）", noticeLines, hasFailure ? "err" : "note");
       }
     } catch (err) {
@@ -1917,7 +1925,7 @@
           datalist.innerHTML = list.map((e) => `<option value="${esc(e.id)}">${esc(e.name || e.title || e.id)}</option>`).join("");
           catWrap.style.display = targetSel.value === "skill" ? "none" : "";
         };
-        targetSel.addEventListener("change", updateList);
+        targetSel.addEventListener("change", () => { idInput.value = ""; updateList(); });
         updateList();
         idInput.addEventListener("input", () => {
           const list = targetSel.value === "skill" ? skills : kb;
@@ -1960,6 +1968,7 @@
             summary: mask.querySelector("#draftSummary").value.trim(),
             content,
           };
+          if (draft.target_id && !window.confirm(`将用下方完整正文替换 ${draft.target_id} 的当前内容，是否继续？如需新建，请取消并清空目标条目 ID。`)) return;
           try {
             const res = await apiJson(`/api/feedback/${fb.id}/apply`, "POST", { draft });
             closeModal();
@@ -2531,11 +2540,17 @@
     const name = String(g.signer || "").trim();
     return !!(g.unknown || g.roster_status === "unknown" || g.roster_status === "unlocated" || name === RC_UNKNOWN_SIGNER || name === RC_PENDING_SIGNER);
   }
+  function rcCanExport(g) {
+    return !!g && g.roster_status === "matched" && !rcIsPendingGroup(g) &&
+      (state.rcNurses || []).some((n) => Number(n.id) === Number(g.roster_id) && n.name === g.signer);
+  }
   async function loadRectification() {
+    // 返回时病例可能已重审、改判或移动，不复用旧责任人预览。
+    state.rcPreview = null;
     const [casesRes, nursesRes] = await Promise.all([api("/api/cases"), api("/api/nurses")]);
     state.rcCases = casesRes.cases || [];
     state.rcNurses = nursesRes.nurses || [];
-    const existing = new Set(state.rcCases.map((c) => Number(c.id)));
+    const existing = new Set(state.rcCases.filter((c) => rcCaseCount(c, rcSelectedStatuses()) > 0).map((c) => Number(c.id)));
     state.rcCaseIds = (state.rcCaseIds || []).map((x) => Number(x)).filter((id) => existing.has(id));
   }
   function rcNormalizePreview() {
@@ -2611,6 +2626,11 @@
       return a.signer.localeCompare(b.signer, "zh-CN");
     });
     preview.groups = groups;
+    preview.warnings = (preview.warnings || []).filter((w) =>
+      (w.startsWith("签名 OCR 异常") || w.startsWith("当前环境")) ||
+      (w.startsWith("尚未维护") && !(state.rcNurses || []).length));
+    const remaining = groups.filter((g) => !rcCanExport(g)).length;
+    if (remaining) preview.warnings.push(`还有 ${remaining} 组未对应到名单护士，请确认后再导出。`);
     preview.summary = {
       ...(preview.summary || {}),
       case_count: new Set(groups.flatMap((g) => g.findings.map((f) => f.case_id))).size,
@@ -2664,7 +2684,7 @@
     const findingsHtml = (g.findings || []).map((f) => {
       const evidence = String(f.evidence || "");
       const shortEvidence = evidence.length > 240 ? evidence.slice(0, 240) + "…" : evidence;
-      const findingAssign = needsAction
+      const findingAssign = needsAction || nurses.length > 1
         ? nurses.length
           ? `<div class="rc-finding-assign"><span class="muted xs">本条责任人：</span><select class="select rc-finding-select" data-change="rc-assign-finding" data-idx="${idx}" data-fid="${f.id}" title="只把本条问题指定给该护士"><option value="">指定本条责任人…</option>${nurses.map((n) => `<option value="${n.id}">${esc(n.name)}</option>`).join("")}</select></div>`
           : `<div class="rc-finding-assign muted xs">如需逐条指定责任人，请先在右上角“护士名单”中添加护士。</div>`
@@ -2675,7 +2695,7 @@
           ${badge(f.category || "其他", "badge-muted")}
           <span class="rc-finding-title">${esc(f.title || "未命名问题")}</span>
         </div>
-        <div class="rc-finding-meta muted xs">${esc(f.patient_name || "（未填姓名）")}${f.case_code ? `（${esc(f.case_code)}）` : ""} · ${esc(f.document_title || "—")} 第 ${Number(f.page_index) || 1} 页 · ${esc(f.doc_type_name || "—")}</div>
+        <div class="rc-finding-meta muted xs">${esc(f.patient_name || "（未填姓名）")}${f.case_code ? `（${esc(f.case_code)}）` : ""} · ${esc(f.location || f.document_title || "页码待核")} · ${esc(f.doc_type_name || "—")}</div>
         ${findingAssign}
         <div class="rc-finding-line"><span class="k">问题说明</span><span>${esc(f.reason || "—")}</span></div>
         <div class="rc-finding-line"><span class="k">整改建议</span><span>${esc(f.suggestion || "请核对 HIS 原始记录并按规范修改。")}</span></div>
@@ -2698,7 +2718,7 @@
         <div class="rc-group-actions">
           ${selectOptions}
           ${newBtn}
-          <button class="btn btn-sm btn-primary" data-action="rc-export-one" data-idx="${idx}" title="导出该责任人的整改通知单 PDF（只包含该责任人）">导出 / 打印 PDF</button>
+          <button class="btn btn-sm btn-primary" data-action="rc-export-one" data-idx="${idx}" ${rcCanExport(g) ? "" : "disabled"} title="导出该责任人的整改通知单 PDF（只包含该责任人）">导出 / 打印 PDF</button>
         </div>
       </div>
       <div class="rc-findings">${findingsHtml}</div>
@@ -2740,24 +2760,25 @@
       const sum = preview.summary || {};
       const groups = preview.groups || [];
       const warnings = (preview.warnings || []).filter(Boolean);
+      const canExportAll = groups.length && groups.every(rcCanExport);
       previewHtml = `<div class="card" id="rcResultCard" style="scroll-margin-top:70px;">
         <div class="row-between" style="margin-bottom:8px;">
           <div class="card-title" style="margin:0;">② 按责任人分组预览 <span class="muted xs">（每份 PDF 只包含一位责任人，每页页眉固定显示该责任人姓名，可直接分发打印）</span></div>
           <div class="row">
-            <button class="btn btn-sm" data-action="rc-export-all" ${groups.length ? "" : "disabled"} title="每个责任人单独一份 PDF，打包为 ZIP 下载">导出全部（每人一份 ZIP）</button>
-            <button class="btn btn-sm" data-action="rc-export-combined" ${groups.length ? "" : "disabled"} title="合并为一个 PDF，各责任人从新的一页开始">合并为一个 PDF</button>
+            <button class="btn btn-sm" data-action="rc-export-all" ${canExportAll ? "" : "disabled"} title="每个责任人单独一份 PDF，打包为 ZIP 下载">导出全部（每人一份 ZIP）</button>
+            <button class="btn btn-sm" data-action="rc-export-combined" ${canExportAll ? "" : "disabled"} title="合并为一个 PDF，各责任人从新的一页开始">合并为一个 PDF</button>
           </div>
         </div>
         <div class="stat-grid rc-stat-grid">
           <div class="stat-card primary"><div class="stat-num">${Number(sum.case_count) || 0}</div><div class="stat-label">涉及病例</div></div>
           <div class="stat-card"><div class="stat-num">${Number(sum.finding_count) || 0}</div><div class="stat-label">纳入问题</div></div>
-          <div class="stat-card"><div class="stat-num">${Number(sum.group_count) || 0}</div><div class="stat-label">责任人</div></div>
+          <div class="stat-card"><div class="stat-num">${groups.filter(rcCanExport).length}</div><div class="stat-label">已确认责任人</div></div>
           <div class="stat-card ${sum.unmatched_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unmatched_findings) || 0}</div><div class="stat-label">未匹配名单</div></div>
           <div class="stat-card ${sum.unknown_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unknown_findings) || 0}</div><div class="stat-label">未识别签名</div></div>
           <div class="stat-card ${sum.unlocated_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unlocated_findings) || 0}</div><div class="stat-label">待确认责任人</div></div>
         </div>
         ${warnings.length ? `<div class="modal-warn" style="margin-bottom:10px;">${warnings.map((w) => esc(w)).join("<br>")}</div>` : ""}
-        <div class="muted xs" style="margin-bottom:10px;">OCR 识别出的姓名已自动与护士名单比对：仅一字之差的唯一相近姓名会标为“模糊匹配”，多候选或未找到时请在分组卡片中对应到名单中的护士或新建护士；护士姓名可在右上角“护士名单”中维护。</div>
+        <div class="muted xs" style="margin-bottom:10px;">OCR 识别出的姓名已自动与护士名单比对：仅一字之差的唯一相近姓名会标为“模糊匹配”，多候选或未找到时请先在分组卡片中对应到名单中的护士或新建护士，未确认不能导出；离开此页后需重新生成预览。护士姓名可在右上角“护士名单”中维护。</div>
         ${groups.length ? `<div class="rc-groups">${groups.map((g, idx) => rcGroupHtml(g, idx)).join("")}</div>` : `<div class="empty-hint">所选病例在当前问题范围内没有可导出的问题。</div>`}
       </div>`;
     }
@@ -2806,7 +2827,7 @@
       hideBusy();
     }
     const sum = (state.rcPreview && state.rcPreview.summary) || {};
-    toast(`已生成分组预览：${Number(sum.finding_count) || 0} 条问题，${Number(sum.group_count) || 0} 位责任人`);
+    toast(`已生成分组预览：${Number(sum.finding_count) || 0} 条问题，${Number(sum.group_count) || 0} 个分组`);
     renderRectification();
     const card = document.getElementById("rcResultCard");
     if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
@@ -2910,9 +2931,8 @@
     const preview = state.rcPreview;
     if (!preview || !Array.isArray(preview.groups) || !created || !created.length) return;
     const byName = new Map(created.map((n) => [String(n.name || "").replace(/\s+/g, ""), n]));
-    let changed = false;
     preview.groups.forEach((g) => {
-      if (g.roster_status === "matched") return;
+      if (g.roster_status === "matched" || rcIsPendingGroup(g)) return;
       const nurse = byName.get(String(g.signer || "").replace(/\s+/g, ""));
       if (!nurse) return;
       g.signer = nurse.name;
@@ -2922,31 +2942,26 @@
       g.match_types = Array.from(new Set([...(g.match_types || []), "exact"]));
       g.candidates = [];
       g.match_note = "";
-      changed = true;
     });
-    if (changed) {
-      rcNormalizePreview();
-      renderRectification();
-    }
+    // 即使新增姓名与识别结果不同，逐条指定下拉框也要立即列出新护士。
+    rcNormalizePreview();
+    renderRectification();
   }
   function rcOnNurseRemoved(nurseId) {
     const preview = state.rcPreview;
     if (!preview || !Array.isArray(preview.groups)) return;
-    let changed = false;
     preview.groups.forEach((g) => {
+      g.candidates = (g.candidates || []).filter((n) => Number(n.id) !== Number(nurseId));
       if (Number(g.roster_id) === Number(nurseId)) {
         g.roster_id = null;
         g.roster_status = "unmatched";
         g.match_types = [];
         g.candidates = [];
         g.match_note = "对应护士已从名单中移除，请重新指定或新建护士";
-        changed = true;
       }
     });
-    if (changed) {
-      rcNormalizePreview();
-      renderRectification();
-    }
+    rcNormalizePreview();
+    renderRectification();
   }
   async function rcRenameNurse(nurseId, rawName) {
     const name = String(rawName || "").trim();
@@ -2958,15 +2973,15 @@
       const renamed = res.nurse || { ...nurse, name };
       const preview = state.rcPreview;
       if (preview && Array.isArray(preview.groups)) {
-        let changed = false;
         preview.groups.forEach((g) => {
+          for (const n of g.candidates || []) if (Number(n.id) === Number(nurseId)) n.name = renamed.name;
           if (Number(g.roster_id) === Number(nurseId)) {
             g.signer = renamed.name;
             g.unknown = false;
-            changed = true;
           }
         });
-        if (changed) { rcNormalizePreview(); renderRectification(); }
+        rcNormalizePreview();
+        renderRectification();
       }
       toast(`已将护士姓名改为“${renamed.name}”`);
     } catch (err) {
@@ -3039,15 +3054,19 @@
   function rcExportGroups(onlyIdx) {
     const preview = state.rcPreview;
     if (!preview || !Array.isArray(preview.groups) || !preview.groups.length) throw new Error("请先生成整改预览");
-    const blocked = preview.groups.filter((g) => g.roster_status === "unknown" || g.roster_status === "unlocated" || g.unknown || g.signer === RC_UNKNOWN_SIGNER || g.signer === RC_PENDING_SIGNER);
-    const groups = preview.groups.map((g) => ({ name: g.signer, finding_ids: (g.findings || []).map((f) => f.id) }));
+    const blocked = preview.groups.filter((g) => !rcCanExport(g));
+    const groups = preview.groups.map((g) => ({
+      name: g.signer, roster_id: g.roster_id,
+      finding_ids: g.findings.map((f) => f.id),
+      stamps: Object.fromEntries(g.findings.map((f) => [f.id, f.stamp])),
+    }));
     if (onlyIdx !== undefined && onlyIdx !== null) {
       const src = preview.groups[onlyIdx];
       if (!src) throw new Error("责任人分组不存在，请重新生成预览");
       if (blocked.includes(src)) throw new Error("该分组尚未确认责任人，请先指定责任人后再导出");
       return [groups[onlyIdx]];
     }
-    if (blocked.length) throw new Error(`还有 ${blocked.length} 个分组尚未确认责任人（未识别签名/待确认责任人），请先指定责任人后再导出`);
+    if (blocked.length) throw new Error(`还有 ${blocked.length} 个分组未对应到有效名单护士，请先确认后再导出`);
     return groups;
   }
   async function rcExport(mode, onlyIdx) {
@@ -3055,7 +3074,13 @@
     showBusy(mode === "zip" ? "正在生成各责任人整改通知单 PDF 并打包…" : "正在生成整改通知单 PDF…");
     let name = "";
     try {
-      name = await downloadBinary("/api/rectification/pdf", { mode, groups }, mode === "zip" ? "整改通知单.zip" : "整改通知单.pdf");
+      name = await downloadBinary("/api/rectification/pdf", { mode, groups, statuses: state.rcPreview.statuses }, mode === "zip" ? "整改通知单.zip" : "整改通知单.pdf");
+    } catch (err) {
+      if (err.status === 400 && state.view === "rectification") {
+        await loadRectification();
+        renderRectification();
+      }
+      throw err;
     } finally {
       hideBusy();
     }
@@ -3253,6 +3278,8 @@
       const st = el.dataset.status;
       if (st && st in state.rcStatuses) {
         state.rcStatuses[st] = !!el.checked;
+        const valid = new Set(state.rcCases.filter((c) => rcCaseCount(c, rcSelectedStatuses()) > 0).map((c) => Number(c.id)));
+        state.rcCaseIds = state.rcCaseIds.filter((id) => valid.has(Number(id)));
         state.rcPreview = null;
         renderRectification();
       }
