@@ -1,3 +1,20 @@
+async function riskVisuals(page, name) {
+  return page.locator(".case-entry").filter({ hasText: name }).evaluate((el) => {
+    const cs = getComputedStyle(el);
+    const tag = el.querySelector(".risk-tag");
+    return { cls: el.className, bar: cs.boxShadow, bg: cs.backgroundImage, tagBg: getComputedStyle(tag).backgroundColor };
+  });
+}
+
+// 卡片颜色必须同时体现在左侧色条（inset 阴影）、浅色底和实心标签上，不能只靠细边框。
+function assertRiskColored(v, risk, barRgb, tagRgb) {
+  assert.match(v.cls, new RegExp(`risk-${risk}`));
+  assert.notEqual(v.bg, "none");
+  assert.match(v.bar, new RegExp(`inset`));
+  assert.match(v.bar, new RegExp(barRgb));
+  assert.equal(v.tagBg, tagRgb);
+}
+
 // 由 run_workflow.py 启动，和真实的本地 V8 HTTP 服务交互。
 const { chromium } = require("playwright");
 const assert = require("node:assert/strict");
@@ -19,6 +36,14 @@ async function checkWorkbench(page) {
   assert.match(await page.locator('.metric-pending').innerText(), /涉及 2 个病例/);
   assert.match(await page.locator('.metric-high').innerText(), /2 条/);
   assert.equal(await page.locator('.pcase').count(), 24);
+  assert.match(await page.locator('.case-legend').innerText(), /高风险待确认[\s\S]*有待确认问题[\s\S]*已全部确认[\s\S]*未审核或待全审/);
+  const highCard = await riskVisuals(page, '优先复核');
+  const lowCard = await riskVisuals(page, '已全审');
+  const grayCard = await riskVisuals(page, '后来变更');
+  assertRiskColored(highCard, 'high', 'rgb\\(220, 47, 36\\)', 'rgb(217, 45, 32)');
+  assertRiskColored(lowCard, 'low', 'rgb\\(217, 119, 6\\)', 'rgb(180, 83, 9)');
+  assertRiskColored(grayCard, 'unreviewed', 'rgb\\(154, 168, 184\\)', 'rgb(237, 242, 247)');
+  assert.equal(new Set([highCard.tagBg, lowCard.tagBg, grayCard.tagBg]).size, 3);
   assert(await page.locator('.metric-icon svg').evaluateAll(icons => icons.every(icon => icon.getBBox().width > 0)));
   await page.click('.metric-incomplete');
   assert.equal(await filter.inputValue(), 'incomplete');
@@ -34,7 +59,8 @@ async function checkWorkbench(page) {
   await search.fill('已全审');
   await search.press('Enter');
   assert.equal(await entries.count(), 1);
-  assert.match(await entries.innerText(), /低风险/);
+  assert.match(await entries.innerText(), /待确认 1 条/);
+  assert.doesNotMatch(await entries.innerText(), /高风险/);
   assert.deepEqual(await values(), metrics);
   await page.click('[data-view="list"]');
   assert.equal(await page.locator('.case-card').count(), 1);
@@ -139,6 +165,13 @@ async function test() {
     assert.equal(await page.locator(".metric-all strong").innerText(), "30");
     const cases = (await (await page.request.get(`${base}/api/cases`)).json()).cases;
     assert.deepEqual(cases.filter(c => c.patient_name.startsWith("模拟患者")).map(c => c.last_audit_status).sort(), ["cancelled", "cancelled", "ok"]);
+    const doneCards = page.locator(".case-entry.risk-done");
+    assert.ok(await doneCards.count() >= 1, "全量审核未发现问题的病例应显示为绿色已处理卡片");
+    const doneCard = await doneCards.first().evaluate((el) => {
+      const cs = getComputedStyle(el);
+      return { cls: el.className, bar: cs.boxShadow, bg: cs.backgroundImage, tagBg: getComputedStyle(el.querySelector(".risk-tag")).backgroundColor };
+    });
+    assertRiskColored(doneCard, 'done', 'rgb\\(5, 150, 105\\)', 'rgb(4, 120, 87)');
     console.log("PASS: partial coverage; three PDF uploads; skip twice, finish third");
 
     await page.click('[data-nav="rectification"]');

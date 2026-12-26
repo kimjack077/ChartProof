@@ -167,24 +167,32 @@
     });
     return opts.join("");
   }
+  // 卡片颜色规则：红=存在待确认的高风险问题；绿=已全部确认（或无问题）无需处理；
+  // 橙=仍有待确认问题但暂无高风险；灰=未审核/未覆盖全部文书且无待确认问题。
   function caseRisk(c) {
     const total = Number(c.findings_total || 0);
     const pending = Number(c.findings_pending || 0);
     const highPending = Number(c.findings_high_pending || 0);
-    if (!c.last_audit_at || c.audit_coverage === "none") return { key: "unreviewed", label: "未审核", desc: "尚未完成 AI 分析" };
+    const coverage = c.audit_coverage || "none";
+    if (!c.last_audit_at || coverage === "none") return { key: "unreviewed", label: "未审核", desc: "尚未完成 AI 分析" };
     if (pending > 0 && highPending > 0) {
-      return { key: "high", label: "高风险", desc: `存在 ${highPending} 条待确认的高严重度问题`, coverage: c.audit_coverage, count: highPending };
+      return { key: "high", label: "高风险", desc: `存在 ${highPending} 条待确认的高严重度问题`, coverage, count: highPending };
     }
-    if (c.audit_coverage === "changed") return { key: "unreviewed", label: "变更待审", desc: "病例或文书有变化，请重新全量审核" };
-    if (c.audit_coverage !== "full") return { key: "unreviewed", label: "部分审核", desc: "尚未覆盖全部文书和页面，请全量审核并核对无文字层页" };
-    if (pending === 0 && total > 0) return { key: "done", label: "已处理", desc: "所有问题均已确认或已忽略" };
-    if (pending > 0) return { key: "low", label: "低风险", desc: `仅有非高严重度待确认问题（${pending} 条）` };
-    return { key: "low", label: "低风险", desc: "AI 分析未发现问题" };
+    if (coverage !== "full") {
+      const changed = coverage === "changed";
+      const desc = changed ? "病例或文书有变化，请重新全量审核" : "尚未覆盖全部文书和页面，请全量审核并核对无文字层页";
+      // 尚未全量覆盖但已有待确认问题：卡片用橙色提示仍需处理，同时保留覆盖状态提示。
+      if (pending > 0) return { key: "low", label: "待确认", desc: `仍有 ${pending} 条待确认问题；${desc}`, coverage, count: pending };
+      return { key: "unreviewed", label: changed ? "变更待审" : "部分审核", desc };
+    }
+    if (pending === 0 && total > 0) return { key: "done", label: "已处理", desc: "所有问题均已确认或已忽略，无需再处理" };
+    if (pending === 0) return { key: "done", label: "无问题", desc: "AI 分析未发现问题，无需处理" };
+    return { key: "low", label: "待确认", desc: `有 ${pending} 条非高严重度问题待确认`, coverage, count: pending };
   }
   function riskTag(risk) {
     const extra = risk.coverage && risk.coverage !== "full" ? `<span class="case-coverage">${risk.coverage === "changed" ? "变更待审" : "部分审核"}</span>` : "";
-    const symbol = { high: "high", done: "check", unreviewed: "clock" }[risk.key];
-    return `<span class="risk-tag" title="${esc(risk.desc)}">${symbol ? icon(symbol, 14) : ""}${esc(risk.label)}${risk.count ? ` ${risk.count} 条` : ""}</span>${extra}`;
+    const symbol = { high: "high", low: "alert", done: "check", unreviewed: "clock" }[risk.key];
+    return `<span class="risk-tag" title="${esc(risk.desc)}">${symbol ? icon(symbol, 13) : ""}${esc(risk.label)}${risk.count ? ` ${risk.count} 条` : ""}</span>${extra}`;
   }
   function caseAuditBadge(c) {
     const pending = c.findings_pending || 0;
@@ -627,9 +635,9 @@
     const lastAttempt = { failed: "上次审核失败", cancelled: "上次审核已取消", no_text: "无有效文字层，未审" }[c.last_audit_status];
     const stats = [["问题总数", c.findings_total, "total"], ["待确认", c.findings_pending, "pending"],
       ["已确认", c.findings_accepted, "accepted"], ["已忽略", c.findings_dismissed, "dismissed"]];
-    return `<article class="case-entry ${cardMode ? "pcase" : "case-card"} risk-${risk.key}">
+    return `<article class="case-entry ${cardMode ? "pcase" : "case-card"} risk-${risk.key}" data-risk="${risk.key}">
       <div class="case-identity">
-        <span aria-hidden="true" class="case-avatar tint-${c.id % 4}">${esc(initial) || icon("id")}</span>
+        <span aria-hidden="true" class="case-avatar">${esc(initial) || icon("id")}</span>
         <div class="case-identity-text"><h3 class="case-name">${esc(name)}</h3><div class="case-code">${esc(c.case_code || "—")}</div></div>
       </div>
       <div class="case-flags">${riskTag(risk)}${lastAttempt ? `<span class="case-attempt">${lastAttempt}</span>` : ""}</div>
@@ -690,7 +698,15 @@
     mainEl.innerHTML = `
       <div class="workbench">
         <div class="workbench-title">
-          <h1>护理质控工作台</h1>
+          <div class="workbench-heading">
+            <h1>护理质控工作台</h1>
+            <div class="case-legend" aria-label="病例卡片颜色说明">
+              <span class="case-legend-chip legend-high" title="存在待确认的高严重度问题"><i></i>高风险待确认</span>
+              <span class="case-legend-chip legend-low" title="仍有待确认的非高风险问题"><i></i>有待确认问题</span>
+              <span class="case-legend-chip legend-done" title="所有问题均已确认或忽略，或未发现问题"><i></i>已全部确认</span>
+              <span class="case-legend-chip legend-unreviewed" title="未审核、部分审核或变更待审"><i></i>未审核或待全审</span>
+            </div>
+          </div>
           <div class="workbench-actions">
             <button class="refresh-cases" data-action="refresh-cases" aria-label="刷新工作台" title="刷新工作台">${icon("refresh", 16)}<span>刷新</span></button>
             <button class="btn" data-action="new-case" title="手动新建空白病例">${icon("plus", 17)}新建病例</button>
