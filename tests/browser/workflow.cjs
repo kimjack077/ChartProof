@@ -130,8 +130,29 @@ async function checkWorkbench(page) {
       if (view === 'card') assert(layout.visible >= cols * 2, `Expected two complete rows: ${label}`);
     }
   }
+  // 病例详情三栏等高、预览区浅色背景；病例页头不再堆叠重复的审核/上传/编辑按钮
+  await page.setViewportSize({ width: 1500, height: 950 });
+  await page.click('.metric-all');
+  const partialCard = page.locator('.pcase, .case-card').filter({ hasText: '部分审核样例' });
+  await partialCard.locator('.case-open').click();
+  await page.waitForSelector('.detail-grid .preview-stage');
+  const detailLayout = await page.evaluate(() => {
+    const panels = [...document.querySelectorAll('.detail-grid > .panel')];
+    const stage = document.querySelector('.detail-grid .preview-stage');
+    return {
+      heights: panels.map((el) => Math.round(el.getBoundingClientRect().height)),
+      bg: stage ? getComputedStyle(stage).backgroundColor : '',
+      headerActions: [...document.querySelectorAll('.case-head [data-action]')].map((el) => el.dataset.action),
+    };
+  });
+  assert.equal(detailLayout.heights.length, 3);
+  assert(Math.max(...detailLayout.heights) - Math.min(...detailLayout.heights) <= 1, `detail panels unequal: ${detailLayout.heights}`);
+  assert.equal(detailLayout.bg, 'rgb(233, 238, 243)');
+  assert.deepEqual(detailLayout.headerActions, ['back-cases', 'edit-case-info', 'audit-case']);
+  await page.click('[data-action="back-cases"]');
+  await page.waitForSelector('#uploadZone');
   await page.click('.metric-high'); // 批量上传成功应解除当前筛选
-  console.log('PASS: whole-ward statistics, overlapping risk/coverage, search, pagination, feedback, token visibility, desktop views');
+  console.log('PASS: whole-ward statistics, overlapping risk/coverage, search, pagination, feedback, token visibility, desktop views, equal-height case detail');
 }
 
 async function test() {
@@ -155,6 +176,8 @@ async function test() {
     await chooser.setFiles([0, 1, 2].map(i => path.join(dir, `case${i}.pdf`)));
     for (let index = 1; index <= 2; index++) {
       await page.locator("#busyText").filter({ hasText: `${index}/3` }).waitFor();
+      await page.locator("#busyProgressText").filter({ hasText: `第 ${index}/3 个病例` }).waitFor();
+      assert.equal(await page.locator("#busyProgress").isVisible(), true);
       const cancelled = page.waitForResponse(res => res.url().endsWith("/audit") && res.request().postDataJSON().batch_index === index);
       await page.click("#busyCancel");
       assert.equal((await (await cancelled).json()).cancelled, true);
@@ -175,6 +198,13 @@ async function test() {
     console.log("PASS: partial coverage; three PDF uploads; skip twice, finish third");
 
     await page.click('[data-nav="rectification"]');
+    await page.waitForSelector("#rcSearch");
+    const allRcRows = await page.locator(".rc-case-row").count();
+    await page.fill("#rcSearch", "模拟患者");
+    assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), "rcSearch");
+    assert.equal(await page.locator(".rc-case-row").count(), 3);
+    await page.fill("#rcSearch", "");
+    assert.equal(await page.locator(".rc-case-row").count(), allRcRows);
     await page.click('[data-action="rc-case-all"]');
     await page.click("#rcPreviewBtn");
     const all = page.locator('[data-action="rc-export-all"]');

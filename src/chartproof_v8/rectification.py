@@ -33,7 +33,7 @@ PENDING_SIGNER = "待确认责任人"
 SOURCE_UNLOCATED = "unlocated"
 ALLOWED_STATUSES = ("accepted", "pending", "dismissed")
 DEFAULT_STATUSES = ("accepted",)
-SIGNATURE_CACHE_VERSION = 1
+SIGNATURE_CACHE_VERSION = 2
 OCR_DPI = 250
 
 _NAME_RE = re.compile(r"^[\u4e00-\u9fff·]{2,6}$")
@@ -75,15 +75,28 @@ def _clean_ocr_text(value: Any) -> str:
 _LABEL_TEXTS.update({"接生者", "巡回者", "清宫者", "督导者", "产士", "核查时间"})
 
 
-def _is_name_text(value: str) -> bool:
+def _is_name_text(value: str, *, allow_combined: bool = False) -> bool:
+    """判断 OCR 文本是否像姓名；底部签名允许 5 字双签名连写候选，拆分后再逐个校验。"""
     text = _clean_ocr_text(value)
     if text in _LABEL_TEXTS or not _NAME_RE.match(text):
         return False
     if any(k in text for k in ("签名", "签字", "医师", "助产士", "产士", "检查者", "记录者", "接生者", "巡回者", "清宫者", "督导者", "操作者", "清点者", "核查时间", "护士")):
         return False
-    if text.endswith("士") or len(text) > 4:
+    if text.endswith("士"):
         return False
-    return True
+    max_len = 5 if allow_combined else 4
+    return len(text) <= max_len
+
+
+def _split_combined_name(name: str, bbox: list[float]) -> list[tuple[str, list[float]]]:
+    """把 OCR 连成一行的 5 字双签名（如“黄蓉崔志星”）拆成两个姓名及各自 bbox。"""
+    bx0, by0, bx1, by1 = bbox
+    for cut, ratio in ((2, 0.4), (3, 0.6)):
+        left, right = name[:cut], name[cut:]
+        if _is_name_text(left) and _is_name_text(right):
+            mid_x = bx0 + (bx1 - bx0) * ratio
+            return [(left, [bx0, by0, mid_x, by1]), (right, [mid_x, by0, bx1, by1])]
+    return []
 
 
 def _strip_evidence_citations(value: str) -> str:
@@ -231,7 +244,14 @@ def _dedupe_signers(signers: list[dict[str, Any]]) -> list[dict[str, Any]]:
     return out
 
 
-def _ocr_region_names(engine: Any, image: Any, scale: float, box_pt: tuple[float, float, float, float]) -> list[dict[str, Any]]:
+def _ocr_region_names(
+    engine: Any,
+    image: Any,
+    scale: float,
+    box_pt: tuple[float, float, float, float],
+    *,
+    allow_combined: bool = False,
+) -> list[dict[str, Any]]:
     """对 PDF 坐标区域做 OCR，返回识别出的姓名字段（PDF 坐标 bbox）。"""
     if image is None or scale <= 0:
         return []
@@ -245,8 +265,8 @@ def _ocr_region_names(engine: Any, image: Any, scale: float, box_pt: tuple[float
     crop = image.crop((px0, py0, px1, py1))
     out: list[dict[str, Any]] = []
     for line in _ocr_image_lines(engine, crop):
-        name = line["text"]
-        if not _is_name_text(name) or line["score"] < 0.35:
+        name = _clean_ocr_text(line["text"])
+        if not _is_name_text(name, allow_combined=allow_combined) or line["score"] < 0.35:
             continue
         bx0, by0, bx1, by1 = line["bbox"]
         out.append(
@@ -313,18 +333,16 @@ def _extract_bottom_signers(
     band_y1 = min(page_height - 4.0, max(item[3] for item in labels) + 48.0)
     if band_x1 - band_x0 < 20 or band_y1 - band_y0 < 12:
         return []
-    items = _ocr_region_names(engine, image, scale, (band_x0, band_y0, band_x1, band_y1))
+    items = _ocr_region_names(engine, image, scale, (band_x0, band_y0, band_x1, band_y1), allow_combined=True)
     signers: list[dict[str, Any]] = []
     for item in items:
-        bx0, by0, bx1, by1 = item["bbox"]
         name = item["name"]
         if len(name) == 5:
             # 双签字常见的两个 2/3 字姓名被检测成一行，如“黄蓉崔志星”
-            mid_x = bx0 + (bx1 - bx0) * 0.4
-            parts = [
-                {**item, "name": name[:2], "bbox": [bx0, by0, mid_x, by1]},
-                {**item, "name": name[2:], "bbox": [mid_x, by0, bx1, by1]},
-            ]
+            split = _split_combined_name(name, item["bbox"])
+            if not split:
+                continue
+            parts = [{**item, "name": part_name, "bbox": part_bbox} for part_name, part_bbox in split]
         else:
             parts = [item]
         for part in parts:

@@ -49,6 +49,8 @@ class MaskSession:
     _counters: dict[str, int] = field(default_factory=dict)
     # 姓名逐字间允许空白的变体（HIS 打印文本常见“唐 晓 岚”）
     _spaced_patterns: list[tuple[re.Pattern[str], str]] = field(default_factory=list)
+    # 新生儿/分支住院号（主号 + _1/_2/_12 等任意数字后缀）
+    _derived_inpatient_patterns: list[tuple[re.Pattern[str], str]] = field(default_factory=list)
     # 上下文脱敏规则（如纯数字床号仅在“床号”或“XX床”语境下替换，避免误伤日期与生命体征）
     _context_patterns: list[tuple[re.Pattern[str], Any]] = field(default_factory=list)
     _bed_tokens_by_base: dict[str, str] = field(default_factory=dict)
@@ -108,6 +110,10 @@ class MaskSession:
         for pattern, token in sorted(self._spaced_patterns, key=lambda item: len(item[0].pattern), reverse=True):
             out = pattern.sub(lambda m, tok=token: self._register_spaced_match(m.group(0), tok), out)
 
+        # 0.5 分支住院号（如 1008213_2、1008213_12）：先整体替换，避免主号边界匹配漏掉非 _1 后缀
+        for pattern, label in self._derived_inpatient_patterns:
+            out = pattern.sub(self._derived_inpatient_repl(label), out)
+
         # 1. 先按长度降序替换已登记的实体（确保长串先于短串被替换）
         for raw in sorted(self.forward.keys(), key=len, reverse=True):
             if raw in out:
@@ -130,6 +136,14 @@ class MaskSession:
         if out != before:
             self.changed = True
         return out
+
+    def _derived_inpatient_repl(self, label: str) -> Any:
+        def _replace(match: re.Match[str]) -> str:
+            suffix = match.group(1)
+            token = f"【{label}】{suffix}"
+            self.reverse[token] = match.group(0)
+            return token
+        return _replace
 
     def _register_spaced_match(self, raw: str, token: str) -> str:
         """若命中了 HIS 逐字空格姓名，则让该占位符还原为带空格写法（与原 PDF 证据保持一致）。"""
@@ -251,10 +265,12 @@ class Deidentifier:
                 if field_name == "patient_name" and len(compact_val) >= 2:
                     spaced = re.compile(r"\s*".join(re.escape(ch) for ch in compact_val))
                     session._spaced_patterns.append((spaced, token))
-                # 新生儿衍生住院号如 1008213_1
+                # 新生儿/分支衍生住院号如 1008213_1、1008213_2、1008213_12
                 if "住院号" in label:
-                    session.forward[f"{val}_1"] = f"【{label}】_1"
-                    session.reverse[f"【{label}】_1"] = f"{val}_1"
+                    derived_pat = re.compile(
+                        rf"(?<![0-9A-Za-z_]){re.escape(val)}((?:_\d+)+)(?![0-9A-Za-z_])"
+                    )
+                    session._derived_inpatient_patterns.append((derived_pat, label))
                 category = "患者姓名" if "姓名" in label else "患者住院号"
                 session._counters[category] = max(session._counters.get(category, 0), idx)
 

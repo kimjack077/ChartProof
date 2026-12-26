@@ -352,7 +352,13 @@ class KbRagService:
 
             raw_q_tokens = _tokenize_zh(query_text)
             qtf = _Counter(raw_q_tokens)
-            clinical_terms = {kw.lower() for kws in EVENT_TAG_KEYWORDS.values() for kw in kws}
+            # 临床关键词必须按与索引一致的分词器预处理（如“分娩镇痛”→分娩/娩镇/镇痛/分娩镇/娩镇痛），
+            # 否则 4 字及以上或带标点/单位的词永远无法与 2/3-gram token 相交而失去加权。
+            clinical_terms = set()
+            for kws in EVENT_TAG_KEYWORDS.values():
+                for kw in kws:
+                    clinical_terms.add(kw.lower())
+                    clinical_terms.update(_tokenize_zh(kw))
             n_chunks = max(1, len(self._chunks))
 
             def _term_weight(t: str) -> float:

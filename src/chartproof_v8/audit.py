@@ -1476,8 +1476,14 @@ def _parse_findings(
         if _is_retracted_finding(title, reason, suggestion):
             # 模型已核实“此条不成立/予以撤回/无需修改”，不能仍写入问题清单
             continue
-        if verified and _MISSING_CLAIM_RE.search(f"{title} {reason}") and not re.search(r"\d", evidence) and len(q) <= 14:
-            # “缺失/空白/未签名”类结论不能靠签名栏标签本身的子串匹配证明成立
+        if (
+            verified
+            and _MISSING_CLAIM_RE.search(f"{title} {reason}")
+            and not re.search(r"\d", evidence)
+            and len(_strip_punct_ws(evidence)) <= 14
+        ):
+            # “缺失/空白/未签名”类结论不能靠签名栏标签本身的子串匹配证明成立。
+            # 必须用还原后的证据长度判断：脱敏占位符（如【患者1姓名】）会人为拉长原文。
             verified = False
         parsed.append(
             {

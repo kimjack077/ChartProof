@@ -8,6 +8,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
+from contextvars import ContextVar
 from typing import Any
 
 from .config import V8Paths, build_providers, load_settings, save_settings
@@ -17,6 +18,8 @@ from .store import V8Store
 from .util import now_iso
 
 LIVE = AiLiveHub()
+# 每次 complete() 调用绑定独立的流式用量容器，避免并发调用互相覆盖 self._stream_usage。
+_STREAM_USAGE: ContextVar[dict[str, Any] | None] = ContextVar("chartproof_stream_usage", default=None)
 
 CALL_TYPE_LABELS = {
     "audit": "智能审核",
@@ -209,10 +212,12 @@ class LlmClient:
                         raise LlmError(f"接口返回错误：{json.dumps(obj.get('error'), ensure_ascii=False)[:240]}")
                     if isinstance(obj, dict) and isinstance(obj.get("usage"), dict):
                         usage = obj["usage"]
-                        try:
-                            self._stream_usage.update(usage)
-                        except Exception:  # noqa: BLE001
-                            pass
+                        usage_state = _STREAM_USAGE.get()
+                        if usage_state is not None:
+                            try:
+                                usage_state.update(usage)
+                            except Exception:  # noqa: BLE001
+                                pass
                     got_output = False
                     for choice in (obj.get("choices") or []) if isinstance(obj, dict) else []:
                         if choice.get("finish_reason"):
@@ -399,7 +404,8 @@ class LlmClient:
         LIVE.begin(call_id, call_type=call_type, label=label or CALL_TYPE_LABELS.get(call_type, call_type), case_id=case_id)
         errors: list[str] = []
         retried = False
-        self._stream_usage = {}
+        # 单次调用局部用量：并发调用（如审核期间测试连接）不能互相覆盖
+        partial_usage: dict[str, Any] = {}
         try:
             for round_idx in range(2):
                 _raise_if_cancelled(cancel_event)
@@ -407,7 +413,7 @@ class LlmClient:
                 for idx, provider in enumerate(providers):
                     _raise_if_cancelled(cancel_event)
                     reset_text = round_idx > 0 or idx > 0
-                    self._stream_usage = {}
+                    partial_usage.clear()
                     LIVE.provider(call_id, provider["name"], provider["model"], reset_text=reset_text)
 
                     def emit(chunk: str) -> None:
@@ -421,6 +427,7 @@ class LlmClient:
                     def reset_emit(p: dict[str, Any] = provider) -> None:
                         LIVE.provider(call_id, p["name"], p["model"], reset_text=True)
 
+                    usage_token = _STREAM_USAGE.set(partial_usage)
                     try:
                         text, usage = self._post_messages(
                             provider,
@@ -441,6 +448,8 @@ class LlmClient:
                         log_warning(self.paths, f"LLM 调用失败 call_id={call_id} 第{round_idx + 1}轮 provider={provider['name']} model={provider['model']} error={msg}")
                         LIVE.provider(call_id, provider["name"], provider["model"], error=msg)
                         continue
+                    finally:
+                        _STREAM_USAGE.reset(usage_token)
                     elapsed_ms = int((time.perf_counter() - started) * 1000)
                     nums = extract_usage_numbers(usage.get("usage") or {})
                     rel = f"working/calls/call_{call_id:06d}.json"
@@ -496,7 +505,6 @@ class LlmClient:
             elapsed_ms = int((time.perf_counter() - started) * 1000)
             cancelled = isinstance(exc, LlmCancelled)
             status = "cancelled" if cancelled else "failed"
-            partial_usage = getattr(self, "_stream_usage", None) or {}
             nums_exc = extract_usage_numbers(partial_usage)
             error_text = "审核已取消" if cancelled else str(exc)
             try:
@@ -541,6 +549,7 @@ class LlmClient:
             "calls": len(rows),
             "ok": sum(1 for r in rows if r.get("status") == "ok"),
             "failed": sum(1 for r in rows if r.get("status") == "failed"),
+            "cancelled": sum(1 for r in rows if r.get("status") == "cancelled"),
             "running": sum(1 for r in rows if r.get("status") == "running"),
             "prompt_tokens": sum(int(r.get("prompt_tokens") or 0) for r in rows),
             "completion_tokens": sum(int(r.get("completion_tokens") or 0) for r in rows),

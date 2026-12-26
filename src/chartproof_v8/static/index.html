@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ChartProof V8 · 护理文书智能审核</title>
   <link rel="icon" href="/assets/logo.png">
-  <link rel="stylesheet" href="/static/app.css?v=8w">
-  <link rel="stylesheet" href="/static/workbench.css?v=8w">
+  <link rel="stylesheet" href="/static/app.css?v=8x">
+  <link rel="stylesheet" href="/static/workbench.css?v=8x">
 </head>
 <body>
   <header class="topbar">
@@ -43,12 +43,16 @@
   <div id="busy" class="busy hidden">
     <div class="busy-card">
       <div class="busy-main"><div class="spinner"></div><div id="busyText" style="flex:1;">处理中…</div><button id="busyCancelAll" class="btn btn-sm hidden" type="button">停止全部</button><button id="busyCancel" class="btn btn-sm hidden" type="button">取消审核</button></div>
+      <div id="busyProgress" class="busy-progress hidden" role="progressbar" aria-label="处理进度" aria-valuemin="0" aria-valuemax="100">
+        <div class="busy-progress-track"><div id="busyProgressFill" class="busy-progress-fill"></div></div>
+        <div id="busyProgressText" class="busy-progress-text"></div>
+      </div>
       <div id="aiLiveBox" class="ai-live hidden">
         <div id="aiLiveMeta" class="ai-live-meta"></div>
         <pre id="aiLiveText" class="ai-live-text"></pre>
       </div>
     </div>
   </div>
-  <script src="/static/app.js?v=8w"></script>
+  <script src="/static/app.js?v=8x"></script>
 </body>
 </html>

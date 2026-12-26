@@ -1,13 +1,5 @@
-/* 全局导航与工作台共用的界面元素。业务页面的控件保持原有尺寸。 */
-:root {
-  --topbar-h: 62px;
-  --ink: #14283d;
-  --subtle: #5b6e83;
-  --line: #dfe7ed;
-  --teal: #007f77;
-  --soft-teal: #e9f8f5;
-  --panel-shadow: 0 2px 4px rgb(24 50 79 / 3%), 0 4px 16px rgb(24 50 79 / 2%);
-}
+/* 全局导航与工作台共用的界面元素。业务页面的控件保持原有尺寸。
+   设计变量统一在 app.css 的 :root 中定义，workbench.css 只保留媒体查询内的覆盖。 */
 .ui-icon { display: inline-block; flex: none; fill: none; stroke: currentColor; stroke-width: 1.8; stroke-linecap: round; stroke-linejoin: round; vertical-align: middle; }
 .topbar, .brand, .top-right, .work-date, .nav-item, .workbench-title, .workbench-actions, .refresh-cases,
 .metric-detail, .upload-zone, .upload-button, .case-toolbar, .case-tools, .case-search, .view-toggle, .view-toggle button,
@@ -131,19 +123,20 @@
 /* 病例卡片按处理状态着色：红=高风险待确认，橙=仍有待确认问题，绿=已全部确认，灰=未审核/待全审。
    左侧色条、边框、浅色底和状态标签同时着色，扫一眼就能分出哪些卡片还需要处理。 */
 .case-entry {
-  --risk: #9aa8b8; --risk-ink: #4d6076; --risk-border: #d3dde7; --risk-bg-1: #f7f9fb; --risk-bg-2: #fdfefe; --risk-soft: #eef2f6; --risk-glow: rgb(71 84 103 / .10);
+  --risk: #9aa8b8; --risk-ink: #4d6076; --risk-border: #dbe3ec; --risk-bg-1: #f8fafc; --risk-bg-2: #fdfefe; --risk-soft: #f1f4f8; --risk-glow: rgb(71 84 103 / .08);
   position: relative; display: grid; align-items: center; min-width: 0; gap: 10px 8px;
   grid-template-columns: minmax(0, 1fr) auto; padding: 15px 16px 11px;
-  background: linear-gradient(150deg, var(--risk-bg-1) 0%, var(--risk-bg-2) 46%, #fff 100%);
+  background: linear-gradient(155deg, var(--risk-bg-1) 0%, var(--risk-bg-2) 42%, #fff 100%);
   border: 1px solid var(--risk-border); border-radius: 14px;
   box-shadow: inset 5px 0 0 var(--risk), var(--panel-shadow);
   transition: border-color .16s, box-shadow .16s, transform .16s;
 }
-.case-entry.risk-high { --risk: #dc2f24; --risk-ink: #b42318; --risk-border: #f19993; --risk-bg-1: #ffedea; --risk-bg-2: #fff7f6; --risk-soft: #fce5e2; --risk-glow: rgb(217 45 32 / .18); }
-.case-entry.risk-low { --risk: #d97706; --risk-ink: #9a4a06; --risk-border: #f0bd7c; --risk-bg-1: #fff3df; --risk-bg-2: #fffaf2; --risk-soft: #fcecd2; --risk-glow: rgb(217 119 6 / .18); }
-.case-entry.risk-done { --risk: #059669; --risk-ink: #047857; --risk-border: #84d7b7; --risk-bg-1: #e7fbf2; --risk-bg-2: #f7fffb; --risk-soft: #d9f4e7; --risk-glow: rgb(5 150 105 / .16); }
-.case-entry.risk-unreviewed { --risk: #9aa8b8; --risk-ink: #4d6076; --risk-border: #d3dde7; --risk-bg-1: #f6f8fa; --risk-bg-2: #fdfefe; --risk-soft: #eef2f6; --risk-glow: rgb(71 84 103 / .10); }
-.case-entry:is(:hover, :focus-within) { border-color: var(--risk); box-shadow: inset 5px 0 0 var(--risk), 0 8px 22px var(--risk-glow), 0 2px 4px rgb(24 50 79 / 4%); }
+/* 色条与标签保持高饱和度以便扫视；卡片底色和悬停光晕收敛为很浅的同色系，减少整页色彩压迫。 */
+.case-entry.risk-high { --risk: #dc2f24; --risk-ink: #b42318; --risk-border: #f2c3bf; --risk-bg-1: #fff4f3; --risk-bg-2: #fffafa; --risk-soft: #fdeeed; --risk-glow: rgb(217 45 32 / .12); }
+.case-entry.risk-low { --risk: #d97706; --risk-ink: #9a4a06; --risk-border: #f3d2a8; --risk-bg-1: #fff7ed; --risk-bg-2: #fffcf7; --risk-soft: #fcf2e3; --risk-glow: rgb(217 119 6 / .12); }
+.case-entry.risk-done { --risk: #059669; --risk-ink: #047857; --risk-border: #b7e4d0; --risk-bg-1: #f0fcf7; --risk-bg-2: #fbfffd; --risk-soft: #e8f8f0; --risk-glow: rgb(5 150 105 / .11); }
+.case-entry.risk-unreviewed { --risk: #9aa8b8; --risk-ink: #4d6076; --risk-border: #dbe3ec; --risk-bg-1: #f8fafc; --risk-bg-2: #fdfefe; --risk-soft: #f1f4f8; --risk-glow: rgb(71 84 103 / .08); }
+.case-entry:is(:hover, :focus-within) { border-color: var(--risk); box-shadow: inset 5px 0 0 var(--risk), 0 6px 18px var(--risk-glow), 0 2px 4px rgb(24 50 79 / 4%); }
 .case-entry:focus-within { outline: 2px solid var(--risk); outline-offset: 2px; }
 .pcase:is(:hover, :focus-within) { transform: translateY(-1px); }
 .case-identity { gap: 8px; min-width: 0; }
@@ -154,9 +147,9 @@
 .case-flags { display: grid; gap: 4px; justify-items: end; align-self: start; }
 .risk-tag { gap: 4px; border-radius: 999px; padding: 3px 8px; font-weight: 700; font-size: 12px; line-height: 1.4; white-space: nowrap; background: var(--risk-soft); color: var(--risk-ink); border: 1px solid var(--risk-border); }
 .risk-tag .ui-icon { stroke-width: 2.2; }
-.risk-high .risk-tag { background: #d92d20; border-color: #d92d20; color: #fff; box-shadow: 0 2px 8px rgb(217 45 32 / .30); }
-.risk-low .risk-tag { background: #b45309; border-color: #b45309; color: #fff; box-shadow: 0 2px 8px rgb(180 83 9 / .26); }
-.risk-done .risk-tag { background: #047857; border-color: #047857; color: #fff; box-shadow: 0 2px 8px rgb(4 120 87 / .24); }
+.risk-high .risk-tag { background: #d92d20; border-color: #d92d20; color: #fff; box-shadow: 0 1px 4px rgb(217 45 32 / .22); }
+.risk-low .risk-tag { background: #b45309; border-color: #b45309; color: #fff; box-shadow: 0 1px 4px rgb(180 83 9 / .20); }
+.risk-done .risk-tag { background: #047857; border-color: #047857; color: #fff; box-shadow: 0 1px 4px rgb(4 120 87 / .18); }
 .risk-unreviewed .risk-tag { background: #edf2f7; border-color: #d3dde7; color: #4d6076; box-shadow: none; }
 .case-coverage { padding: 1px 8px; border: 1px solid var(--risk-border); border-radius: 999px; background: rgb(255 255 255 / 75%); color: var(--risk-ink); font-size: 11px; font-weight: 600; line-height: 1.4; }
 .case-attempt { padding: 1px 8px; border: 1px solid #f0c184; border-radius: 999px; background: #fff6e8; color: #9a4a06; font-size: 11px; font-weight: 600; line-height: 1.4; }
@@ -241,7 +234,10 @@
   .sidebar { position: static; width: 100%; height: auto; border: 0; border-bottom: 1px solid var(--line); overflow: visible; }
   .nav { grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 4px; padding: 8px 12px; }
   .nav-item { height: 39px; gap: 5px; padding: 0; font-size: 13px; justify-content: center; }
-  .nav-count, .nav-section, .sidebar-art { display: none; }
+  .nav-item { position: relative; }
+  .nav-section, .sidebar-art { display: none; }
+  /* 窄屏保留导航和未处理反馈数量，收成角落小徽标而不是直接隐藏。 */
+  .nav-count { display: inline-flex; align-items: center; justify-content: center; position: absolute; top: 3px; right: 4px; margin: 0; min-width: 16px; line-height: 16px; padding: 0 4px; font-size: 10px; box-shadow: 0 0 0 2px #fff; }
   .metrics { grid-template-columns: repeat(auto-fit, minmax(158px, 1fr)); }
 }
 

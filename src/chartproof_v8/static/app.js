@@ -145,12 +145,72 @@
       footer: `<button class="btn btn-primary" data-action="close-modal">知道了</button>`,
     });
   }
+  function resetBusyProgress() {
+    const box = document.getElementById("busyProgress");
+    if (!box) return;
+    box.classList.add("hidden");
+    box.classList.remove("indeterminate");
+    box.removeAttribute("aria-valuenow");
+    box.removeAttribute("aria-valuetext");
+    const fill = document.getElementById("busyProgressFill");
+    if (fill) fill.style.width = "0%";
+    const label = document.getElementById("busyProgressText");
+    if (label) label.textContent = "";
+  }
+  function updateBusyProgress(progress) {
+    const box = document.getElementById("busyProgress");
+    const fill = document.getElementById("busyProgressFill");
+    const label = document.getElementById("busyProgressText");
+    if (!box || !fill || !label) return;
+    if (!progress || typeof progress !== "object") {
+      resetBusyProgress();
+      return;
+    }
+    const stage = String(progress.stage || "");
+    const currentRaw = Number(progress.current ?? progress.batch_index ?? 0);
+    const totalRaw = Number(progress.total ?? progress.batch_total ?? 0);
+    const current = Number.isFinite(currentRaw) ? currentRaw : 0;
+    const total = Number.isFinite(totalRaw) ? totalRaw : 0;
+    let text = "";
+    let pct = null;
+    if (stage === "import" && total > 0) {
+      const done = Math.max(0, Math.min(total, current));
+      pct = Math.round((done / total) * 100);
+      text = `导入进度 ${done}/${total} 份 PDF（${pct}%）`;
+    } else if (stage === "audit" && total > 0) {
+      const index = Math.max(1, Math.min(total, current));
+      pct = Math.round(((index - 1) / total) * 100);
+      text = `审核队列：第 ${index}/${total} 个病例（已完成 ${index - 1}/${total}）`;
+    } else if (stage === "audit") {
+      text = "AI 审核中…";
+    } else if (total > 0) {
+      const done = Math.max(0, Math.min(total, current));
+      pct = Math.round((done / total) * 100);
+      text = `处理进度 ${done}/${total}（${pct}%）`;
+    } else {
+      resetBusyProgress();
+      return;
+    }
+    box.classList.remove("hidden");
+    box.classList.toggle("indeterminate", pct === null);
+    if (pct === null) {
+      fill.style.width = "100%";
+      box.removeAttribute("aria-valuenow");
+    } else {
+      fill.style.width = `${pct}%`;
+      box.setAttribute("aria-valuenow", String(pct));
+    }
+    box.setAttribute("aria-valuetext", text);
+    label.textContent = text;
+  }
   function showBusy(text, options) {
     busyText.textContent = text || "处理中…";
+    resetBusyProgress();
     busyEl.classList.toggle("batch", !!(options && options.batch));
     busyEl.classList.remove("hidden");
   }
   function hideBusy() {
+    resetBusyProgress();
     busyEl.classList.add("hidden");
     busyEl.classList.remove("batch");
   }
@@ -341,6 +401,7 @@
       const snap = await api("/api/live");
       if (!busyEl.classList.contains("hidden")) {
         if (snap.progress && snap.progress.message) busyText.textContent = snap.progress.message;
+        updateBusyProgress(snap.progress);
         const cancelBtn = document.getElementById("busyCancel");
         const cancelAllBtn = document.getElementById("busyCancelAll");
         if (cancelBtn && state.busyCancellable) {
@@ -395,6 +456,7 @@
       const live = await api("/api/live");
       state.aiBaselineSeq = live.seq || 0;
       if (live.progress && live.progress.message) busyText.textContent = live.progress.message;
+      updateBusyProgress(live.progress);
       if (cancelBtn && state.busyCancellable) cancelBtn.classList.toggle("hidden", !(live.progress && live.progress.cancellable));
       if (cancelAllBtn && state.busyCancellable) cancelAllBtn.classList.toggle("hidden", !(live.progress && live.progress.cancellable && live.progress.batch_total));
       renderAiLive(live);
@@ -1270,9 +1332,6 @@
           </div>
           <div class="row">
             <button class="btn btn-primary" data-action="audit-case" title="审核本病例全部文书">全量智能审核</button>
-            <button class="btn" data-action="audit-current-doc" ${state.selectedDocId ? "" : "disabled"} title="只审核当前聚焦的这份文书">审核当前文书</button>
-            <button class="btn" data-action="upload-pdf">＋ 上传 PDF</button>
-            <button class="btn btn-sm" data-action="edit-case-info">编辑患者信息</button>
             <input id="pdfUpload" type="file" multiple accept=".pdf,application/pdf" style="display:none">
           </div>
         </div>
@@ -1579,6 +1638,7 @@
           // 点击后仅锁定本例的跳过按钮，下一例仍可继续单独跳过。
           const skipButton = document.getElementById("busyCancel");
           if (skipButton) skipButton.disabled = false;
+          updateBusyProgress({ stage: "audit", batch_index: audited, batch_total: newCases.length });
           busyText.textContent = `正在智能审核第 ${audited}/${newCases.length} 个新病例：${entry.case.case_code || ""} ${entry.case.patient_name || ""}（模型可能耗时 1-2 分钟；“跳过当前病例”将继续审核其余病例，“停止全部”终止队列）…`;
           try {
             const auditedRes = await apiJson(`/api/cases/${entry.case.id}/audit`, "POST", { batch_index: audited, batch_total: newCases.length });
@@ -2185,7 +2245,7 @@
       <div class="card" style="margin-bottom:12px;">
         <div class="row">
           <input class="input" id="kbKeyword" style="max-width:340px;" placeholder="按 ID / 标题 / 内容 / 标签搜索…" value="${esc(state.kbKeyword)}">
-          <select class="select inline-input" id="kbDocType">${["", "TW", "DC", "TZ", "BZ", "XT", "FM", "CY", "XSE", "HC", "CC", "YZ", "HL"].map((c) => `<option value="${c}" ${state.kbDocType === c ? "selected" : ""}>${c ? esc(docTypeName(c)) : "全部文书类型"}</option>`).join("")}</select>
+          <select class="select inline-input" id="kbDocType">${["", ...DOC_TYPES.map(([code]) => code)].map((c) => `<option value="${c}" ${state.kbDocType === c ? "selected" : ""}>${c ? esc(docTypeName(c)) : "全部文书类型"}</option>`).join("")}</select>
           <button class="btn btn-primary btn-sm" data-action="kb-search">搜索</button>
           <button class="btn btn-sm" data-action="kb-reset">重置</button>
         </div>
@@ -2792,19 +2852,18 @@
       <div class="rc-findings">${findingsHtml}</div>
     </div>`;
   }
-  function renderRectification() {
-    const prevList = mainEl.querySelector(".rc-case-list");
-    const prevListScroll = prevList ? prevList.scrollTop : 0;
-    const prevWindowScroll = window.scrollY || document.documentElement.scrollTop || 0;
-    const statuses = rcSelectedStatuses();
+  function rcFilteredCases() {
     const kw = (state.rcKeyword || "").trim().toLowerCase();
-    const selected = new Set((state.rcCaseIds || []).map((x) => Number(x)));
     const allCases = state.rcCases || [];
-    const cases = kw
-      ? allCases.filter((c) => [c.patient_name, c.inpatient_no, c.case_code, c.bed_no, c.department].some((v) => String(v || "").toLowerCase().includes(kw)))
-      : allCases;
-    const statusChecks = RC_STATUS_OPTIONS.map(([key, label, hint]) => `<label class="checkbox rc-status-check"><input type="checkbox" data-change="rc-status" data-status="${key}" ${state.rcStatuses[key] ? "checked" : ""}><span><b>${esc(label)}</b> <span class="muted xs">${esc(hint)}</span></span></label>`).join("");
-    const caseRows = cases.map((c) => {
+    if (!kw) return allCases;
+    return allCases.filter((c) => [c.patient_name, c.inpatient_no, c.case_code, c.bed_no, c.department].some((v) => String(v || "").toLowerCase().includes(kw)));
+  }
+  function rcCaseRowsHtml(cases, selected, statuses) {
+    const kw = (state.rcKeyword || "").trim().toLowerCase();
+    if (!cases.length) {
+      return `<div class="empty-hint">${kw ? "没有匹配的病例，请调整搜索关键词。" : "还没有病例，请先在工作台上传并审核病历。"}</div>`;
+    }
+    return cases.map((c) => {
       const count = rcCaseCount(c, statuses);
       const checked = selected.has(Number(c.id));
       const disabled = count <= 0;
@@ -2822,6 +2881,23 @@
         <span class="rc-case-avail">${disabled ? "无可导出" : `本次可导出 ${count} 条`}</span>
       </label>`;
     }).join("");
+  }
+  function refreshRcCaseList(options) {
+    const listEl = mainEl.querySelector(".rc-case-list");
+    if (!listEl) return;
+    const statuses = rcSelectedStatuses();
+    const selected = new Set((state.rcCaseIds || []).map((x) => Number(x)));
+    listEl.innerHTML = rcCaseRowsHtml(rcFilteredCases(), selected, statuses);
+    if (options && options.resetScroll) listEl.scrollTop = 0;
+  }
+  function renderRectification() {
+    const prevList = mainEl.querySelector(".rc-case-list");
+    const prevListScroll = prevList ? prevList.scrollTop : 0;
+    const prevWindowScroll = window.scrollY || document.documentElement.scrollTop || 0;
+    const statuses = rcSelectedStatuses();
+    const selected = new Set((state.rcCaseIds || []).map((x) => Number(x)));
+    const statusChecks = RC_STATUS_OPTIONS.map(([key, label, hint]) => `<label class="checkbox rc-status-check"><input type="checkbox" data-change="rc-status" data-status="${key}" ${state.rcStatuses[key] ? "checked" : ""}><span><b>${esc(label)}</b> <span class="muted xs">${esc(hint)}</span></span></label>`).join("");
+    const caseRows = rcCaseRowsHtml(rcFilteredCases(), selected, statuses);
     const preview = state.rcPreview;
     let previewHtml = "";
     if (preview) {
@@ -2876,7 +2952,7 @@
           <button class="btn btn-primary" id="rcPreviewBtn" data-action="rc-preview" ${selected.size ? "" : "disabled"}>生成按责任人分组预览</button>
         </div>
         <div class="rc-case-list">
-          ${cases.length ? caseRows : `<div class="empty-hint">${kw ? "没有匹配的病例，请调整搜索关键词。" : "还没有病例，请先在工作台上传并审核病历。"}</div>`}
+          ${caseRows}
         </div>
       </div>
       ${previewHtml}`;
@@ -3308,6 +3384,14 @@
     }
   });
 
+  mainEl.addEventListener("input", (e) => {
+    const el = e.target;
+    if (el && el.id === "rcSearch") {
+      state.rcKeyword = String(el.value || "").trim();
+      refreshRcCaseList({ resetScroll: true });
+    }
+  });
+
   mainEl.addEventListener("change", async (e) => {
     const el = e.target;
     if (el.id === "caseFilter") {
@@ -3367,9 +3451,7 @@
       }
     } else if (el.dataset.change === "rc-search") {
       state.rcKeyword = String(el.value || "").trim();
-      renderRectification();
-      const listEl = mainEl.querySelector(".rc-case-list");
-      if (listEl) listEl.scrollTop = 0;
+      refreshRcCaseList({ resetScroll: true });
     } else if (el.dataset.change === "rc-assign-select") {
       const nid = parseInt(el.value, 10);
       if (nid) await rcAssignGroupToNurse(parseInt(el.dataset.idx, 10), nid);

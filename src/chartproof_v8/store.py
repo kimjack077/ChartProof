@@ -7,11 +7,12 @@ import json
 import re
 import sqlite3
 import threading
+import time
 import uuid
 from pathlib import Path
 from typing import Any
 
-from .config import V8Paths
+from .config import V8Paths, load_settings, provider_configs
 from .evidence import is_frequency_finding
 from .util import now_iso
 
@@ -171,6 +172,7 @@ class MarkdownCollection:
         self.versions_dir.mkdir(parents=True, exist_ok=True)
         # 进程内索引：{path: ((mtime_ns, size), entry)}；仅文件变更时重新读取，避免每次 get/save 全目录重扫 O(N²)
         self._cache: dict[str, tuple[tuple[int, int], dict[str, Any]]] = {}
+        self.revision = 0  # 供规则指纹缓存判断是否需要重算
 
     def _files(self) -> list[Path]:
         return sorted(self.directory.glob("*.md"), key=lambda p: p.name.lower())
@@ -252,6 +254,7 @@ class MarkdownCollection:
                 shutil.rmtree(arch_dir, ignore_errors=True)
         except OSError:
             pass
+        self.revision += 1
         return True
 
     def _next_id(self, prefix: str) -> str:
@@ -381,6 +384,7 @@ class MarkdownCollection:
         saved = self.get(entry_id)
         if saved is None:
             raise RuntimeError("保存技能/知识条目失败")
+        self.revision += 1
         return saved
 
     def versions(self, entry_id: str) -> list[dict[str, Any]]:
@@ -894,11 +898,33 @@ def _norm_finding_text(value: Any) -> str:
     return re.sub(r"[\s，。；：、（）()【】\[\],.;:!?！？\"'“”‘’\-—_/]", "", str(value or "")).lower()
 
 
+# 模型证据常见的文书标签/页码前缀（如“[DC P1]”“[HL#101 P1]”“待产记录 P1：”）；
+# 只去掉这类前缀，保留证据里的日期时间数值以免丢失事件锚点。
+_EVIDENCE_MATCH_PREFIX_RES = (
+    re.compile(r"^[\[【]\s*[A-Za-z]{1,6}\s*(?:#?\d+)?\s*(?:P\s*\d+)?\s*[\]】]\s*"),
+    re.compile(r"^[^|；;\n：:]{1,40}?\s*(?:P\s*\d+|第\s*\d+\s*页)\s*[：:]\s*"),
+)
+
+
+def _strip_match_evidence_prefix(value: Any) -> str:
+    raw = str(value or "").strip()
+    changed = True
+    while changed and raw:
+        changed = False
+        for pattern in _EVIDENCE_MATCH_PREFIX_RES:
+            new = pattern.sub("", raw, count=1).strip()
+            if new != raw:
+                raw = new
+                changed = True
+    return raw
+
+
 class V8Store:
     def __init__(self, paths: V8Paths):
         self.paths = paths
         paths.ensure_dirs()
         self._lock = threading.RLock()
+        self._rules_stamp_cache: tuple[float, tuple[Any, ...], str] | None = None
         self.conn = sqlite3.connect(str(paths.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
@@ -1082,11 +1108,78 @@ class V8Store:
         return rows
 
     @staticmethod
-    def audit_input_stamp(case: dict[str, Any], docs: list[dict[str, Any]]) -> str:
-        """绑定本次送审的病例信息与文书集合，不能用秒级时间或单文书审核推断全量完成。"""
+    def _legacy_audit_input_stamp(case: dict[str, Any], docs: list[dict[str, Any]]) -> str:
         fields = [case.get(k) for k in ("patient_name", "inpatient_no", "bed_no", "admission_date", "department")]
         inputs = [(d["id"], d.get("doc_type"), d.get("title"), d.get("page_count")) for d in docs]
         return hashlib.sha256(json.dumps([fields, sorted(inputs)]).encode()).hexdigest()
+
+    def _config_stamp_signature(self) -> tuple[Any, ...]:
+        out: list[Any] = []
+        for path in (
+            self.paths.settings_file,
+            self.paths.config_dir / "llm_defaults.json",
+            self.paths.config_dir / "llm.key",
+        ):
+            try:
+                st = path.stat()
+                out.append((str(path), st.st_mtime_ns, st.st_size))
+            except OSError:
+                out.append((str(path), 0, 0))
+        return tuple(out)
+
+    def audit_rules_stamp(self) -> str:
+        """启用技能/知识条目版本 + 模型配置 + 脱敏设置指纹，用于识别“规则/模型已变更，建议重审”。"""
+        key = (self.skills.revision, self.knowledge.revision, self._config_stamp_signature())
+        now = time.monotonic()
+        cached = self._rules_stamp_cache
+        if cached is not None and cached[1] == key and now - cached[0] < 2.0:
+            return cached[2]
+        skills = sorted(
+            (
+                str(e.get("id") or ""),
+                int(e.get("version") or 0),
+                str(e.get("updated_at") or ""),
+                hashlib.sha256(str(e.get("body") or "").encode("utf-8")).hexdigest()[:16],
+            )
+            for e in self.skills.list(enabled_only=True)
+        )
+        knowledge = sorted(
+            (
+                str(e.get("id") or ""),
+                int(e.get("version") or 0),
+                str(e.get("updated_at") or ""),
+                hashlib.sha256(str(e.get("body") or "").encode("utf-8")).hexdigest()[:16],
+            )
+            for e in self.knowledge.list(enabled_only=True)
+        )
+        providers = [
+            (
+                str(p.get("key") or ""),
+                str(p.get("name") or ""),
+                str(p.get("base_url") or ""),
+                str(p.get("model") or ""),
+                str(p.get("reasoning_effort") or ""),
+                bool(p.get("has_key")),
+            )
+            for p in provider_configs(self.paths)
+        ]
+        settings = load_settings(self.paths)
+        payload = {
+            "skills": skills,
+            "knowledge": knowledge,
+            "providers": providers,
+            "mask": bool(settings.get("mask", True)),
+            "shift_dates": bool(settings.get("shift_dates", True)),
+        }
+        stamp = hashlib.sha256(json.dumps(payload, ensure_ascii=False, sort_keys=True).encode("utf-8")).hexdigest()
+        self._rules_stamp_cache = (now, key, stamp)
+        return stamp
+
+    def audit_input_stamp(self, case: dict[str, Any], docs: list[dict[str, Any]]) -> str:
+        """绑定本次送审的病例信息、文书集合、启用的技能/知识/模型配置，不能用秒级时间推断全量完成。"""
+        base = self._legacy_audit_input_stamp(case, docs)
+        rules = self.audit_rules_stamp()
+        return "v2:" + hashlib.sha256(json.dumps([base, rules]).encode("utf-8")).hexdigest()
 
     def case_stats(self, case_id: int) -> dict[str, Any]:
         docs = self.list_documents(case_id)
@@ -1112,7 +1205,12 @@ class V8Store:
         coverage = "partial" if last_ok and docs else "none"
         if docs and full and full["input_stamp"]:
             current = self._one("SELECT * FROM case_group WHERE id = ?", (case_id,)) or {}
-            if full["input_stamp"] != self.audit_input_stamp(current, docs):
+            stored_stamp = str(full["input_stamp"] or "")
+            compatible = stored_stamp == self.audit_input_stamp(current, docs)
+            if not compatible and not stored_stamp.startswith("v2:"):
+                # 兼容升级前不含规则/模型指纹的历史审核记录，避免升级后所有旧病例误显示“变更待审”
+                compatible = stored_stamp == self._legacy_audit_input_stamp(current, docs)
+            if not compatible:
                 coverage = "changed"
             elif full["pages_total"] and full["pages_total"] == full["pages_included"]:
                 coverage = "full"
@@ -1536,8 +1634,10 @@ class V8Store:
 
         old_title = _norm_finding_text(existing.get("title"))
         new_title = _norm_finding_text(incoming.get("title"))
-        old_evidence = _norm_finding_text(existing.get("evidence"))
-        new_evidence = _norm_finding_text(incoming.get("evidence"))
+        old_ev_raw = _strip_match_evidence_prefix(existing.get("evidence"))
+        new_ev_raw = _strip_match_evidence_prefix(incoming.get("evidence"))
+        old_evidence = _norm_finding_text(old_ev_raw)
+        new_evidence = _norm_finding_text(new_ev_raw)
         same_doc = V8Store._finding_doc_key(existing) == V8Store._finding_doc_key(incoming)
         same_category = str(existing.get("category") or "") == str(incoming.get("category") or "")
         if not (same_doc and same_category and old_title and new_title):
@@ -1549,12 +1649,12 @@ class V8Store:
         title_equal = old_title == new_title
         evidence_equal = bool(new_evidence) and old_evidence == new_evidence
         # 关键事件锚点（时间/数值）完全不同时，即使标题相同也不得视为同一条问题（防止新事件顶替旧问题）
-        old_anchors = V8Store._numeric_anchors(existing.get("evidence"))
-        new_anchors = V8Store._numeric_anchors(incoming.get("evidence"))
+        old_anchors = V8Store._numeric_anchors(old_ev_raw)
+        new_anchors = V8Store._numeric_anchors(new_ev_raw)
         if old_anchors and new_anchors and not (old_anchors & new_anchors):
             return 0.0
-        old_times, old_dates = V8Store._event_anchors(existing.get("evidence"))
-        new_times, new_dates = V8Store._event_anchors(incoming.get("evidence"))
+        old_times, old_dates = V8Store._event_anchors(old_ev_raw)
+        new_times, new_dates = V8Store._event_anchors(new_ev_raw)
         if old_times and new_times and not (old_times & new_times):
             return 0.0
         if old_dates and new_dates and not (old_dates & new_dates):
@@ -1565,7 +1665,14 @@ class V8Store:
             if not same_reason and any(is_frequency_finding(f.get("title"), f.get("reason")) for f in (existing, incoming)):
                 return 0.0  # 频次问题的日期和时段可能只写在原因中
             same_reason_only = not old_evidence and not new_evidence and same_reason
-            if not title_equal or old_anchors != new_anchors or not (evidence_equal or same_reason_only):
+            if not title_equal or old_anchors != new_anchors:
+                return 0.0
+            evidence_matches = evidence_equal or same_reason_only
+            if not evidence_matches and old_evidence and new_evidence:
+                # 同一标题、同一数值/时间锚点下，允许模型在证据外套用引用或截短引文
+                shorter, longer = sorted((old_evidence, new_evidence), key=len)
+                evidence_matches = len(shorter) >= 8 and shorter in longer
+            if not evidence_matches:
                 return 0.0
         title_ratio = SequenceMatcher(None, old_title, new_title).ratio()
         # 一行可同时涉及多个问题；相同引文不能单独继承人工结论。
@@ -1603,8 +1710,8 @@ class V8Store:
     def _finding_evidence_ratio(existing: dict[str, Any], incoming: dict[str, Any]) -> float:
         from difflib import SequenceMatcher
 
-        old_evidence = _norm_finding_text(existing.get("evidence"))
-        new_evidence = _norm_finding_text(incoming.get("evidence"))
+        old_evidence = _norm_finding_text(_strip_match_evidence_prefix(existing.get("evidence")))
+        new_evidence = _norm_finding_text(_strip_match_evidence_prefix(incoming.get("evidence")))
         if not old_evidence or not new_evidence:
             return 0.0
         return SequenceMatcher(None, old_evidence, new_evidence).ratio()

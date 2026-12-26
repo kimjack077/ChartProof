@@ -36,6 +36,14 @@ _HEADER_NOISE = (
     "入量（ml）", "(次/分)", "（次/分）", "入院日期", "入院方式", "婚姻状况", "诊断：", "生命体征：", "床位",
 )
 _BP_RE = re.compile(r"(?<!\d)(\d{2,3})/(\d{2,3})(?!\d)")
+_BP_CONTEXT_RE = re.compile(r"血压|收缩压|舒张压|脉压|生命体征|mmHg|(?<![A-Za-z])BP(?![A-Za-z])", re.IGNORECASE)
+_BP_PAGE_CONTEXT_RE = re.compile(r"血压|收缩压|舒张压|脉压|mmHg|(?<![A-Za-z])BP(?![A-Za-z])", re.IGNORECASE)
+_FETAL_RANGE_RE = re.compile(r"(?<!\d)(?:1[6-9]\d|2\d\d)\s*[-~～]\s*\d+|(?<!\d)10\d\s*[-~～]\s*1[4-5]\d(?!\d)")
+_FETAL_BEFORE_RE = re.compile(r"(?:胎心(?:率|基线|监护)?|FHR)\s*[:：]?\s*$", re.IGNORECASE)
+_FETAL_UNIT_AFTER_RE = re.compile(r"^\s*(?:次/分|次/min|bpm)\b", re.IGNORECASE)
+_KEY_EVENT_SNIPPET_RE = re.compile(
+    r"跌倒|坠床|压疮|压力性损伤|非计划拔管|VTE|窒息|大出血|产后出血|抢救|输血|过敏|病危|病重|转科|转入|出院|死亡|Apgar|胎儿娩出|胎盘娩出|破膜|减速|NST"
+)
 _GPAL_RE = re.compile(r"G\s*(\d+)\s*P\s*(\d+)\s*A\s*(\d+)\s*L\s*(\d+)", re.IGNORECASE)
 _WEEK_RE = re.compile(r"孕\s*(\d+\s*周(?:\s*\+\s*\d+\s*天?)?|\d+\s*\+\s*\d+\s*周)")
 _BED_RE = re.compile(r"床号[:：]\s*([A-Za-z0-9\u4e00-\u9fff]+)")
@@ -51,6 +59,7 @@ _METRIC_LABELS = {
     "gpal_conflict": "GPAL是否跨文书冲突",
     "narrow_pulse_pressure_bp": "窄脉压差血压记录(脉压<20mmHg)",
     "duplicate_timestamps_count": "重复时间戳数量",
+    "duplicate_timestamps": "重复时间戳明细",
     "analgesia_mentions": "分娩镇痛提及次数",
     "pain_score_mentions": "疼痛评分提及次数",
 }
@@ -770,11 +779,22 @@ def _pain_metrics(text: str) -> tuple[int, int]:
     return analgesia, scores
 
 
+def _has_abnormal_fetal_range(text: str) -> bool:
+    """只在胎心/胎心率/FHR 明确语境下判定异常胎心数值范围，避免误伤出血量、血压等范围。"""
+    for match in _FETAL_RANGE_RE.finditer(text):
+        before = text[max(0, match.start() - 16): match.start()]
+        after = text[match.end(): match.end() + 12]
+        if _FETAL_BEFORE_RE.search(before) or _FETAL_UNIT_AFTER_RE.search(after):
+            return True
+    return False
+
+
 def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) -> CaseDigest:
     """将同一患者的全部文书拼装为 CaseDigest（表头对比 + 时间线 + 确定性指标）。"""
     header_rows: list[str] = []
     all_events: list[tuple[str, str]] = []
     key_snippets: list[str] = []
+    seen_key_snippets: set[str] = set()
     doc_page_texts: dict[tuple[str, int], str] = {}
     markdown_tables: list[tuple[str, str, int, str]] = []
     metrics: dict[str, Any] = {}
@@ -835,6 +855,17 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
             if str(page_text or "").strip():
                 markdown_tables.append((line_code, doc.title, int(page_no), str(page_text).strip()))
 
+            # 关键事件原文切片（供知识库检索与摘要包“关键事件原文切片”段使用）
+            for raw_line in str(page_text or "").splitlines():
+                line = re.sub(r"\s+", " ", raw_line).strip()
+                if not line or len(line) < 2 or _MD_TABLE_SEP_RE.match(line):
+                    continue
+                if _KEY_EVENT_SNIPPET_RE.search(line):
+                    snippet = f"[{line_code} P{page_no}] {line[:240]}"
+                    if snippet not in seen_key_snippets:
+                        seen_key_snippets.add(snippet)
+                        key_snippets.append(snippet)
+
             # 时间线事件抽取
             records = _page_records(page_text, case_default_year, previous_date)
             if records:
@@ -847,19 +878,25 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
                 if cnt:
                     typo_counts[f"{doc.doc_code}:{bad}"] += cnt
 
-            # 血压脉压差异常（< 20 mmHg）
-            for sbp_s, dbp_s in _BP_RE.findall(page_text):
-                sbp, dbp = int(sbp_s), int(dbp_s)
-                if 70 <= sbp <= 260 and 30 <= dbp <= 160 and (sbp - dbp) < 20:
-                    narrow_bp_events.append(f"{line_code} P{page_no}: {sbp}/{dbp} (脉压={sbp-dbp})")
+            # 血压脉压差异常（< 20 mmHg）；要求附近或页面表头存在血压语境，避免误抓普通比值/分数
+            page_has_bp_context = bool(_BP_PAGE_CONTEXT_RE.search(page_text))
+            for bp_match in _BP_RE.finditer(page_text):
+                sbp, dbp = int(bp_match.group(1)), int(bp_match.group(2))
+                if not (70 <= sbp <= 260 and 30 <= dbp <= 160 and (sbp - dbp) < 20):
+                    continue
+                window = page_text[max(0, bp_match.start() - 24): min(len(page_text), bp_match.end() + 24)]
+                if not page_has_bp_context and not _BP_CONTEXT_RE.search(window):
+                    continue
+                narrow_bp_events.append(f"{line_code} P{page_no}: {sbp}/{dbp} (脉压={sbp-dbp})")
 
-            # 重复时间戳检测（生命体征记录单等）
-            for m in _TS_FULL_RE.finditer(page_text):
-                ts = f"{m.group(1)}-{int(m.group(2)):02d}-{int(m.group(3)):02d} {int(m.group(4)):02d}:{int(m.group(5)):02d}"
-                key = (doc_key, ts)
+            # 重复时间戳检测（按文书解析出的记录行统计，避免页眉/汇总中的同一时间被重复计入）
+            for ts_key, _body in records:
+                if len(ts_key) <= 10:  # 仅统计带具体时分的完整时间戳
+                    continue
+                key = (doc_key, ts_key)
                 seen_doc_ts[key] = seen_doc_ts.get(key, 0) + 1
                 if seen_doc_ts[key] == 2:
-                    dup_ts_rows.append(f"{doc_label}: {ts}")
+                    dup_ts_rows.append(f"{doc_label}: {ts_key}")
 
         full_text = "\n".join(full_doc_text_parts)
         # 关键结局（分娩时间/Apgar/出生体重）单独注入指标区，帮助模型闭合“异常→分娩”链条
@@ -877,7 +914,7 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
                 detected_events.add("疼痛评估")
         if "缩宫素" in full_text or "催产素" in full_text:
             detected_events.add("缩宫素催产")
-        if re.search(r"(?:1[6-9]\d|2\d\d)\s*[-~]\s*\d+|10\d\s*[-~]\s*1[4-5]\d", full_text):
+        if _has_abnormal_fetal_range(full_text):
             detected_events.add("胎心异常")
 
     # 按时间排序并去重
@@ -899,6 +936,7 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
         metrics["narrow_pulse_pressure_bp"] = narrow_bp_events[:10]
     if dup_ts_rows:
         metrics["duplicate_timestamps_count"] = len(dup_ts_rows)
+        metrics["duplicate_timestamps"] = dup_ts_rows[:10]
     if analgesia_count:
         metrics["analgesia_mentions"] = analgesia_count
         metrics["pain_score_mentions"] = pain_score_count
