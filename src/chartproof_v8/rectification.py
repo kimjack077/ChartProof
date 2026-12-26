@@ -27,6 +27,8 @@ from .store import DOC_TYPE_NAMES, V8Store
 from .util import now_iso
 
 UNKNOWN_SIGNER = "未识别签名"
+PENDING_SIGNER = "待确认责任人"
+SOURCE_UNLOCATED = "unlocated"
 ALLOWED_STATUSES = ("accepted", "pending", "dismissed")
 DEFAULT_STATUSES = ("accepted",)
 SIGNATURE_CACHE_VERSION = 1
@@ -47,7 +49,8 @@ MATCH_FUZZY = "fuzzy"
 MATCH_AMBIGUOUS = "ambiguous"
 MATCH_UNMATCHED = "unmatched"
 MATCH_UNKNOWN = "unknown"
-_ROSTER_STATUS_RANK = {"matched": 0, "ambiguous": 1, "unmatched": 2, "unknown": 3}
+MATCH_UNLOCATED = "unlocated"
+_ROSTER_STATUS_RANK = {"matched": 0, "ambiguous": 1, "unmatched": 2, "unknown": 3, "unlocated": 3}
 
 _OCR_LOCK = threading.Lock()
 _OCR_ENGINE: Any = None
@@ -651,30 +654,73 @@ def _primary_bottom_signer(bottom_signers: list[dict[str, Any]]) -> dict[str, An
 
 
 def _signer_from_row_hits(row_signers: list[dict[str, Any]], hit_blocks: list[dict[str, Any]]) -> dict[str, Any] | None:
-    if not row_signers:
+    """按证据命中的记录行匹配该行签名；定位不到记录行时返回 None，不按出现次数或位置猜测责任人。"""
+    if not row_signers or not hit_blocks:
         return None
     ordered = sorted(row_signers, key=lambda s: (float(s["bbox"][1]) + float(s["bbox"][3])) / 2)
     hit_rows = _row_group_items([{"bbox": b.get("bbox"), "block": b} for b in hit_blocks if isinstance(b.get("bbox"), list) and len(b["bbox"]) == 4])
     if not hit_rows:
-        counts = Counter(str(s.get("name") or "") for s in ordered)
-        top = counts.most_common(1)[0][0]
-        for signer in reversed(ordered):
-            if signer.get("name") == top:
-                return signer
-        return ordered[-1]
+        return None
     votes: Counter[str] = Counter()
     chosen_by_name: dict[str, dict[str, Any]] = {}
     for row in sorted(hit_rows, key=lambda r: r["mid"]):
         y = float(row["mid"])
         candidates = [s for s in ordered if (float(s["bbox"][1]) + float(s["bbox"][3])) / 2 <= y + 8.0]
-        chosen = candidates[-1] if candidates else ordered[0]
+        if not candidates:
+            continue
+        chosen = candidates[-1]
         name = str(chosen.get("name") or "")
         votes[name] += 1
         chosen_by_name.setdefault(name, chosen)
     if not votes:
-        return ordered[0]
+        return None
     top_name = votes.most_common(1)[0][0]
-    return chosen_by_name.get(top_name) or ordered[0]
+    return chosen_by_name.get(top_name)
+
+
+def _pending_signer_info() -> dict[str, Any]:
+    """证据无法定位到记录行时的结果：保留为待人工确认，不猜测具体护士。"""
+    return {"name": PENDING_SIGNER, "score": 0.0, "source": SOURCE_UNLOCATED, "role": ""}
+
+
+def _hit_blocks_in_page_points(hit_blocks: list[dict[str, Any]], page_signers: dict[str, Any]) -> list[dict[str, Any]]:
+    """把数据库中的 blocks.bbox（0~1 归一化坐标）换算为签名 bbox 使用的 PDF 点坐标。"""
+    if not hit_blocks:
+        return []
+    page_width = float(page_signers.get("page_width") or 0.0)
+    page_height = float(page_signers.get("page_height") or 0.0)
+    if page_width <= 0 or page_height <= 0:
+        return []
+    converted: list[dict[str, Any]] = []
+    for block in hit_blocks:
+        box = block.get("bbox")
+        if isinstance(box, list) and len(box) == 4:
+            try:
+                nums = [float(v) for v in box]
+            except (TypeError, ValueError):
+                nums = []
+            if len(nums) == 4 and max(abs(v) for v in nums) <= 1.5:
+                box = [nums[0] * page_width, nums[1] * page_height, nums[2] * page_width, nums[3] * page_height]
+        converted.append({**block, "bbox": box})
+    return converted
+
+
+def _locate_row_signer(
+    store: V8Store,
+    page_signers: dict[str, Any],
+    document_id: int,
+    page_index: int,
+    finding: dict[str, Any],
+    *,
+    source: str,
+) -> dict[str, Any] | None:
+    page = store.get_page(int(document_id), int(page_index))
+    blocks = page.get("blocks") if page else []
+    hit_blocks = _hit_blocks_in_page_points(_finding_hit_blocks(blocks or [], finding), page_signers)
+    row = _signer_from_row_hits(page_signers.get("row_signers") or [], hit_blocks)
+    if not row:
+        return None
+    return {"name": row["name"], "score": row.get("score", 0.0), "source": source, "role": row.get("role") or "row"}
 
 
 def resolve_finding_signer(
@@ -692,18 +738,34 @@ def resolve_finding_signer(
             related = json.loads(str(finding.get("related_docs_json") or "[]"))
         except ValueError:
             related = []
+        had_signers = False
         for item in related:
             doc_id = item.get("document_id") if isinstance(item, dict) else None
             if not doc_id:
                 continue
             page_no = int(item.get("page") or 1)
             signers = get_page_signers(paths, store, int(doc_id), page_no, memory=page_memory)
-            bottom = _primary_bottom_signer(signers.get("bottom_signers") or [])
+            row_signers = signers.get("row_signers") or []
+            bottom_signers = signers.get("bottom_signers") or []
+            if not row_signers and not bottom_signers:
+                continue
+            had_signers = True
+            if row_signers:
+                row_info = _locate_row_signer(store, signers, int(doc_id), page_no, finding, source="cross_doc_row")
+                if row_info:
+                    return row_info
+                # 有行签名但证据未命中具体记录行：不猜测，继续核对其他相关文书
+                continue
+            bottom = _primary_bottom_signer(bottom_signers)
             if bottom:
+                page = store.get_page(int(doc_id), page_no)
+                blocks = page.get("blocks") if page else []
+                if not _finding_hit_blocks(blocks or [], finding):
+                    # 跨文书无法确认证据出自该文书时，不直接采用该文书的底部签名
+                    continue
                 return {"name": bottom["name"], "score": bottom.get("score", 0.0), "source": "cross_doc_bottom", "role": bottom.get("role") or "bottom"}
-            row = _signer_from_row_hits(signers.get("row_signers") or [], [])
-            if row:
-                return {"name": row["name"], "score": row.get("score", 0.0), "source": "cross_doc_row", "role": row.get("role") or "row"}
+        if had_signers:
+            return _pending_signer_info()
         return {"name": UNKNOWN_SIGNER, "score": 0.0, "source": "unknown", "role": ""}
 
     doc = store.get_document(int(document_id))
@@ -714,33 +776,11 @@ def resolve_finding_signer(
     row_signers = page_signers.get("row_signers") or []
     bottom_signers = page_signers.get("bottom_signers") or []
     if row_signers:
-        page = store.get_page(int(document_id), page_index)
-        blocks = page.get("blocks") if page else []
-        hit_blocks = _finding_hit_blocks(blocks or [], finding)
-        # 数据库中的 blocks.bbox 是 0~1 归一化坐标，签名 bbox 是 PDF 点坐标，统一换算后再按行匹配
-        page_width = float(page_signers.get("page_width") or 0.0)
-        page_height = float(page_signers.get("page_height") or 0.0)
-        if hit_blocks and page_width > 0 and page_height > 0:
-            converted: list[dict[str, Any]] = []
-            for block in hit_blocks:
-                box = block.get("bbox")
-                if isinstance(box, list) and len(box) == 4:
-                    try:
-                        nums = [float(v) for v in box]
-                    except (TypeError, ValueError):
-                        nums = []
-                    if len(nums) == 4 and max(abs(v) for v in nums) <= 1.5:
-                        box = [nums[0] * page_width, nums[1] * page_height, nums[2] * page_width, nums[3] * page_height]
-                converted.append({**block, "bbox": box})
-            hit_blocks = converted
-        row = _signer_from_row_hits(row_signers, hit_blocks)
-        if hit_blocks and row:
-            return {"name": row["name"], "score": row.get("score", 0.0), "source": "row", "role": "row"}
-        bottom = _primary_bottom_signer(bottom_signers)
-        if bottom:
-            return {"name": bottom["name"], "score": bottom.get("score", 0.0), "source": "bottom_fallback", "role": bottom.get("role") or "bottom"}
-        if row:
-            return {"name": row["name"], "score": row.get("score", 0.0), "source": "row_fallback", "role": "row"}
+        row_info = _locate_row_signer(store, page_signers, int(document_id), page_index, finding, source="row")
+        if row_info:
+            return row_info
+        # 页面按行签名，但证据定位不到具体记录行：保留为待人工确认，不再按出现次数/底部签名兜底猜测
+        return _pending_signer_info()
     bottom = _primary_bottom_signer(bottom_signers)
     if bottom:
         return {"name": bottom["name"], "score": bottom.get("score", 0.0), "source": "bottom", "role": bottom.get("role") or "bottom"}
@@ -776,6 +816,8 @@ def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[
     """
     ocr = str(raw_name or "").strip() or UNKNOWN_SIGNER
     base = {"status": MATCH_UNKNOWN, "signer": ocr, "nurse_id": None, "ocr_name": ocr, "candidates": [], "match_note": ""}
+    if ocr == PENDING_SIGNER:
+        return {**base, "status": MATCH_UNLOCATED, "signer": PENDING_SIGNER}
     if ocr == UNKNOWN_SIGNER:
         return base
     key = _norm_text(ocr)
@@ -922,18 +964,29 @@ def build_rectification_preview(
             dto = _finding_dto(store, finding, {**signer_info, "name": final_name})
             dto["ocr_signer"] = raw_name
             match_status = str(match["status"])
+            doc_id = finding.get("document_id")
             if match_status == MATCH_UNKNOWN:
-                key = "unknown"
+                # 未识别签名按病例 + 文书拆分，避免多个病例/文书被合成一组只能整组指定
+                key = f"unknown:{case_id}:{doc_id or 0}"
+            elif match_status == MATCH_UNLOCATED:
+                # 证据定位不到记录行的待确认项同样按病例 + 文书拆分
+                key = f"unlocated:{case_id}:{doc_id or 0}"
             elif match.get("nurse_id") is not None:
                 key = f"nurse:{match['nurse_id']}"
             else:
                 key = f"ocr:{_norm_text(raw_name)}"
             bucket = buckets.get(key)
             if bucket is None:
-                roster_status = (
-                    "unknown" if match_status == MATCH_UNKNOWN else ("matched" if match.get("nurse_id") is not None else match_status)
-                )
+                if match_status == MATCH_UNKNOWN:
+                    roster_status = "unknown"
+                elif match_status == MATCH_UNLOCATED:
+                    roster_status = "unlocated"
+                elif match.get("nurse_id") is not None:
+                    roster_status = "matched"
+                else:
+                    roster_status = match_status
                 bucket = {
+                    "group_key": key,
                     "signer": final_name,
                     "unknown": match_status == MATCH_UNKNOWN,
                     "roster_status": roster_status,
@@ -945,10 +998,24 @@ def build_rectification_preview(
                     "findings": [],
                     "sources": set(),
                 }
+                if match_status in (MATCH_UNKNOWN, MATCH_UNLOCATED):
+                    context = " · ".join(
+                        part
+                        for part in (
+                            str(dto.get("patient_name") or "（未填姓名）"),
+                            str(dto.get("case_code") or ""),
+                            str(dto.get("document_title") or dto.get("doc_type_name") or "（未知文书）"),
+                        )
+                        if part
+                    )
+                    if match_status == MATCH_UNKNOWN:
+                        bucket["match_notes"].append(f"{context}：未识别到责任人签名，请指定本条文书的责任人")
+                    else:
+                        bucket["match_notes"].append(f"{context}：证据无法定位到具体记录行，未自动判定责任人，请逐项确认")
                 buckets[key] = bucket
             bucket["findings"].append(dto)
             bucket["sources"].add(str(signer_info.get("source") or "unknown"))
-            if raw_name != UNKNOWN_SIGNER:
+            if raw_name not in (UNKNOWN_SIGNER, PENDING_SIGNER):
                 bucket["ocr_names"].add(raw_name)
             if match_status in (MATCH_EXACT, MATCH_ALIAS, MATCH_FUZZY):
                 bucket["match_types"].add(match_status)
@@ -958,7 +1025,6 @@ def build_rectification_preview(
             if not bucket["candidates"] and match.get("candidates"):
                 bucket["candidates"] = list(match["candidates"])
             if match_status == MATCH_UNKNOWN:
-                doc_id = finding.get("document_id")
                 if doc_id:
                     page = get_page_signers(paths, store, int(doc_id), int(finding.get("page_index") or 1), memory=page_memory)
                     if page.get("ocr_error"):
@@ -969,7 +1035,7 @@ def build_rectification_preview(
         findings = bucket["findings"]
         findings.sort(key=lambda f: (severity_rank.get(f["severity"], 9), f["case_id"], f["document_id"] or 0, f["page_index"], f["id"]))
         cases = {f["case_id"] for f in findings}
-        scores = [float(f.get("signer_score") or 0.0) for f in findings if f.get("signer_source") not in ("unknown", "row_fallback", "bottom_fallback")]
+        scores = [float(f.get("signer_score") or 0.0) for f in findings if f.get("signer_source") not in ("unknown", "unlocated", "row_fallback", "bottom_fallback")]
         notes = bucket["match_notes"]
         if len(notes) <= 2:
             match_note = "；".join(notes)
@@ -978,6 +1044,7 @@ def build_rectification_preview(
         roster_status = str(bucket["roster_status"])
         group_items.append(
             {
+                "group_key": bucket["group_key"],
                 "signer": bucket["signer"],
                 "unknown": bool(bucket["unknown"]),
                 "roster_status": roster_status,
@@ -996,6 +1063,7 @@ def build_rectification_preview(
     group_items.sort(key=lambda g: (_ROSTER_STATUS_RANK.get(g["roster_status"], 9), -g["finding_count"], g["signer"]))
     total_findings = sum(g["finding_count"] for g in group_items)
     unknown_findings = sum(g["finding_count"] for g in group_items if g["unknown"])
+    unlocated_findings = sum(g["finding_count"] for g in group_items if g["roster_status"] == MATCH_UNLOCATED)
     unmatched_findings = sum(g["finding_count"] for g in group_items if g["roster_status"] in (MATCH_AMBIGUOUS, MATCH_UNMATCHED))
     warnings: list[str] = []
     if ocr_errors:
@@ -1015,7 +1083,9 @@ def build_rectification_preview(
             shown = "、".join(unresolved_names[:5]) + ("…" if len(unresolved_names) > 5 else "")
             warnings.append(f"有 {unmatched_findings} 条问题暂未对应到护士名单（OCR 识别为：{shown}），请在分组卡片中对应到名单中的护士或新建护士。")
     if any(g["unknown"] for g in group_items):
-        warnings.append("部分文书未识别到责任人签名（如电子体温单无签名栏或 OCR 未识别），已归入“未识别签名”，可在分组中指定责任人。")
+        warnings.append("部分文书未识别到责任人签名（如电子体温单无签名栏或 OCR 未识别），已按病例/文书拆分归入“未识别签名”，请分别指定责任人。")
+    if unlocated_findings:
+        warnings.append(f"有 {unlocated_findings} 条问题因证据无法定位到具体记录行，未自动判定责任人，已按病例/文书拆分归入“{PENDING_SIGNER}”，请逐项确认责任人后再导出。")
     return {
         "ok": True,
         "generated_at": now_iso(),
@@ -1026,6 +1096,7 @@ def build_rectification_preview(
             "finding_count": total_findings,
             "group_count": len(group_items),
             "unknown_findings": unknown_findings,
+            "unlocated_findings": unlocated_findings,
             "unmatched_findings": unmatched_findings,
             "roster_count": len(nurses),
             "ocr_available": ocr_available(),
@@ -1197,7 +1268,10 @@ def _load_export_groups(store: V8Store, groups: Any) -> list[dict[str, Any]]:
         if not isinstance(raw, dict):
             continue
         name = str(raw.get("name") or raw.get("signer") or "").strip() or UNKNOWN_SIGNER
-        key = re.sub(r"\s+", "", name) or UNKNOWN_SIGNER
+        normalized_name = re.sub(r"\s+", "", name)
+        if normalized_name in (UNKNOWN_SIGNER, PENDING_SIGNER):
+            raise ValueError(f"分组“{name}”尚未确认责任人，请先在预览中指定责任人后再导出")
+        key = normalized_name or UNKNOWN_SIGNER
         ids: list[int] = []
         for raw_id in raw.get("finding_ids") or []:
             try:

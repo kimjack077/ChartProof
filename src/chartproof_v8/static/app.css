@@ -366,6 +366,8 @@ a { color: var(--primary); text-decoration: none; }
 .rc-finding-head { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; }
 .rc-finding-title { font-weight: 700; font-size: 12.5px; }
 .rc-finding-meta { margin: 3px 0 4px; }
+.rc-finding-assign { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin: 2px 0 4px; }
+.rc-finding-select { width: auto; max-width: 190px; padding: 3px 7px; font-size: 12px; }
 .rc-finding-line { display: flex; gap: 6px; font-size: 12px; line-height: 1.6; color: var(--text-2); margin-top: 2px; }
 .rc-finding-line .k { flex: 0 0 56px; color: var(--text-3); font-weight: 700; }
 .rc-finding-line > span:last-child { min-width: 0; word-break: break-word; white-space: pre-wrap; }

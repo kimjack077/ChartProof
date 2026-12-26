@@ -240,6 +240,180 @@ def test_build_preview_groups_by_signer_and_status(tmp_path, monkeypatch):
         store.close()
 
 
+def test_resolve_finding_signer_does_not_guess_when_evidence_not_located(tmp_path, monkeypatch):
+    """证据定位不到记录行时不猜责任人：返回待确认责任人，不按出现次数/位置或跨文书第一个签名兜底。"""
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        blocks = [{"text": "脉搏90", "bbox": [0.10, 0.12, 0.30, 0.14]}]
+        _case, _doc_id, created = _seed_case(
+            store,
+            patient="定位失败患者",
+            blocks=blocks,
+            findings=[{"severity": "中", "category": "临床逻辑", "title": "证据无法定位", "evidence": "胎心140"}],
+        )
+
+        def fake_get_page_signers(_paths, _store, document_id, page_index, *, refresh=False, memory=None):
+            # 同一姓名出现两次（次数最多）且在下方，旧逻辑会猜成“李乙”
+            return _row_signers([("张甲", 100.0), ("李乙", 300.0), ("李乙", 420.0)])
+
+        monkeypatch.setattr(rectification, "get_page_signers", fake_get_page_signers)
+        info = rectification.resolve_finding_signer(paths, store, created[0])
+        assert info["name"] == rectification.PENDING_SIGNER
+        assert info["source"] == rectification.SOURCE_UNLOCATED and info["score"] == 0.0
+        assert rectification._signer_from_row_hits(_row_signers([("张甲", 100.0), ("李乙", 300.0)])["row_signers"], []) is None
+
+        # 跨文书问题：有行签名但证据不命中时，不再采用“遇到的第一个签名”
+        case = store.create_case({"patient_name": "跨文书患者", "inpatient_no": "T200", "department": "产科"})
+        doc_id = store.add_document(
+            case["id"],
+            title="待产记录",
+            doc_type="DC",
+            original_name="待产记录.pdf",
+            stored_path="originals/not-exist.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "page text", "blocks": blocks, "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        run_id = store.create_audit_run(case["id"])
+        cross = store.replace_findings(
+            case["id"],
+            run_id,
+            [
+                {
+                    "document_id": None,
+                    "page": 1,
+                    "severity": "中",
+                    "category": "临床逻辑",
+                    "title": "跨文书证据无法定位",
+                    "evidence": "胎心140",
+                    "related_docs": [{"document_id": doc_id, "page": 1, "title": "待产记录"}],
+                }
+            ],
+        )
+        cross_info = rectification.resolve_finding_signer(paths, store, cross[0])
+        assert cross_info["name"] == rectification.PENDING_SIGNER and cross_info["source"] == rectification.SOURCE_UNLOCATED
+    finally:
+        store.close()
+
+
+def test_resolve_finding_signer_cross_doc_locates_row_hits(tmp_path, monkeypatch):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        blocks = [
+            {"text": "胎心140", "bbox": [0.10, 0.12, 0.30, 0.14]},
+            {"text": "宫缩20", "bbox": [0.10, 0.50, 0.30, 0.52]},
+        ]
+        case = store.create_case({"patient_name": "跨文书正常患者", "inpatient_no": "T201", "department": "产科"})
+        doc_id = store.add_document(
+            case["id"],
+            title="待产记录",
+            doc_type="DC",
+            original_name="待产记录.pdf",
+            stored_path="originals/not-exist.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "page text", "blocks": blocks, "pipeline": "text_pdf", "text_layer_status": "ok", "reason": ""}],
+        )
+        run_id = store.create_audit_run(case["id"])
+        cross = store.replace_findings(
+            case["id"],
+            run_id,
+            [
+                {
+                    "document_id": None,
+                    "page": 1,
+                    "severity": "中",
+                    "category": "临床逻辑",
+                    "title": "跨文书证据命中第二行",
+                    "evidence": "宫缩20",
+                    "related_docs": [{"document_id": doc_id, "page": 1, "title": "待产记录"}],
+                }
+            ],
+        )
+
+        def fake_get_page_signers(_paths, _store, document_id, page_index, *, refresh=False, memory=None):
+            assert int(document_id) == int(doc_id)
+            return _row_signers([("张甲", 100.0), ("李乙", 400.0)])
+
+        monkeypatch.setattr(rectification, "get_page_signers", fake_get_page_signers)
+        info = rectification.resolve_finding_signer(paths, store, cross[0])
+        assert info["name"] == "李乙" and info["source"] == "cross_doc_row"
+    finally:
+        store.close()
+
+
+def test_build_preview_splits_unknown_and_unlocated_groups_and_blocks_export(tmp_path, monkeypatch):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        # 两个病例、均未识别到签名：必须拆成两个分组，不能合并成一组“整组指定”
+        case_a, _doc_a, findings_a = _seed_case(
+            store,
+            patient="未识别患者甲",
+            findings=[{"severity": "中", "category": "记录规范", "title": "甲问题", "evidence": "甲证据"}],
+        )
+        case_b, _doc_b, findings_b = _seed_case(
+            store,
+            patient="未识别患者乙",
+            findings=[{"severity": "中", "category": "记录规范", "title": "乙问题", "evidence": "乙证据"}],
+        )
+        for f in findings_a + findings_b:
+            store.update_finding_status(f["id"], "accepted")
+
+        monkeypatch.setattr(
+            rectification,
+            "get_page_signers",
+            lambda *_a, **_k: {"row_signers": [], "bottom_signers": [], "page_width": 600.0, "page_height": 800.0},
+        )
+        preview = rectification.build_rectification_preview(paths, store, [case_a["id"], case_b["id"]])
+        unknown_groups = [g for g in preview["groups"] if g["unknown"]]
+        assert len(unknown_groups) == 2 and preview["summary"]["unknown_findings"] == 2
+        assert [g["finding_count"] for g in unknown_groups] == [1, 1]
+        assert len({g["group_key"] for g in unknown_groups}) == 2
+        assert {g["findings"][0]["case_id"] for g in unknown_groups} == {case_a["id"], case_b["id"]}
+        assert all("未识别到责任人签名" in g["match_note"] for g in unknown_groups)
+
+        # 有行签名但证据定位不到：进入“待确认责任人”分组，不归给任何护士
+        store.create_nurse("张甲")
+        case_c, _doc_c, findings_c = _seed_case(
+            store,
+            patient="待确认患者",
+            blocks=[{"text": "脉搏90", "bbox": [0.10, 0.12, 0.30, 0.14]}],
+            findings=[{"severity": "中", "category": "临床逻辑", "title": "无法定位问题", "evidence": "胎心140"}],
+        )
+        store.update_finding_status(findings_c[0]["id"], "accepted")
+
+        def signers_by_case(_paths, _store, document_id, page_index, *, refresh=False, memory=None):
+            if int(document_id) == int(_doc_c):
+                return _row_signers([("张甲", 100.0), ("张甲", 300.0)])
+            return {"row_signers": [], "bottom_signers": [], "page_width": 600.0, "page_height": 800.0}
+
+        monkeypatch.setattr(rectification, "get_page_signers", signers_by_case)
+        preview2 = rectification.build_rectification_preview(paths, store, [case_c["id"]])
+        pending = preview2["groups"][0]
+        assert pending["signer"] == rectification.PENDING_SIGNER and pending["roster_status"] == "unlocated"
+        assert pending["roster_id"] is None and pending["unknown"] is False
+        assert preview2["summary"]["unlocated_findings"] == 1 and preview2["summary"]["unknown_findings"] == 0
+        assert pending["findings"][0]["signer_source"] == rectification.SOURCE_UNLOCATED
+        assert any("待确认责任人" in w and "无法定位" in w for w in preview2["warnings"])
+        assert pending["group_key"].startswith("unlocated:")
+
+        # 待确认/未识别的分组禁止直接导出，必须人工指定责任人
+        with pytest.raises(ValueError, match="尚未确认责任人"):
+            rectification.export_rectification(paths, store, "pdf", [{"name": rectification.PENDING_SIGNER, "finding_ids": [findings_c[0]["id"]]}])
+        with pytest.raises(ValueError, match="尚未确认责任人"):
+            rectification.export_rectification(paths, store, "pdf", [{"name": rectification.UNKNOWN_SIGNER, "finding_ids": [findings_a[0]["id"]]}])
+        assert rectification.match_signer_to_roster(rectification.PENDING_SIGNER, [])["status"] == rectification.MATCH_UNLOCATED
+
+        # 人工指定护士后可以正常导出
+        pdf, _ct, filename = rectification.export_rectification(paths, store, "pdf", [{"name": "张甲", "finding_ids": [findings_c[0]["id"]]}])
+        assert pdf.startswith(b"%PDF") and "张甲" in filename
+    finally:
+        store.close()
+
+
 def test_nurse_roster_store_crud_and_alias_learning(tmp_path):
     paths = _new_paths(tmp_path)
     store = V8Store(paths)

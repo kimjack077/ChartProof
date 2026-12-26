@@ -2501,6 +2501,8 @@
   }
 
   // ------------------------------------------------------------------ 整改文档
+  const RC_UNKNOWN_SIGNER = "未识别签名";
+  const RC_PENDING_SIGNER = "待确认责任人";
   const RC_STATUS_OPTIONS = [
     ["accepted", "已确认问题", "默认纳入"],
     ["pending", "待确认问题", "可选纳入"],
@@ -2514,6 +2516,7 @@
     cross_doc_row: "跨文书行签名",
     cross_doc_bottom: "跨文书底部签名",
     unknown: "未识别",
+    unlocated: "证据未定位",
   };
   function rcSelectedStatuses() {
     return RC_STATUS_OPTIONS.map(([key]) => key).filter((key) => state.rcStatuses[key]);
@@ -2522,7 +2525,12 @@
     const map = { accepted: "findings_accepted", pending: "findings_pending", dismissed: "findings_dismissed" };
     return (statuses || []).reduce((sum, key) => sum + Number(c[map[key]] || 0), 0);
   }
-  const RC_ROSTER_RANK = { matched: 0, ambiguous: 1, unmatched: 2, unknown: 3 };
+  const RC_ROSTER_RANK = { matched: 0, ambiguous: 1, unmatched: 2, unknown: 3, unlocated: 3 };
+  function rcIsPendingGroup(g) {
+    if (!g) return false;
+    const name = String(g.signer || "").trim();
+    return !!(g.unknown || g.roster_status === "unknown" || g.roster_status === "unlocated" || name === RC_UNKNOWN_SIGNER || name === RC_PENDING_SIGNER);
+  }
   async function loadRectification() {
     const [casesRes, nursesRes] = await Promise.all([api("/api/cases"), api("/api/nurses")]);
     state.rcCases = casesRes.cases || [];
@@ -2534,15 +2542,22 @@
     const preview = state.rcPreview;
     if (!preview) return;
     const merged = new Map();
-    (preview.groups || []).forEach((g) => {
-      const name = String(g.signer || "").trim() || "未识别签名";
-      const key = name.replace(/\s+/g, "");
+    (preview.groups || []).forEach((g, index) => {
+      const name = String(g.signer || "").trim() || RC_UNKNOWN_SIGNER;
+      const pending = rcIsPendingGroup({ ...g, signer: name });
+      // 未识别签名/待确认责任人不按姓名合并：每个病例/文书各自一个分组，分别指定责任人
+      const key = pending
+        ? `pending:${g.group_key || `${name}:${index}`}`
+        : g.roster_id != null
+          ? `nurse:${g.roster_id}`
+          : `name:${name.replace(/\s+/g, "")}`;
       if (!merged.has(key)) {
         merged.set(key, {
           ...g,
+          group_key: g.group_key || key,
           signer: name,
-          unknown: name === "未识别签名",
-          roster_status: g.roster_status || (name === "未识别签名" ? "unknown" : "unmatched"),
+          unknown: name === RC_UNKNOWN_SIGNER,
+          roster_status: g.roster_status || (name === RC_UNKNOWN_SIGNER ? "unknown" : name === RC_PENDING_SIGNER ? "unlocated" : "unmatched"),
           match_types: [...(g.match_types || [])],
           ocr_names: [...(g.ocr_names || [])],
           candidates: [...(g.candidates || [])],
@@ -2564,26 +2579,28 @@
       const notes = String(target.match_note || "").split("；").filter(Boolean);
       String(g.match_note || "").split("；").filter(Boolean).forEach((n) => { if (!notes.includes(n)) notes.push(n); });
       target.match_note = notes.join("；");
-      if (name === "未识别签名") target.roster_status = "unknown";
+      if (name === RC_UNKNOWN_SIGNER) target.roster_status = "unknown";
+      else if (name === RC_PENDING_SIGNER) target.roster_status = "unlocated";
     });
-    const groups = Array.from(merged.values()).map((g) => {
+    const groups = Array.from(merged.values()).filter((g) => (g.findings || []).length > 0).map((g) => {
       const cases = new Set(g.findings.map((f) => f.case_id));
       const scores = g.findings
-        .filter((f) => !["unknown", "row_fallback", "bottom_fallback"].includes(String(f.signer_source || "")))
+        .filter((f) => !["unknown", "unlocated", "row_fallback", "bottom_fallback"].includes(String(f.signer_source || "")))
         .map((f) => Number(f.signer_score || 0));
       const confidence = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : Number(g.confidence || 0);
-      const isUnknown = g.signer === "未识别签名";
+      const isUnknown = g.signer === RC_UNKNOWN_SIGNER;
+      const isPending = isUnknown || g.signer === RC_PENDING_SIGNER;
       return {
         ...g,
         unknown: isUnknown,
-        roster_status: isUnknown ? "unknown" : g.roster_status,
-        match_types: isUnknown ? [] : g.match_types,
-        candidates: isUnknown ? [] : g.candidates,
-        ocr_names: isUnknown ? [] : g.ocr_names.filter((n) => n && n !== "未识别签名"),
+        roster_status: isUnknown ? "unknown" : g.signer === RC_PENDING_SIGNER ? "unlocated" : g.roster_status,
+        match_types: isPending ? [] : g.match_types,
+        candidates: isPending ? [] : g.candidates,
+        ocr_names: isPending ? [] : g.ocr_names.filter((n) => n && n !== RC_UNKNOWN_SIGNER && n !== RC_PENDING_SIGNER),
         finding_count: g.findings.length,
         case_count: cases.size,
         confidence: Math.round(confidence * 1000) / 1000,
-        sources: g.sources.filter((s) => s !== "unknown" || isUnknown),
+        sources: g.sources.filter((s) => s !== "unknown" || isPending),
       };
     });
     groups.sort((a, b) => {
@@ -2600,12 +2617,14 @@
       finding_count: groups.reduce((n, g) => n + g.finding_count, 0),
       group_count: groups.length,
       unknown_findings: groups.filter((g) => g.unknown).reduce((n, g) => n + g.finding_count, 0),
+      unlocated_findings: groups.filter((g) => g.roster_status === "unlocated").reduce((n, g) => n + g.finding_count, 0),
       unmatched_findings: groups.filter((g) => g.roster_status === "ambiguous" || g.roster_status === "unmatched").reduce((n, g) => n + g.finding_count, 0),
       roster_count: (state.rcNurses || []).length,
     };
   }
   function rcMatchBadge(g) {
     if (g.roster_status === "unknown") return badge("未识别签名", "badge-warn");
+    if (g.roster_status === "unlocated") return badge("待确认责任人", "badge-warn");
     if (g.roster_status === "matched") {
       const types = g.match_types || [];
       if (types.includes("fuzzy") && !types.includes("exact") && !types.includes("alias")) return badge("模糊匹配", "badge-warn");
@@ -2637,6 +2656,7 @@
     else if (status === "unmatched") noteParts.push(`OCR 识别为“${g.signer}”，名单中未找到对应护士，请对应到名单中的护士或新建护士`);
     else if (status === "ambiguous") noteParts.push(`OCR 识别为“${ocrNames[0] || g.signer}”，请从候选中确认对应护士`);
     else if (status === "unknown") noteParts.push("未识别到签名，请指定责任人");
+    else if (status === "unlocated") noteParts.push("证据无法定位到具体记录行，未自动判定责任人，请逐项确认责任人");
     const noteHtml = noteParts.length ? `<div class="rc-group-note muted xs">${esc(noteParts.join("；"))}</div>` : "";
     const confidenceBadge = g.confidence
       ? badge(`OCR ${Math.round(Number(g.confidence) * 100)}%`, Number(g.confidence) >= 0.75 ? "badge-ok" : "badge-warn")
@@ -2644,6 +2664,11 @@
     const findingsHtml = (g.findings || []).map((f) => {
       const evidence = String(f.evidence || "");
       const shortEvidence = evidence.length > 240 ? evidence.slice(0, 240) + "…" : evidence;
+      const findingAssign = needsAction
+        ? nurses.length
+          ? `<div class="rc-finding-assign"><span class="muted xs">本条责任人：</span><select class="select rc-finding-select" data-change="rc-assign-finding" data-idx="${idx}" data-fid="${f.id}" title="只把本条问题指定给该护士"><option value="">指定本条责任人…</option>${nurses.map((n) => `<option value="${n.id}">${esc(n.name)}</option>`).join("")}</select></div>`
+          : `<div class="rc-finding-assign muted xs">如需逐条指定责任人，请先在右上角“护士名单”中添加护士。</div>`
+        : "";
       return `<div class="rc-finding">
         <div class="rc-finding-head">
           ${badge(f.severity || "低", SEV_BADGE[f.severity] || "badge-muted")}
@@ -2651,6 +2676,7 @@
           <span class="rc-finding-title">${esc(f.title || "未命名问题")}</span>
         </div>
         <div class="rc-finding-meta muted xs">${esc(f.patient_name || "（未填姓名）")}${f.case_code ? `（${esc(f.case_code)}）` : ""} · ${esc(f.document_title || "—")} 第 ${Number(f.page_index) || 1} 页 · ${esc(f.doc_type_name || "—")}</div>
+        ${findingAssign}
         <div class="rc-finding-line"><span class="k">问题说明</span><span>${esc(f.reason || "—")}</span></div>
         <div class="rc-finding-line"><span class="k">整改建议</span><span>${esc(f.suggestion || "请核对 HIS 原始记录并按规范修改。")}</span></div>
         ${shortEvidence ? `<div class="rc-finding-line"><span class="k">原文依据</span><span class="rc-evidence">${esc(shortEvidence)}</span></div>` : ""}
@@ -2728,6 +2754,7 @@
           <div class="stat-card"><div class="stat-num">${Number(sum.group_count) || 0}</div><div class="stat-label">责任人</div></div>
           <div class="stat-card ${sum.unmatched_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unmatched_findings) || 0}</div><div class="stat-label">未匹配名单</div></div>
           <div class="stat-card ${sum.unknown_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unknown_findings) || 0}</div><div class="stat-label">未识别签名</div></div>
+          <div class="stat-card ${sum.unlocated_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unlocated_findings) || 0}</div><div class="stat-label">待确认责任人</div></div>
         </div>
         ${warnings.length ? `<div class="modal-warn" style="margin-bottom:10px;">${warnings.map((w) => esc(w)).join("<br>")}</div>` : ""}
         <div class="muted xs" style="margin-bottom:10px;">OCR 识别出的姓名已自动与护士名单比对：仅一字之差的唯一相近姓名会标为“模糊匹配”，多候选或未找到时请在分组卡片中对应到名单中的护士或新建护士；护士姓名可在右上角“护士名单”中维护。</div>
@@ -2790,7 +2817,7 @@
     const nurse = (state.rcNurses || []).find((n) => Number(n.id) === Number(nurseId));
     if (!group || !nurse) { toast("护士或分组不存在，请重新生成预览", "err"); return; }
     const allNurseNames = new Set((state.rcNurses || []).map((n) => n.name.replace(/\s+/g, "")));
-    const rawNames = (group.ocr_names || []).filter((n) => n && n !== "未识别签名" && n !== nurse.name && !allNurseNames.has(n.replace(/\s+/g, "")));
+    const rawNames = (group.ocr_names || []).filter((n) => n && n !== RC_UNKNOWN_SIGNER && n !== RC_PENDING_SIGNER && n !== nurse.name && !allNurseNames.has(n.replace(/\s+/g, "")));
     if (rawNames.length) {
       try {
         const res = await apiJson(`/api/nurses/${nurse.id}`, "PATCH", { add_aliases: rawNames });
@@ -2813,12 +2840,37 @@
     toast(rawNames.length ? `已对应到“${nurse.name}”，并记住该 OCR 写法` : `已对应到“${nurse.name}”`);
     renderRectification();
   }
+  async function rcAssignFindingToNurse(idx, findingId, nurseId) {
+    const preview = state.rcPreview;
+    const group = preview && Array.isArray(preview.groups) ? preview.groups[idx] : null;
+    const nurse = (state.rcNurses || []).find((n) => Number(n.id) === Number(nurseId));
+    if (!group || !nurse) { toast("护士或分组不存在，请重新生成预览", "err"); return; }
+    const findings = Array.isArray(group.findings) ? group.findings : [];
+    const pos = findings.findIndex((f) => Number(f.id) === Number(findingId));
+    if (pos < 0) { toast("问题不存在，请重新生成预览", "err"); return; }
+    const [finding] = findings.splice(pos, 1);
+    preview.groups.push({
+      signer: nurse.name,
+      unknown: false,
+      roster_status: "matched",
+      roster_id: nurse.id,
+      match_types: ["manual"],
+      ocr_names: [],
+      candidates: [],
+      match_note: `已将本条问题指定责任人为“${nurse.name}”`,
+      findings: [finding],
+      sources: [finding.signer_source || "unknown"],
+    });
+    rcNormalizePreview();
+    toast(`已把本条问题指定给“${nurse.name}”`);
+    renderRectification();
+  }
   function rcOpenNewNurseModal(idx) {
     const preview = state.rcPreview;
     const group = preview && Array.isArray(preview.groups) ? preview.groups[idx] : null;
     if (!group) { toast("分组不存在，请重新生成预览", "err"); return; }
-    const suggested = group.signer && group.signer !== "未识别签名" ? group.signer : "";
-    const ocrNames = (group.ocr_names || []).filter((n) => n && n !== "未识别签名");
+    const suggested = group.signer && group.signer !== RC_UNKNOWN_SIGNER && group.signer !== RC_PENDING_SIGNER ? group.signer : "";
+    const ocrNames = (group.ocr_names || []).filter((n) => n && n !== RC_UNKNOWN_SIGNER && n !== RC_PENDING_SIGNER);
     openModal({
       title: "新建护士并对应本组",
       body: `<div class="modal-note">将把该护士加入“护士名单”，并把本组 ${Number(group.finding_count) || (group.findings || []).length} 条问题对应到该护士${ocrNames.length ? `；若姓名与 OCR 识别结果不同，将自动记住 OCR 写法“${esc(ocrNames.join("、"))}”，下次自动匹配` : ""}。</div>
@@ -2987,12 +3039,15 @@
   function rcExportGroups(onlyIdx) {
     const preview = state.rcPreview;
     if (!preview || !Array.isArray(preview.groups) || !preview.groups.length) throw new Error("请先生成整改预览");
+    const blocked = preview.groups.filter((g) => g.roster_status === "unknown" || g.roster_status === "unlocated" || g.unknown || g.signer === RC_UNKNOWN_SIGNER || g.signer === RC_PENDING_SIGNER);
     const groups = preview.groups.map((g) => ({ name: g.signer, finding_ids: (g.findings || []).map((f) => f.id) }));
     if (onlyIdx !== undefined && onlyIdx !== null) {
-      const only = groups[onlyIdx];
-      if (!only) throw new Error("责任人分组不存在，请重新生成预览");
-      return [only];
+      const src = preview.groups[onlyIdx];
+      if (!src) throw new Error("责任人分组不存在，请重新生成预览");
+      if (blocked.includes(src)) throw new Error("该分组尚未确认责任人，请先指定责任人后再导出");
+      return [groups[onlyIdx]];
     }
+    if (blocked.length) throw new Error(`还有 ${blocked.length} 个分组尚未确认责任人（未识别签名/待确认责任人），请先指定责任人后再导出`);
     return groups;
   }
   async function rcExport(mode, onlyIdx) {
@@ -3209,6 +3264,9 @@
     } else if (el.dataset.change === "rc-assign-select") {
       const nid = parseInt(el.value, 10);
       if (nid) await rcAssignGroupToNurse(parseInt(el.dataset.idx, 10), nid);
+    } else if (el.dataset.change === "rc-assign-finding") {
+      const nid = parseInt(el.value, 10);
+      if (nid) await rcAssignFindingToNurse(parseInt(el.dataset.idx, 10), parseInt(el.dataset.fid, 10), nid);
     }
   });
 
