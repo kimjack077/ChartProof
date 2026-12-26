@@ -42,6 +42,7 @@
     docFindingFilter: "all",
     rcCases: [],
     rcCaseIds: [],
+    rcNurses: [],
     rcStatuses: { accepted: true, pending: false, dismissed: false },
     rcKeyword: "",
     rcPreview: null,
@@ -2521,8 +2522,11 @@
     const map = { accepted: "findings_accepted", pending: "findings_pending", dismissed: "findings_dismissed" };
     return (statuses || []).reduce((sum, key) => sum + Number(c[map[key]] || 0), 0);
   }
+  const RC_ROSTER_RANK = { matched: 0, ambiguous: 1, unmatched: 2, unknown: 3 };
   async function loadRectification() {
-    state.rcCases = (await api("/api/cases")).cases || [];
+    const [casesRes, nursesRes] = await Promise.all([api("/api/cases"), api("/api/nurses")]);
+    state.rcCases = casesRes.cases || [];
+    state.rcNurses = nursesRes.nurses || [];
     const existing = new Set(state.rcCases.map((c) => Number(c.id)));
     state.rcCaseIds = (state.rcCaseIds || []).map((x) => Number(x)).filter((id) => existing.has(id));
   }
@@ -2534,12 +2538,33 @@
       const name = String(g.signer || "").trim() || "未识别签名";
       const key = name.replace(/\s+/g, "");
       if (!merged.has(key)) {
-        merged.set(key, { ...g, signer: name, unknown: name === "未识别签名", findings: [], sources: [] });
+        merged.set(key, {
+          ...g,
+          signer: name,
+          unknown: name === "未识别签名",
+          roster_status: g.roster_status || (name === "未识别签名" ? "unknown" : "unmatched"),
+          match_types: [...(g.match_types || [])],
+          ocr_names: [...(g.ocr_names || [])],
+          candidates: [...(g.candidates || [])],
+          match_note: g.match_note || "",
+          findings: [],
+          sources: [],
+        });
       }
       const target = merged.get(key);
       target.findings.push(...(g.findings || []));
-      const sourceSet = new Set([...(target.sources || []), ...(g.sources || [])]);
-      target.sources = Array.from(sourceSet);
+      target.sources = Array.from(new Set([...(target.sources || []), ...(g.sources || [])]));
+      target.ocr_names = Array.from(new Set([...(target.ocr_names || []), ...(g.ocr_names || [])]));
+      target.match_types = Array.from(new Set([...(target.match_types || []), ...(g.match_types || [])]));
+      if (target.roster_id == null && g.roster_id != null) target.roster_id = g.roster_id;
+      if ((RC_ROSTER_RANK[g.roster_status] ?? 9) < (RC_ROSTER_RANK[target.roster_status] ?? 9)) {
+        target.roster_status = g.roster_status;
+      }
+      if (!target.candidates.length && (g.candidates || []).length) target.candidates = [...g.candidates];
+      const notes = String(target.match_note || "").split("；").filter(Boolean);
+      String(g.match_note || "").split("；").filter(Boolean).forEach((n) => { if (!notes.includes(n)) notes.push(n); });
+      target.match_note = notes.join("；");
+      if (name === "未识别签名") target.roster_status = "unknown";
     });
     const groups = Array.from(merged.values()).map((g) => {
       const cases = new Set(g.findings.map((f) => f.case_id));
@@ -2547,10 +2572,24 @@
         .filter((f) => !["unknown", "row_fallback", "bottom_fallback"].includes(String(f.signer_source || "")))
         .map((f) => Number(f.signer_score || 0));
       const confidence = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : Number(g.confidence || 0);
-      return { ...g, unknown: g.signer === "未识别签名", finding_count: g.findings.length, case_count: cases.size, confidence: Math.round(confidence * 1000) / 1000, sources: g.sources.filter((s) => s !== "unknown" || g.signer === "未识别签名") };
+      const isUnknown = g.signer === "未识别签名";
+      return {
+        ...g,
+        unknown: isUnknown,
+        roster_status: isUnknown ? "unknown" : g.roster_status,
+        match_types: isUnknown ? [] : g.match_types,
+        candidates: isUnknown ? [] : g.candidates,
+        ocr_names: isUnknown ? [] : g.ocr_names.filter((n) => n && n !== "未识别签名"),
+        finding_count: g.findings.length,
+        case_count: cases.size,
+        confidence: Math.round(confidence * 1000) / 1000,
+        sources: g.sources.filter((s) => s !== "unknown" || isUnknown),
+      };
     });
     groups.sort((a, b) => {
-      if (a.unknown !== b.unknown) return a.unknown ? 1 : -1;
+      const ra = RC_ROSTER_RANK[a.roster_status] ?? 9;
+      const rb = RC_ROSTER_RANK[b.roster_status] ?? 9;
+      if (ra !== rb) return ra - rb;
       if (b.finding_count !== a.finding_count) return b.finding_count - a.finding_count;
       return a.signer.localeCompare(b.signer, "zh-CN");
     });
@@ -2561,16 +2600,44 @@
       finding_count: groups.reduce((n, g) => n + g.finding_count, 0),
       group_count: groups.length,
       unknown_findings: groups.filter((g) => g.unknown).reduce((n, g) => n + g.finding_count, 0),
+      unmatched_findings: groups.filter((g) => g.roster_status === "ambiguous" || g.roster_status === "unmatched").reduce((n, g) => n + g.finding_count, 0),
+      roster_count: (state.rcNurses || []).length,
     };
   }
-  function rcGroupHtml(g, idx, groups) {
-    const others = groups.filter((o, i) => i !== idx && o.signer !== g.signer);
-    const mergeOptions = others.length
-      ? `<select class="select rc-merge-select" data-change="rc-merge" data-idx="${idx}" title="把本组问题合并到其他责任人">
-          <option value="">合并到其他责任人…</option>
-          ${others.map((o) => `<option value="${esc(o.signer)}">${esc(o.signer)}（${o.finding_count} 条）</option>`).join("")}
+  function rcMatchBadge(g) {
+    if (g.roster_status === "unknown") return badge("未识别签名", "badge-warn");
+    if (g.roster_status === "matched") {
+      const types = g.match_types || [];
+      if (types.includes("fuzzy") && !types.includes("exact") && !types.includes("alias")) return badge("模糊匹配", "badge-warn");
+      if (types.includes("manual") && !types.includes("exact") && !types.includes("alias") && !types.includes("fuzzy")) return badge("已指定护士", "badge-ok");
+      return badge("名单匹配", "badge-ok");
+    }
+    if (g.roster_status === "ambiguous") return badge("需确认对应护士", "badge-warn");
+    return badge("名单中未找到", "badge-warn");
+  }
+  function rcGroupHtml(g, idx) {
+    const nurses = state.rcNurses || [];
+    const status = g.roster_status || (g.unknown ? "unknown" : "unmatched");
+    const needsAction = status !== "matched";
+    const candidates = Array.isArray(g.candidates) ? g.candidates : [];
+    const candidateBtns = candidates.length
+      ? `<div class="rc-candidates"><span class="muted xs">${status === "ambiguous" ? "可能是：" : "对应到："}</span>${candidates.map((c) => `<button class="btn btn-xs rc-candidate-btn" data-action="rc-assign-nurse" data-idx="${idx}" data-nurse-id="${c.id}" title="对应到名单中的${esc(c.name)}，并记住该 OCR 写法">${esc(c.name)}</button>`).join("")}</div>`
+      : "";
+    const selectOptions = nurses.length
+      ? `<select class="select rc-merge-select" data-change="rc-assign-select" data-idx="${idx}" title="${needsAction ? "把本组问题对应到名单中的护士" : "调整本组责任人（会记住该 OCR 写法）"}">
+          <option value="">${needsAction ? "对应到名单护士…" : "调整责任人…"}</option>
+          ${nurses.map((n) => `<option value="${n.id}" ${Number(g.roster_id) === Number(n.id) ? "disabled" : ""}>${esc(n.name)}${Number(g.roster_id) === Number(n.id) ? "（当前）" : ""}</option>`).join("")}
         </select>`
       : "";
+    const newBtn = needsAction ? `<button class="btn btn-sm" data-action="rc-new-nurse" data-idx="${idx}" title="把本组责任人新建到护士名单">＋ 新建护士</button>` : "";
+    const ocrNames = (g.ocr_names || []).filter((n) => n && n !== g.signer);
+    const noteParts = [];
+    if (g.match_note) noteParts.push(g.match_note);
+    else if (status === "matched" && ocrNames.length) noteParts.push(`OCR 识别为“${ocrNames.join("、")}”，已对应到名单“${g.signer}”`);
+    else if (status === "unmatched") noteParts.push(`OCR 识别为“${g.signer}”，名单中未找到对应护士，请对应到名单中的护士或新建护士`);
+    else if (status === "ambiguous") noteParts.push(`OCR 识别为“${ocrNames[0] || g.signer}”，请从候选中确认对应护士`);
+    else if (status === "unknown") noteParts.push("未识别到签名，请指定责任人");
+    const noteHtml = noteParts.length ? `<div class="rc-group-note muted xs">${esc(noteParts.join("；"))}</div>` : "";
     const confidenceBadge = g.confidence
       ? badge(`OCR ${Math.round(Number(g.confidence) * 100)}%`, Number(g.confidence) >= 0.75 ? "badge-ok" : "badge-warn")
       : "";
@@ -2589,18 +2656,22 @@
         ${shortEvidence ? `<div class="rc-finding-line"><span class="k">原文依据</span><span class="rc-evidence">${esc(shortEvidence)}</span></div>` : ""}
       </div>`;
     }).join("");
-    return `<div class="rc-group ${g.unknown ? "unknown" : ""}">
+    return `<div class="rc-group ${status === "unknown" ? "unknown" : ""} ${needsAction ? "rc-needs-action" : ""}">
       <div class="rc-group-head">
-        <div class="rc-group-name">
-          <span class="muted xs">责任人</span>
-          <input class="input rc-name-input" data-change="rc-rename" data-idx="${idx}" value="${esc(g.signer)}" aria-label="责任人姓名" title="可直接修改为正确姓名；改为已有姓名会自动合并">
-          ${badge(`${g.finding_count} 条问题 · ${g.case_count} 例`, "badge-info")}
-          ${g.unknown ? badge("未识别签名", "badge-warn") : ""}
-          ${confidenceBadge}
-          <span class="muted xs">来源：${(g.sources || []).map((s) => esc(RC_SOURCE_LABELS[s] || s)).join("、")}</span>
+        <div class="rc-group-main">
+          <div class="rc-group-name">
+            <span class="rc-group-signer">${esc(g.signer)}</span>
+            ${rcMatchBadge(g)}
+            ${badge(`${g.finding_count} 条问题 · ${g.case_count} 例`, "badge-info")}
+            ${confidenceBadge}
+            <span class="muted xs">来源：${(g.sources || []).map((s) => esc(RC_SOURCE_LABELS[s] || s)).join("、")}</span>
+          </div>
+          ${noteHtml}
+          ${candidateBtns}
         </div>
-        <div class="row" style="gap:6px;">
-          ${mergeOptions}
+        <div class="rc-group-actions">
+          ${selectOptions}
+          ${newBtn}
           <button class="btn btn-sm btn-primary" data-action="rc-export-one" data-idx="${idx}" title="导出该责任人的整改通知单 PDF（只包含该责任人）">导出 / 打印 PDF</button>
         </div>
       </div>
@@ -2608,6 +2679,9 @@
     </div>`;
   }
   function renderRectification() {
+    const prevList = mainEl.querySelector(".rc-case-list");
+    const prevListScroll = prevList ? prevList.scrollTop : 0;
+    const prevWindowScroll = window.scrollY || document.documentElement.scrollTop || 0;
     const statuses = rcSelectedStatuses();
     const kw = (state.rcKeyword || "").trim().toLowerCase();
     const selected = new Set((state.rcCaseIds || []).map((x) => Number(x)));
@@ -2652,18 +2726,22 @@
           <div class="stat-card primary"><div class="stat-num">${Number(sum.case_count) || 0}</div><div class="stat-label">涉及病例</div></div>
           <div class="stat-card"><div class="stat-num">${Number(sum.finding_count) || 0}</div><div class="stat-label">纳入问题</div></div>
           <div class="stat-card"><div class="stat-num">${Number(sum.group_count) || 0}</div><div class="stat-label">责任人</div></div>
+          <div class="stat-card ${sum.unmatched_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unmatched_findings) || 0}</div><div class="stat-label">未匹配名单</div></div>
           <div class="stat-card ${sum.unknown_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unknown_findings) || 0}</div><div class="stat-label">未识别签名</div></div>
         </div>
         ${warnings.length ? `<div class="modal-warn" style="margin-bottom:10px;">${warnings.map((w) => esc(w)).join("<br>")}</div>` : ""}
-        <div class="muted xs" style="margin-bottom:10px;">OCR 识别的手写签名可能有个别错字：可直接修改责任人姓名（改成已有姓名会自动合并），也可以用“合并到其他责任人”。修改后再导出即可。</div>
-        ${groups.length ? `<div class="rc-groups">${groups.map((g, idx) => rcGroupHtml(g, idx, groups)).join("")}</div>` : `<div class="empty-hint">所选病例在当前问题范围内没有可导出的问题。</div>`}
+        <div class="muted xs" style="margin-bottom:10px;">OCR 识别出的姓名已自动与护士名单比对：仅一字之差的唯一相近姓名会标为“模糊匹配”，多候选或未找到时请在分组卡片中对应到名单中的护士或新建护士；护士姓名可在右上角“护士名单”中维护。</div>
+        ${groups.length ? `<div class="rc-groups">${groups.map((g, idx) => rcGroupHtml(g, idx)).join("")}</div>` : `<div class="empty-hint">所选病例在当前问题范围内没有可导出的问题。</div>`}
       </div>`;
     }
     mainEl.innerHTML = `
       <div class="page-head">
         <div>
           <h1 class="page-title">整改文档</h1>
-          <div class="page-sub">选择病例与问题范围后，系统按文书签名人（表格行签名列与底部签名）自动分组，为每位责任人单独生成整改通知单 PDF，每份只包含一位责任人，可直接打印分发给护士对照 HIS 修改。</div>
+          <div class="page-sub">选择病例与问题范围后，系统按文书签名人（表格行签名列与底部签名）OCR 识别，并与“护士名单”比对后按责任人分组，为每位责任人单独生成整改通知单 PDF，每份只包含一位责任人，可直接打印分发。</div>
+        </div>
+        <div class="row">
+          <button class="btn btn-sm" data-action="rc-open-roster" title="维护护士名单：OCR 识别结果会自动与名单比对">护士名单（${(state.rcNurses || []).length}）</button>
         </div>
       </div>
       <div class="card" style="margin-bottom:12px;">
@@ -2677,21 +2755,24 @@
           <input class="input inline-input" id="rcSearch" data-change="rc-search" style="width:240px;" placeholder="搜索姓名 / 住院号 / 病例编号 / 床号" value="${esc(state.rcKeyword || "")}">
           <button class="btn btn-sm" data-action="rc-case-all">全选有可导出问题的病例</button>
           <button class="btn btn-sm" data-action="rc-case-none">清空选择</button>
-          <span class="muted xs">已选 <b>${selected.size}</b> 个病例</span>
+          <span class="muted xs">已选 <b id="rcSelectedCount">${selected.size}</b> 个病例</span>
           <span class="spacer"></span>
-          <button class="btn btn-primary" data-action="rc-preview" ${selected.size ? "" : "disabled"}>生成按责任人分组预览</button>
+          <button class="btn btn-primary" id="rcPreviewBtn" data-action="rc-preview" ${selected.size ? "" : "disabled"}>生成按责任人分组预览</button>
         </div>
         <div class="rc-case-list">
           ${cases.length ? caseRows : `<div class="empty-hint">${kw ? "没有匹配的病例，请调整搜索关键词。" : "还没有病例，请先在工作台上传并审核病历。"}</div>`}
         </div>
       </div>
       ${previewHtml}`;
+    const listEl = mainEl.querySelector(".rc-case-list");
+    if (listEl) listEl.scrollTop = prevListScroll;
+    window.scrollTo(0, prevWindowScroll);
   }
   async function rcGeneratePreview() {
     if (!(state.rcCaseIds || []).length) { toast("请先选择至少一个病例", "err"); return; }
     const statuses = rcSelectedStatuses();
     if (!statuses.length) { toast("请至少勾选一种问题范围", "err"); return; }
-    showBusy("正在识别签名并按责任人分组，首次识别需 OCR 可能耗时较长，请稍候…");
+    showBusy("正在识别签名并与护士名单比对，首次识别需 OCR 可能耗时较长，请稍候…");
     try {
       state.rcPreview = await apiJson("/api/rectification/preview", "POST", { case_ids: state.rcCaseIds, statuses });
     } finally {
@@ -2703,24 +2784,205 @@
     const card = document.getElementById("rcResultCard");
     if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
   }
-  function rcHandleRename(idx, rawValue) {
+  async function rcAssignGroupToNurse(idx, nurseId) {
     const preview = state.rcPreview;
-    if (!preview || !Array.isArray(preview.groups) || !preview.groups[idx]) return;
-    const name = String(rawValue || "").trim() || "未识别签名";
-    if (name === preview.groups[idx].signer) return;
-    preview.groups[idx].signer = name;
+    const group = preview && Array.isArray(preview.groups) ? preview.groups[idx] : null;
+    const nurse = (state.rcNurses || []).find((n) => Number(n.id) === Number(nurseId));
+    if (!group || !nurse) { toast("护士或分组不存在，请重新生成预览", "err"); return; }
+    const allNurseNames = new Set((state.rcNurses || []).map((n) => n.name.replace(/\s+/g, "")));
+    const rawNames = (group.ocr_names || []).filter((n) => n && n !== "未识别签名" && n !== nurse.name && !allNurseNames.has(n.replace(/\s+/g, "")));
+    if (rawNames.length) {
+      try {
+        const res = await apiJson(`/api/nurses/${nurse.id}`, "PATCH", { add_aliases: rawNames });
+        if (res.nurses) state.rcNurses = res.nurses;
+      } catch (err) {
+        toast(err.message, "err");
+        return;
+      }
+    }
+    group.signer = nurse.name;
+    group.unknown = false;
+    group.roster_id = nurse.id;
+    group.roster_status = "matched";
+    group.match_types = Array.from(new Set([...(group.match_types || []), "manual"]));
+    group.candidates = [];
+    group.match_note = rawNames.length
+      ? `OCR 识别为“${rawNames.join("、")}”，已由护士长对应到名单“${nurse.name}”，下次识别将自动匹配`
+      : `已指定责任人为“${nurse.name}”`;
     rcNormalizePreview();
+    toast(rawNames.length ? `已对应到“${nurse.name}”，并记住该 OCR 写法` : `已对应到“${nurse.name}”`);
     renderRectification();
   }
-  function rcHandleMerge(idx, targetName) {
+  function rcOpenNewNurseModal(idx) {
     const preview = state.rcPreview;
-    if (!preview || !Array.isArray(preview.groups) || !preview.groups[idx]) return;
-    const target = String(targetName || "").trim();
-    if (!target || target === preview.groups[idx].signer) return;
-    preview.groups[idx].signer = target;
-    rcNormalizePreview();
-    toast(`已合并到“${target}”`);
-    renderRectification();
+    const group = preview && Array.isArray(preview.groups) ? preview.groups[idx] : null;
+    if (!group) { toast("分组不存在，请重新生成预览", "err"); return; }
+    const suggested = group.signer && group.signer !== "未识别签名" ? group.signer : "";
+    const ocrNames = (group.ocr_names || []).filter((n) => n && n !== "未识别签名");
+    openModal({
+      title: "新建护士并对应本组",
+      body: `<div class="modal-note">将把该护士加入“护士名单”，并把本组 ${Number(group.finding_count) || (group.findings || []).length} 条问题对应到该护士${ocrNames.length ? `；若姓名与 OCR 识别结果不同，将自动记住 OCR 写法“${esc(ocrNames.join("、"))}”，下次自动匹配` : ""}。</div>
+        <div class="field"><label>护士姓名</label><input class="input" id="rcNewNurseName" value="${esc(suggested)}" placeholder="请输入正确姓名，如：宋铜铜" maxlength="20"></div>`,
+      footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="rcNewNurseSubmit">确定新建</button>`,
+      onMount: (mask) => {
+        const input = mask.querySelector("#rcNewNurseName");
+        if (input) { input.focus(); input.select(); }
+        mask.querySelector("#rcNewNurseSubmit").addEventListener("click", async () => {
+          const name = String((input && input.value) || "").trim();
+          if (!name) { toast("请输入护士姓名", "err"); return; }
+          const aliases = ocrNames.filter((n) => n !== name);
+          try {
+            const res = await apiJson("/api/nurses", "POST", { name, aliases });
+            state.rcNurses = res.nurses || [];
+            const created = res.nurse || { id: 0, name };
+            closeModal();
+            const current = state.rcPreview && Array.isArray(state.rcPreview.groups) ? state.rcPreview.groups[idx] : null;
+            if (current) {
+              current.signer = created.name;
+              current.unknown = false;
+              current.roster_id = created.id;
+              current.roster_status = "matched";
+              current.match_types = Array.from(new Set([...(current.match_types || []), "manual"]));
+              current.candidates = [];
+              current.match_note = aliases.length ? `OCR 识别为“${aliases.join("、")}”，已新建护士“${created.name}”并对应本组` : `已新建护士“${created.name}”并对应本组`;
+              rcNormalizePreview();
+              renderRectification();
+            }
+            toast(`已新建护士“${created.name}”并对应本组`);
+          } catch (err) { toast(err.message, "err"); }
+        });
+      },
+    });
+  }
+  function rcOnNursesAdded(created) {
+    const preview = state.rcPreview;
+    if (!preview || !Array.isArray(preview.groups) || !created || !created.length) return;
+    const byName = new Map(created.map((n) => [String(n.name || "").replace(/\s+/g, ""), n]));
+    let changed = false;
+    preview.groups.forEach((g) => {
+      if (g.roster_status === "matched") return;
+      const nurse = byName.get(String(g.signer || "").replace(/\s+/g, ""));
+      if (!nurse) return;
+      g.signer = nurse.name;
+      g.unknown = false;
+      g.roster_id = nurse.id;
+      g.roster_status = "matched";
+      g.match_types = Array.from(new Set([...(g.match_types || []), "exact"]));
+      g.candidates = [];
+      g.match_note = "";
+      changed = true;
+    });
+    if (changed) {
+      rcNormalizePreview();
+      renderRectification();
+    }
+  }
+  function rcOnNurseRemoved(nurseId) {
+    const preview = state.rcPreview;
+    if (!preview || !Array.isArray(preview.groups)) return;
+    let changed = false;
+    preview.groups.forEach((g) => {
+      if (Number(g.roster_id) === Number(nurseId)) {
+        g.roster_id = null;
+        g.roster_status = "unmatched";
+        g.match_types = [];
+        g.candidates = [];
+        g.match_note = "对应护士已从名单中移除，请重新指定或新建护士";
+        changed = true;
+      }
+    });
+    if (changed) {
+      rcNormalizePreview();
+      renderRectification();
+    }
+  }
+  async function rcRenameNurse(nurseId, rawName) {
+    const name = String(rawName || "").trim();
+    const nurse = (state.rcNurses || []).find((n) => Number(n.id) === Number(nurseId));
+    if (!nurse || !name || name === nurse.name) { openRosterModal(); return; }
+    try {
+      const res = await apiJson(`/api/nurses/${nurseId}`, "PATCH", { name });
+      state.rcNurses = res.nurses || [];
+      const renamed = res.nurse || { ...nurse, name };
+      const preview = state.rcPreview;
+      if (preview && Array.isArray(preview.groups)) {
+        let changed = false;
+        preview.groups.forEach((g) => {
+          if (Number(g.roster_id) === Number(nurseId)) {
+            g.signer = renamed.name;
+            g.unknown = false;
+            changed = true;
+          }
+        });
+        if (changed) { rcNormalizePreview(); renderRectification(); }
+      }
+      toast(`已将护士姓名改为“${renamed.name}”`);
+    } catch (err) {
+      toast(err.message, "err");
+    }
+    openRosterModal();
+  }
+  function openRosterModal() {
+    const nurses = state.rcNurses || [];
+    const rows = nurses.length
+      ? nurses.map((n) => `<div class="rc-roster-row" data-nurse-id="${n.id}">
+          <input class="input rc-roster-input" data-change="rc-nurse-rename" data-id="${n.id}" value="${esc(n.name)}" maxlength="20" aria-label="护士姓名">
+          <span class="muted xs rc-roster-aliases">${(n.aliases || []).length ? `已记录 OCR 写法：${n.aliases.map((a) => esc(a)).join("、")}` : "暂无 OCR 别名"}</span>
+          <button class="btn btn-xs btn-danger" data-action="rc-nurse-delete" data-id="${n.id}" data-name="${esc(n.name)}">移除</button>
+        </div>`).join("")
+      : `<div class="empty-hint">名单为空。请添加护士姓名（可一次粘贴多个，用空格、逗号或换行分隔）。</div>`;
+    openModal({
+      title: "护士名单",
+      wide: true,
+      body: `<div class="modal-note">OCR 识别签名后会按名单自动匹配：姓名一致或记录过的 OCR 写法直接匹配；仅一字之差的唯一相近姓名会标为“模糊匹配”；多个相近或找不到时在分组中由你确认对应护士或新建护士。修改姓名后旧姓名会自动保留为别名。</div>
+        <div class="row" style="margin-bottom:10px; align-items:flex-start;">
+          <textarea class="textarea" id="rosterNewNames" rows="2" style="flex:1; min-width:220px;" placeholder="添加护士：输入姓名，可一次输入多个（空格、逗号或换行分隔）"></textarea>
+          <button class="btn btn-primary" id="rosterAddBtn">添加到名单</button>
+        </div>
+        <div class="rc-roster-list">${rows}</div>`,
+      footer: `<button class="btn btn-primary" data-action="close-modal">完成</button>`,
+      onMount: (mask) => {
+        const addBtn = mask.querySelector("#rosterAddBtn");
+        const input = mask.querySelector("#rosterNewNames");
+        const addAction = async () => {
+          const raw = String((input && input.value) || "").trim();
+          if (!raw) { toast("请输入护士姓名", "err"); return; }
+          try {
+            const res = await apiJson("/api/nurses", "POST", { names: raw });
+            state.rcNurses = res.nurses || [];
+            const created = res.created || [];
+            const skipped = res.skipped || [];
+            rcOnNursesAdded(created);
+            const msg = [];
+            if (created.length) msg.push(`已添加 ${created.length} 位护士`);
+            if (skipped.length) msg.push(`已存在或重复已跳过：${skipped.join("、")}`);
+            toast(msg.join("；") || "没有新增护士");
+            openRosterModal();
+          } catch (err) { toast(err.message, "err"); }
+        };
+        if (addBtn) addBtn.addEventListener("click", addAction);
+        if (input) input.addEventListener("keydown", (e) => { if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); addAction(); } });
+        mask.querySelectorAll('[data-change="rc-nurse-rename"]').forEach((el) => {
+          el.addEventListener("change", () => rcRenameNurse(parseInt(el.dataset.id, 10), el.value));
+        });
+        mask.querySelectorAll('[data-action="rc-nurse-delete"]').forEach((el) => {
+          el.addEventListener("click", async () => {
+            const nid = parseInt(el.dataset.id, 10);
+            const name = el.dataset.name || "";
+            const ok = await confirmDialog("移除护士", `确定把“${esc(name)}”从护士名单中移除吗？本页已分组的问题会变为“名单中未找到”，可重新指定；已导出的 PDF 不受影响。`, "移除", true);
+            if (ok) {
+              try {
+                const res = await api(`/api/nurses/${nid}`, { method: "DELETE" });
+                state.rcNurses = res.nurses || [];
+                rcOnNurseRemoved(nid);
+                toast(`已移除护士“${name}”`);
+              } catch (err) { toast(err.message, "err"); }
+            }
+            openRosterModal();
+          });
+        });
+      },
+    });
   }
   function rcExportGroups(onlyIdx) {
     const preview = state.rcPreview;
@@ -2786,6 +3048,9 @@
         state.rcPreview = null;
         renderRectification();
       } else if (action === "rc-preview") await rcGeneratePreview();
+      else if (action === "rc-open-roster") openRosterModal();
+      else if (action === "rc-assign-nurse") await rcAssignGroupToNurse(parseInt(el.dataset.idx, 10), parseInt(el.dataset.nurseId, 10));
+      else if (action === "rc-new-nurse") rcOpenNewNurseModal(parseInt(el.dataset.idx, 10));
       else if (action === "rc-export-all") await rcExport("zip");
       else if (action === "rc-export-combined") await rcExport("combined");
       else if (action === "rc-export-one") await rcExport("pdf", parseInt(el.dataset.idx, 10));
@@ -2916,8 +3181,18 @@
         const set = new Set((state.rcCaseIds || []).map((x) => Number(x)));
         if (el.checked) set.add(cid); else set.delete(cid);
         state.rcCaseIds = Array.from(set);
-        state.rcPreview = null;
-        renderRectification();
+        // 只更新局部状态，不重绘整个病例列表，避免滚动条跳回顶部
+        const row = el.closest(".rc-case-row");
+        if (row) row.classList.toggle("active", !!el.checked);
+        const countEl = document.getElementById("rcSelectedCount");
+        if (countEl) countEl.textContent = String(state.rcCaseIds.length);
+        const previewBtn = document.getElementById("rcPreviewBtn");
+        if (previewBtn) previewBtn.disabled = state.rcCaseIds.length === 0;
+        if (state.rcPreview) {
+          state.rcPreview = null;
+          const card = document.getElementById("rcResultCard");
+          if (card) card.remove();
+        }
       }
     } else if (el.dataset.change === "rc-status") {
       const st = el.dataset.status;
@@ -2929,10 +3204,11 @@
     } else if (el.dataset.change === "rc-search") {
       state.rcKeyword = String(el.value || "").trim();
       renderRectification();
-    } else if (el.dataset.change === "rc-rename") {
-      rcHandleRename(parseInt(el.dataset.idx, 10), el.value);
-    } else if (el.dataset.change === "rc-merge") {
-      rcHandleMerge(parseInt(el.dataset.idx, 10), el.value);
+      const listEl = mainEl.querySelector(".rc-case-list");
+      if (listEl) listEl.scrollTop = 0;
+    } else if (el.dataset.change === "rc-assign-select") {
+      const nid = parseInt(el.value, 10);
+      if (nid) await rcAssignGroupToNurse(parseInt(el.dataset.idx, 10), nid);
     }
   });
 

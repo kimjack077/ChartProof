@@ -1014,6 +1014,13 @@ class V8Store:
                     started_at TEXT,
                     finished_at TEXT
                 );
+                CREATE TABLE IF NOT EXISTS nurse (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    name TEXT NOT NULL UNIQUE,
+                    aliases_json TEXT DEFAULT '[]',
+                    created_at TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                );
                 CREATE INDEX IF NOT EXISTS idx_doc_case ON document(case_id);
                 CREATE INDEX IF NOT EXISTS idx_page_doc ON document_page(document_id, page_index);
                 CREATE INDEX IF NOT EXISTS idx_finding_case ON finding(case_id);
@@ -1640,6 +1647,176 @@ class V8Store:
 
     def delete_finding(self, finding_id: int) -> None:
         self._exec("DELETE FROM finding WHERE id = ?", (finding_id,))
+
+    # ---- 护士名单（整改文档签名 OCR 结果比对）
+    @staticmethod
+    def _norm_nurse_key(value: Any) -> str:
+        return re.sub(r"\s+", "", str(value or ""))
+
+    @classmethod
+    def _clean_alias_list(cls, aliases: Any, *, exclude: list[str] | None = None) -> list[str]:
+        if isinstance(aliases, str):
+            aliases = [aliases]
+        exclude_keys = {cls._norm_nurse_key(x) for x in (exclude or []) if cls._norm_nurse_key(x)}
+        out: list[str] = []
+        seen: set[str] = set()
+        for raw in aliases or []:
+            text = str(raw or "").strip()
+            key = cls._norm_nurse_key(text)
+            if not key or len(text) > 20 or key in exclude_keys or key in seen:
+                continue
+            seen.add(key)
+            out.append(text)
+        return out
+
+    @classmethod
+    def _decode_nurse(cls, row: dict[str, Any]) -> dict[str, Any]:
+        try:
+            aliases = json.loads(row.get("aliases_json") or "[]")
+        except (ValueError, TypeError):
+            aliases = []
+        out = dict(row)
+        out["id"] = int(out.get("id") or 0)
+        out["name"] = str(out.get("name") or "")
+        out["aliases"] = cls._clean_alias_list(aliases, exclude=[out["name"]])
+        out.pop("aliases_json", None)
+        return out
+
+    def list_nurses(self) -> list[dict[str, Any]]:
+        return [self._decode_nurse(row) for row in self._rows("SELECT * FROM nurse ORDER BY id")]
+
+    def get_nurse(self, nurse_id: int) -> dict[str, Any] | None:
+        row = self._one("SELECT * FROM nurse WHERE id = ?", (int(nurse_id),))
+        return self._decode_nurse(row) if row else None
+
+    def _strip_alias_from_others(self, alias_keys: set[str], keep_id: int | None) -> None:
+        if not alias_keys:
+            return
+        for nurse in self.list_nurses():
+            if keep_id is not None and nurse["id"] == int(keep_id):
+                continue
+            kept = [a for a in nurse["aliases"] if self._norm_nurse_key(a) not in alias_keys]
+            if len(kept) != len(nurse["aliases"]):
+                self.conn.execute(
+                    "UPDATE nurse SET aliases_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(kept, ensure_ascii=False), now_iso(), nurse["id"]),
+                )
+
+    def create_nurse(self, name: str, aliases: list[str] | None = None) -> dict[str, Any]:
+        display = str(name or "").strip()
+        key = self._norm_nurse_key(display)
+        if not key:
+            raise ValueError("护士姓名不能为空")
+        if len(display) > 20:
+            raise ValueError("护士姓名过长（最多 20 个字符）")
+        for existing in self.list_nurses():
+            if self._norm_nurse_key(existing["name"]) == key:
+                raise ValueError(f"护士“{existing['name']}”已在名单中")
+        alias_list = self._clean_alias_list(aliases or [], exclude=[display])
+        now = now_iso()
+        with self._lock:
+            # 一个 OCR 写法只对应一位护士：新护士确认该写法后，从其他护士别名中移除
+            self._strip_alias_from_others({self._norm_nurse_key(a) for a in alias_list}, keep_id=None)
+            cur = self.conn.execute(
+                "INSERT INTO nurse (name, aliases_json, created_at, updated_at) VALUES (?,?,?,?)",
+                (display, json.dumps(alias_list, ensure_ascii=False), now, now),
+            )
+            self.conn.commit()
+            nurse_id = int(cur.lastrowid)
+        return self.get_nurse(nurse_id) or {}
+
+    def add_nurses(self, names: list[str] | str) -> tuple[list[dict[str, Any]], list[str]]:
+        """批量添加护士：返回 (新增护士列表, 已存在/重复跳过姓名列表)。"""
+        if isinstance(names, str):
+            names = re.split(r"[\s,，、;；]+", names)
+        cleaned: list[str] = []
+        seen: set[str] = set()
+        for raw in names or []:
+            display = str(raw or "").strip()
+            key = self._norm_nurse_key(display)
+            if not key:
+                continue
+            if len(display) > 20:
+                raise ValueError(f"护士姓名过长：{display[:20]}…")
+            if key in seen:
+                continue
+            seen.add(key)
+            cleaned.append(display)
+        if not cleaned:
+            raise ValueError("请输入护士姓名")
+        created: list[dict[str, Any]] = []
+        skipped: list[str] = []
+        for display in cleaned:
+            key = self._norm_nurse_key(display)
+            existing = next((n for n in self.list_nurses() if self._norm_nurse_key(n["name"]) == key), None)
+            if existing is None:
+                existing = next((n for n in self.list_nurses() if any(self._norm_nurse_key(a) == key for a in n["aliases"])), None)
+            if existing is not None:
+                skipped.append(display)
+                continue
+            created.append(self.create_nurse(display))
+        return created, skipped
+
+    def update_nurse(
+        self,
+        nurse_id: int,
+        *,
+        name: str | None = None,
+        aliases: list[str] | None = None,
+        add_aliases: list[str] | None = None,
+        remove_aliases: list[str] | None = None,
+    ) -> dict[str, Any]:
+        nurse = self.get_nurse(nurse_id)
+        if nurse is None:
+            raise KeyError("护士不存在")
+        old_name = nurse["name"]
+        new_name = old_name
+        if name is not None:
+            display = str(name).strip()
+            key = self._norm_nurse_key(display)
+            if not key:
+                raise ValueError("护士姓名不能为空")
+            if len(display) > 20:
+                raise ValueError("护士姓名过长（最多 20 个字符）")
+            if key != self._norm_nurse_key(old_name):
+                for other in self.list_nurses():
+                    if other["id"] != int(nurse_id) and self._norm_nurse_key(other["name"]) == key:
+                        raise ValueError(f"护士“{other['name']}”已在名单中")
+                new_name = display
+        alias_list = list(nurse["aliases"]) if aliases is None else self._clean_alias_list(aliases)
+        if new_name != old_name:
+            old_key = self._norm_nurse_key(old_name)
+            if old_key and not any(self._norm_nurse_key(a) == old_key for a in alias_list):
+                # 改名后旧姓名保留为别名，确保历史 OCR 写法仍能匹配到该护士
+                alias_list.append(old_name)
+        new_key = self._norm_nurse_key(new_name)
+        other_names = {self._norm_nurse_key(n["name"]) for n in self.list_nurses() if n["id"] != int(nurse_id)}
+        alias_list = [a for a in self._clean_alias_list(alias_list) if self._norm_nurse_key(a) not in (other_names | {new_key})]
+        remove_keys = {self._norm_nurse_key(a) for a in (remove_aliases or []) if self._norm_nurse_key(a)}
+        alias_list = [a for a in alias_list if self._norm_nurse_key(a) not in remove_keys]
+        seen = {self._norm_nurse_key(a) for a in alias_list}
+        for alias in self._clean_alias_list(add_aliases or [], exclude=[new_name]):
+            key = self._norm_nurse_key(alias)
+            if key in other_names or key in seen:
+                continue
+            seen.add(key)
+            alias_list.append(alias)
+        with self._lock:
+            self._strip_alias_from_others({self._norm_nurse_key(a) for a in alias_list}, keep_id=int(nurse_id))
+            self.conn.execute(
+                "UPDATE nurse SET name = ?, aliases_json = ?, updated_at = ? WHERE id = ?",
+                (new_name, json.dumps(alias_list, ensure_ascii=False), now_iso(), int(nurse_id)),
+            )
+            self.conn.commit()
+        return self.get_nurse(nurse_id) or {}
+
+    def delete_nurse(self, nurse_id: int) -> bool:
+        if self.get_nurse(nurse_id) is None:
+            return False
+        with self._lock:
+            self.conn.execute("DELETE FROM nurse WHERE id = ?", (int(nurse_id),))
+            self.conn.commit()
+        return True
 
     # ---- 反馈
     def fb_code(self, feedback_id: int) -> str:

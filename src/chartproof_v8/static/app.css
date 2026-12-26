@@ -346,11 +346,20 @@ a { color: var(--primary); text-decoration: none; }
 .rc-stat-grid { margin-bottom: 10px; }
 .rc-groups { display: flex; flex-direction: column; gap: 10px; }
 .rc-group { border: 1px solid var(--border); border-left: 4px solid var(--primary); border-radius: 10px; background: #fff; overflow: hidden; }
-.rc-group.unknown { border-left-color: var(--warn); }
-.rc-group-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 9px 12px; background: #fafbfc; border-bottom: 1px solid var(--border); }
+.rc-group.unknown, .rc-group.rc-needs-action { border-left-color: var(--warn); }
+.rc-group-head { display: flex; align-items: flex-start; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding: 9px 12px; background: #fafbfc; border-bottom: 1px solid var(--border); }
+.rc-group-main { min-width: 0; flex: 1 1 320px; }
 .rc-group-name { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
-.rc-name-input { width: 126px; font-weight: 700; padding: 4px 8px; }
+.rc-group-signer { font-size: 14px; font-weight: 800; color: var(--text); }
+.rc-group-note { margin-top: 3px; line-height: 1.5; }
+.rc-candidates { display: flex; align-items: center; gap: 5px; flex-wrap: wrap; margin-top: 5px; }
+.rc-group-actions { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
 .rc-merge-select { width: auto; max-width: 190px; padding: 4px 8px; font-size: 12px; }
+.rc-roster-list { max-height: 360px; overflow: auto; border: 1px solid var(--border); border-radius: 8px; }
+.rc-roster-row { display: flex; align-items: center; gap: 8px; padding: 7px 10px; border-bottom: 1px solid var(--border); flex-wrap: wrap; }
+.rc-roster-row:last-child { border-bottom: 0; }
+.rc-roster-input { width: 132px; padding: 4px 8px; font-weight: 700; }
+.rc-roster-aliases { flex: 1 1 160px; min-width: 0; word-break: break-all; }
 .rc-findings { padding: 4px 12px 8px; }
 .rc-finding { padding: 8px 0; border-bottom: 1px dashed var(--border); }
 .rc-finding:last-child { border-bottom: 0; }

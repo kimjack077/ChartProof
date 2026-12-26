@@ -229,10 +229,174 @@ def test_build_preview_groups_by_signer_and_status(tmp_path, monkeypatch):
         assert with_unknown["groups"][-1]["signer"] == rectification.UNKNOWN_SIGNER
         assert with_unknown["groups"][-1]["unknown"] is True
         assert with_unknown["summary"]["unknown_findings"] == 1
+        assert with_unknown["summary"]["roster_count"] == 0
+        assert with_unknown["summary"]["unmatched_findings"] > 0
+        assert any("尚未维护护士名单" in w for w in with_unknown["warnings"])
         assert any("未识别" in w for w in with_unknown["warnings"])
 
         with pytest.raises(ValueError):
             rectification.build_rectification_preview(paths, store, [])
+    finally:
+        store.close()
+
+
+def test_nurse_roster_store_crud_and_alias_learning(tmp_path):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        song = store.create_nurse("宋铜铜")
+        assert song["id"] > 0 and song["name"] == "宋铜铜" and song["aliases"] == []
+        with pytest.raises(ValueError):
+            store.create_nurse("宋铜铜")
+        created, skipped = store.add_nurses("黄蓉, 张丽、张丽\n 王五")
+        assert [n["name"] for n in created] == ["黄蓉", "张丽", "王五"]
+        assert skipped == []
+        created2, skipped2 = store.add_nurses(["黄蓉", "李四"])
+        assert [n["name"] for n in created2] == ["李四"] and skipped2 == ["黄蓉"]
+
+        updated = store.update_nurse(song["id"], add_aliases=["守铜铜", "宋铜铜"])
+        assert "守铜铜" in updated["aliases"] and "宋铜铜" not in updated["aliases"]
+        # 已是某护士的别名时，批量添加不再重复建人
+        created3, skipped3 = store.add_nurses(["守铜铜"])
+        assert created3 == [] and skipped3 == ["守铜铜"]
+
+        # 同一 OCR 写法只能对应一位护士：加到新护士后自动从原护士别名中移除
+        huang = next(n for n in store.list_nurses() if n["name"] == "黄蓉")
+        store.update_nurse(huang["id"], add_aliases=["守铜铜"])
+        assert "守铜铜" not in store.get_nurse(song["id"])["aliases"]
+        assert "守铜铜" in store.get_nurse(huang["id"])["aliases"]
+
+        # 修改名字后旧姓名自动保留为别名
+        renamed = store.update_nurse(huang["id"], name="黄蓉蓉")
+        assert renamed["name"] == "黄蓉蓉" and "黄蓉" in renamed["aliases"]
+        with pytest.raises(ValueError):
+            store.update_nurse(huang["id"], name="宋铜铜")
+        assert store.delete_nurse(song["id"]) is True
+        assert store.get_nurse(song["id"]) is None
+        assert store.delete_nurse(99999) is False
+    finally:
+        store.close()
+
+
+def test_match_signer_to_roster_exact_alias_fuzzy_ambiguous_unmatched():
+    nurses = [
+        {"id": 1, "name": "宋铜铜", "aliases": ["守桐桐"]},
+        {"id": 2, "name": "张丽", "aliases": []},
+        {"id": 3, "name": "张莉", "aliases": []},
+        {"id": 4, "name": "黄蓉", "aliases": []},
+    ]
+    exact = rectification.match_signer_to_roster("宋铜铜", nurses)
+    assert exact["status"] == "exact" and exact["nurse_id"] == 1 and exact["signer"] == "宋铜铜"
+    alias = rectification.match_signer_to_roster("守桐桐", nurses)
+    assert alias["status"] == "alias" and alias["nurse_id"] == 1 and alias["signer"] == "宋铜铜"
+    fuzzy = rectification.match_signer_to_roster("守铜铜", nurses)
+    assert fuzzy["status"] == "fuzzy" and fuzzy["nurse_id"] == 1 and fuzzy["signer"] == "宋铜铜"
+    assert "1 字之差" in fuzzy["match_note"]
+    ambiguous = rectification.match_signer_to_roster("张利", nurses)
+    assert ambiguous["status"] == "ambiguous" and ambiguous["signer"] == "张利"
+    assert {c["name"] for c in ambiguous["candidates"]} == {"张丽", "张莉"}
+    unmatched = rectification.match_signer_to_roster("王小明", nurses)
+    assert unmatched["status"] == "unmatched" and unmatched["signer"] == "王小明" and unmatched["candidates"] == []
+    unknown = rectification.match_signer_to_roster(rectification.UNKNOWN_SIGNER, nurses)
+    assert unknown["status"] == "unknown" and unknown["signer"] == rectification.UNKNOWN_SIGNER and unknown["nurse_id"] is None
+    assert rectification.match_signer_to_roster("宋铜铜", [])["status"] == "unmatched"
+
+
+def test_build_preview_matches_roster_merges_ocr_variants_and_learns_alias(tmp_path, monkeypatch):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        song = store.create_nurse("宋铜铜")
+        huang = store.create_nurse("黄蓉")
+        blocks = [
+            {"text": "胎心140", "bbox": [0.10, 0.12, 0.30, 0.14]},
+            {"text": "宫缩20", "bbox": [0.10, 0.50, 0.30, 0.52]},
+            {"text": "血压120", "bbox": [0.10, 0.72, 0.30, 0.74]},
+        ]
+        case, doc_id, created = _seed_case(
+            store,
+            patient="名单匹配患者",
+            blocks=blocks,
+            findings=[
+                {"severity": "高", "category": "临床逻辑", "title": "混入错字签名行", "evidence": "胎心140"},
+                {"severity": "中", "category": "记录规范", "title": "正确签名行", "evidence": "宫缩20"},
+                {"severity": "低", "category": "记录规范", "title": "黄蓉签名行", "evidence": "血压120"},
+            ],
+        )
+        for f in created:
+            store.update_finding_status(f["id"], "accepted")
+
+        def fake_get_page_signers(_paths, _store, document_id, page_index, *, refresh=False, memory=None):
+            # 第一行 OCR 误读为“守铜铜”（应匹配宋铜铜），第二行准确识别为“宋铜铜”，第三行“黄蓉”
+            return _row_signers([("守铜铜", 100.0), ("宋铜铜", 400.0), ("黄蓉", 580.0)])
+
+        monkeypatch.setattr(rectification, "get_page_signers", fake_get_page_signers)
+        preview = rectification.build_rectification_preview(paths, store, [case["id"]])
+        assert preview["summary"]["roster_count"] == 2
+        assert preview["summary"]["group_count"] == 2
+        assert preview["summary"]["finding_count"] == 3
+        assert preview["summary"]["unmatched_findings"] == 0
+        groups = {g["signer"]: g for g in preview["groups"]}
+        assert set(groups) == {"宋铜铜", "黄蓉"}
+        song_group = groups["宋铜铜"]
+        assert song_group["roster_status"] == "matched" and song_group["roster_id"] == song["id"]
+        assert song_group["finding_count"] == 2
+        assert sorted(song_group["ocr_names"]) == ["守铜铜", "宋铜铜"]
+        assert song_group["match_types"] == ["exact", "fuzzy"]
+        assert "守铜铜" in song_group["match_note"] and "1 字之差" in song_group["match_note"]
+        ocr_by_title = {f["title"]: f["ocr_signer"] for f in song_group["findings"]}
+        assert ocr_by_title == {"混入错字签名行": "守铜铜", "正确签名行": "宋铜铜"}
+        assert groups["黄蓉"]["roster_id"] == huang["id"] and groups["黄蓉"]["match_types"] == ["exact"]
+        assert groups["黄蓉"]["match_note"] == ""
+
+        # 护士长确认一次对应关系后写入别名，下次预览直接按别名精确匹配
+        store.update_nurse(song["id"], add_aliases=["守铜铜"])
+        preview2 = rectification.build_rectification_preview(paths, store, [case["id"]])
+        song_group2 = next(g for g in preview2["groups"] if g["signer"] == "宋铜铜")
+        assert song_group2["finding_count"] == 2
+        assert "alias" in song_group2["match_types"] and "fuzzy" not in song_group2["match_types"]
+        assert "对应关系" in song_group2["match_note"]
+    finally:
+        store.close()
+
+
+def test_build_preview_ambiguous_and_unmatched_roster_groups(tmp_path, monkeypatch):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        store.create_nurse("张丽")
+        store.create_nurse("张莉")
+        blocks = [
+            {"text": "体温38", "bbox": [0.10, 0.12, 0.30, 0.14]},
+            {"text": "脉搏90", "bbox": [0.10, 0.50, 0.30, 0.52]},
+        ]
+        case, _doc_id, created = _seed_case(
+            store,
+            patient="名单多候选患者",
+            blocks=blocks,
+            findings=[
+                {"severity": "中", "category": "记录规范", "title": "多候选签名行", "evidence": "体温38"},
+                {"severity": "中", "category": "记录规范", "title": "名单外签名行", "evidence": "脉搏90"},
+            ],
+        )
+        for f in created:
+            store.update_finding_status(f["id"], "accepted")
+
+        def fake_get_page_signers(_paths, _store, document_id, page_index, *, refresh=False, memory=None):
+            return _row_signers([("张利", 100.0), ("王小明", 400.0)])
+
+        monkeypatch.setattr(rectification, "get_page_signers", fake_get_page_signers)
+        preview = rectification.build_rectification_preview(paths, store, [case["id"]])
+        assert preview["summary"]["finding_count"] == 2
+        assert preview["summary"]["unmatched_findings"] == 2
+        groups = {g["signer"]: g for g in preview["groups"]}
+        assert groups["张利"]["roster_status"] == "ambiguous"
+        assert groups["张利"]["roster_id"] is None
+        assert {c["name"] for c in groups["张利"]["candidates"]} == {"张丽", "张莉"}
+        assert groups["王小明"]["roster_status"] == "unmatched"
+        assert groups["王小明"]["candidates"] == []
+        assert preview["groups"][0]["roster_status"] == "ambiguous"  # 多候选需确认排在名单外分组之前
+        assert any("暂未对应到护士名单" in w for w in preview["warnings"])
     finally:
         store.close()
 
@@ -353,9 +517,10 @@ def test_rectification_api_routes(tmp_path):
     thread.start()
     base = f"http://127.0.0.1:{port}"
 
-    def call_raw(path, payload):
-        data = json.dumps(payload).encode("utf-8")
-        req = urllib.request.Request(base + path, data=data, headers={"Content-Type": "application/json"}, method="POST")
+    def call_raw(path, payload=None, method="POST"):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
         try:
             with urllib.request.urlopen(req, timeout=30) as resp:
                 return resp.status, dict(resp.headers), resp.read()
@@ -363,6 +528,29 @@ def test_rectification_api_routes(tmp_path):
             return exc.code, dict(exc.headers), exc.read()
 
     try:
+        status, _headers, body = call_raw("/api/nurses", method="GET")
+        assert status == 200 and json.loads(body)["nurses"] == []
+
+        status, _headers, body = call_raw("/api/nurses", {"names": "宋铜铜、黄蓉"}, method="POST")
+        added = json.loads(body)
+        assert status == 200 and [n["name"] for n in added["created"]] == ["宋铜铜", "黄蓉"]
+        song = added["created"][0]
+        status, _headers, body = call_raw("/api/nurses", {"names": ["宋铜铜", "李四"]}, method="POST")
+        batch = json.loads(body)
+        assert status == 200 and [n["name"] for n in batch["created"]] == ["李四"] and batch["skipped"] == ["宋铜铜"]
+
+        status, _headers, body = call_raw(f"/api/nurses/{song['id']}", {"add_aliases": ["守铜铜"]}, method="PATCH")
+        assert status == 200 and "守铜铜" in json.loads(body)["nurse"]["aliases"]
+        status, _headers, body = call_raw("/api/nurses", {"name": "宋铜铜"}, method="POST")
+        assert status == 400 and "已在名单中" in json.loads(body)["error"]
+        status, _headers, body = call_raw(f"/api/nurses/{song['id']}", {"name": "宋彤彤"}, method="PATCH")
+        renamed = json.loads(body)["nurse"]
+        assert status == 200 and renamed["name"] == "宋彤彤" and "宋铜铜" in renamed["aliases"]
+        status, _headers, body = call_raw(f"/api/nurses/{song['id']}", method="DELETE")
+        assert status == 200 and [n["name"] for n in json.loads(body)["nurses"]] == ["黄蓉", "李四"]
+        status, _headers, body = call_raw("/api/nurses/99999", method="DELETE")
+        assert status == 404
+
         case, _doc_id, findings = _seed_case(
             app.store,
             patient="接口测试患者",

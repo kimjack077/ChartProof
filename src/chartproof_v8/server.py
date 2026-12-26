@@ -176,6 +176,8 @@ class V8App:
             )
         if path == "/api/cases":
             return json_response({"cases": self.store.list_cases()})
+        if path == "/api/nurses":
+            return json_response({"ok": True, "nurses": self.store.list_nurses()})
         m = re.fullmatch(r"/api/cases/(\d+)", path)
         if m:
             case_id = _int(m.group(1), 0) or 0
@@ -604,6 +606,17 @@ class V8App:
                 note=f"回滚到 v{version}",
             )
             return json_response({"ok": True, "entry": entry})
+        if path == "/api/nurses":
+            body = req.read_json()
+            with self.lock:
+                try:
+                    if "names" in body:
+                        created, skipped = self.store.add_nurses(body.get("names") or [])
+                        return json_response({"ok": True, "nurses": self.store.list_nurses(), "created": created, "skipped": skipped})
+                    nurse = self.store.create_nurse(str(body.get("name") or ""), body.get("aliases") or [])
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, "nurse": nurse, "nurses": self.store.list_nurses()})
         if path == "/api/rectification/preview":
             body = req.read_json()
             with self.lock:
@@ -696,6 +709,24 @@ class V8App:
 
     # ------------------------------------------------------------------ PATCH / DELETE
     def _patch(self, path: str, query: dict[str, str], req: RequestHandler) -> tuple[int, bytes, str, dict[str, Any]]:
+        m = re.fullmatch(r"/api/nurses/(\d+)", path)
+        if m:
+            nurse_id = _int(m.group(1), 0) or 0
+            if self.store.get_nurse(nurse_id) is None:
+                raise ApiError(404, "护士不存在")
+            body = req.read_json()
+            with self.lock:
+                try:
+                    nurse = self.store.update_nurse(
+                        nurse_id,
+                        name=body.get("name") if "name" in body else None,
+                        aliases=body.get("aliases") if "aliases" in body else None,
+                        add_aliases=body.get("add_aliases"),
+                        remove_aliases=body.get("remove_aliases"),
+                    )
+                except (ValueError, KeyError) as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, "nurse": nurse, "nurses": self.store.list_nurses()})
         if path == "/api/settings":
             body = req.read_json()
             try:
@@ -777,6 +808,14 @@ class V8App:
         raise ApiError(404, "接口不存在")
 
     def _delete(self, path: str, query: dict[str, str]) -> tuple[int, bytes, str, dict[str, Any]]:
+        m = re.fullmatch(r"/api/nurses/(\d+)", path)
+        if m:
+            nurse_id = _int(m.group(1), 0) or 0
+            with self.lock:
+                deleted = self.store.delete_nurse(nurse_id)
+            if not deleted:
+                raise ApiError(404, "护士不存在")
+            return json_response({"ok": True, "nurses": self.store.list_nurses()})
         m = re.fullmatch(r"/api/cases/(\d+)", path)
         if m:
             case_id = _int(m.group(1), 0) or 0

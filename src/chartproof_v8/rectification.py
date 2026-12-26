@@ -41,6 +41,14 @@ _ROW_HEADER_TEXTS = ("签名", "签字", "检查者", "检查者签名", "执行
 _TABLE_HEADER_WORDS = ("日期", "时间", "备注", "签名", "项目", "内容", "单位", "宫缩", "胎心", "胎动", "血压", "体温", "脉搏", "呼吸", "入量", "出量", "尿量", "姓名", "床号", "性别", "年龄")
 _BOTTOM_ROLE_PRIORITY = {"记录者签名": 0, "接生者": 1, "操作者/清点者": 2, "助产士": 3, "医师": 4, "巡回者": 5, "督导者": 6, "清宫者": 7}
 
+MATCH_EXACT = "exact"
+MATCH_ALIAS = "alias"
+MATCH_FUZZY = "fuzzy"
+MATCH_AMBIGUOUS = "ambiguous"
+MATCH_UNMATCHED = "unmatched"
+MATCH_UNKNOWN = "unknown"
+_ROSTER_STATUS_RANK = {"matched": 0, "ambiguous": 1, "unmatched": 2, "unknown": 3}
+
 _OCR_LOCK = threading.Lock()
 _OCR_ENGINE: Any = None
 _OCR_INIT_FAILED = False
@@ -739,6 +747,96 @@ def resolve_finding_signer(
     return {"name": UNKNOWN_SIGNER, "score": 0.0, "source": "unknown", "role": ""}
 
 
+# ------------------------------------------------------------------ 护士名单匹配
+
+def _edit_distance(a: str, b: str) -> int:
+    if a == b:
+        return 0
+    la, lb = len(a), len(b)
+    if la == 0:
+        return lb
+    if lb == 0:
+        return la
+    prev = list(range(lb + 1))
+    for i in range(1, la + 1):
+        cur = [i] + [0] * lb
+        for j in range(1, lb + 1):
+            cost = 0 if a[i - 1] == b[j - 1] else 1
+            cur[j] = min(prev[j] + 1, cur[j - 1] + 1, prev[j - 1] + cost)
+        prev = cur
+    return prev[lb]
+
+
+def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[str, Any]:
+    """把 OCR 识别出的签名姓名与护士名单比对。
+
+    匹配优先级：名单姓名精确匹配 > 已确认别名匹配 > 唯一相近姓名（1 字之差）自动模糊匹配；
+    若存在多个相近姓名则返回 ambiguous 由护士长选择；无相近姓名返回 unmatched。
+    返回字段：status / signer（最终责任人姓名）/ nurse_id / ocr_name / candidates / match_note。
+    """
+    ocr = str(raw_name or "").strip() or UNKNOWN_SIGNER
+    base = {"status": MATCH_UNKNOWN, "signer": ocr, "nurse_id": None, "ocr_name": ocr, "candidates": [], "match_note": ""}
+    if ocr == UNKNOWN_SIGNER:
+        return base
+    key = _norm_text(ocr)
+    if not key:
+        return {**base, "status": MATCH_UNMATCHED}
+    for nurse in nurses:
+        name = str(nurse.get("name") or "").strip()
+        if name and _norm_text(name) == key:
+            return {**base, "status": MATCH_EXACT, "signer": name, "nurse_id": int(nurse.get("id") or 0) or None}
+    for nurse in nurses:
+        name = str(nurse.get("name") or "").strip()
+        if not name:
+            continue
+        if any(_norm_text(alias) == key for alias in (nurse.get("aliases") or [])):
+            return {
+                **base,
+                "status": MATCH_ALIAS,
+                "signer": name,
+                "nurse_id": int(nurse.get("id") or 0) or None,
+                "match_note": f"OCR 识别为“{ocr}”，已按确认过的对应关系匹配到名单“{name}”",
+            }
+    scored: list[dict[str, Any]] = []
+    for nurse in nurses:
+        name = str(nurse.get("name") or "").strip()
+        if not name:
+            continue
+        nurse_key = _norm_text(name)
+        max_len = max(len(key), len(nurse_key))
+        if max_len < 2:
+            continue
+        dist = _edit_distance(key, nurse_key)
+        if dist <= 1:
+            scored.append(
+                {
+                    "id": int(nurse.get("id") or 0),
+                    "name": name,
+                    "distance": dist,
+                    "score": round(1 - dist / max_len, 3),
+                }
+            )
+    scored.sort(key=lambda c: (c["distance"], -c["score"], c["id"]))
+    if len(scored) == 1:
+        cand = scored[0]
+        return {
+            **base,
+            "status": MATCH_FUZZY,
+            "signer": cand["name"],
+            "nurse_id": cand["id"] or None,
+            "candidates": scored,
+            "match_note": f"OCR 识别为“{ocr}”，与名单“{cand['name']}”仅 1 字之差，已按相近姓名匹配",
+        }
+    if len(scored) > 1:
+        return {
+            **base,
+            "status": MATCH_AMBIGUOUS,
+            "candidates": scored,
+            "match_note": f"OCR 识别为“{ocr}”，名单中有 {len(scored)} 个相近姓名，请确认对应护士",
+        }
+    return {**base, "status": MATCH_UNMATCHED}
+
+
 # ------------------------------------------------------------------ 预览与归组
 
 def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str, Any] | None = None) -> dict[str, Any]:
@@ -809,20 +907,57 @@ def build_rectification_preview(
     if not ids:
         raise ValueError("请选择至少一个病例")
     selected_statuses = _normalize_statuses(statuses)
+    nurses = store.list_nurses()
     page_memory: dict[tuple[int, int], dict[str, Any]] = {}
-    groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    source_counter: Counter[str] = Counter()
+    buckets: dict[str, dict[str, Any]] = {}
     ocr_errors: set[str] = set()
     for case_id in ids:
         for finding in store.list_findings(case_id):
             if str(finding.get("status") or "pending") not in selected_statuses:
                 continue
             signer_info = resolve_finding_signer(paths, store, finding, page_memory=page_memory)
-            signer_name = str(signer_info.get("name") or UNKNOWN_SIGNER).strip() or UNKNOWN_SIGNER
-            dto = _finding_dto(store, finding, {**signer_info, "name": signer_name})
-            groups[signer_name].append(dto)
-            source_counter[str(signer_info.get("source") or "unknown")] += 1
-            if signer_name == UNKNOWN_SIGNER:
+            raw_name = str(signer_info.get("name") or UNKNOWN_SIGNER).strip() or UNKNOWN_SIGNER
+            match = match_signer_to_roster(raw_name, nurses)
+            final_name = str(match.get("signer") or raw_name).strip() or UNKNOWN_SIGNER
+            dto = _finding_dto(store, finding, {**signer_info, "name": final_name})
+            dto["ocr_signer"] = raw_name
+            match_status = str(match["status"])
+            if match_status == MATCH_UNKNOWN:
+                key = "unknown"
+            elif match.get("nurse_id") is not None:
+                key = f"nurse:{match['nurse_id']}"
+            else:
+                key = f"ocr:{_norm_text(raw_name)}"
+            bucket = buckets.get(key)
+            if bucket is None:
+                roster_status = (
+                    "unknown" if match_status == MATCH_UNKNOWN else ("matched" if match.get("nurse_id") is not None else match_status)
+                )
+                bucket = {
+                    "signer": final_name,
+                    "unknown": match_status == MATCH_UNKNOWN,
+                    "roster_status": roster_status,
+                    "roster_id": match.get("nurse_id"),
+                    "match_types": set(),
+                    "ocr_names": set(),
+                    "candidates": list(match.get("candidates") or []),
+                    "match_notes": [],
+                    "findings": [],
+                    "sources": set(),
+                }
+                buckets[key] = bucket
+            bucket["findings"].append(dto)
+            bucket["sources"].add(str(signer_info.get("source") or "unknown"))
+            if raw_name != UNKNOWN_SIGNER:
+                bucket["ocr_names"].add(raw_name)
+            if match_status in (MATCH_EXACT, MATCH_ALIAS, MATCH_FUZZY):
+                bucket["match_types"].add(match_status)
+            note = str(match.get("match_note") or "").strip()
+            if note and note not in bucket["match_notes"]:
+                bucket["match_notes"].append(note)
+            if not bucket["candidates"] and match.get("candidates"):
+                bucket["candidates"] = list(match["candidates"])
+            if match_status == MATCH_UNKNOWN:
                 doc_id = finding.get("document_id")
                 if doc_id:
                     page = get_page_signers(paths, store, int(doc_id), int(finding.get("page_index") or 1), memory=page_memory)
@@ -830,30 +965,57 @@ def build_rectification_preview(
                         ocr_errors.add(str(page["ocr_error"]))
     severity_rank = {"高": 0, "中": 1, "低": 2}
     group_items: list[dict[str, Any]] = []
-    for signer_name, findings in groups.items():
+    for bucket in buckets.values():
+        findings = bucket["findings"]
         findings.sort(key=lambda f: (severity_rank.get(f["severity"], 9), f["case_id"], f["document_id"] or 0, f["page_index"], f["id"]))
         cases = {f["case_id"] for f in findings}
         scores = [float(f.get("signer_score") or 0.0) for f in findings if f.get("signer_source") not in ("unknown", "row_fallback", "bottom_fallback")]
+        notes = bucket["match_notes"]
+        if len(notes) <= 2:
+            match_note = "；".join(notes)
+        else:
+            match_note = "；".join(notes[:2]) + f" 等 {len(notes)} 种写法"
+        roster_status = str(bucket["roster_status"])
         group_items.append(
             {
-                "signer": signer_name,
-                "unknown": signer_name == UNKNOWN_SIGNER,
+                "signer": bucket["signer"],
+                "unknown": bool(bucket["unknown"]),
+                "roster_status": roster_status,
+                "roster_id": bucket["roster_id"],
+                "match_types": sorted(bucket["match_types"]),
+                "ocr_names": sorted(bucket["ocr_names"]),
+                "candidates": bucket["candidates"] if roster_status in (MATCH_AMBIGUOUS, MATCH_UNMATCHED) else [],
+                "match_note": match_note,
                 "finding_count": len(findings),
                 "case_count": len(cases),
                 "confidence": round(sum(scores) / len(scores), 3) if scores else 0.0,
-                "sources": sorted({str(f.get("signer_source") or "unknown") for f in findings}),
+                "sources": sorted(bucket["sources"]),
                 "findings": findings,
             }
         )
-    group_items.sort(key=lambda g: (g["unknown"], -g["finding_count"], g["signer"]))
+    group_items.sort(key=lambda g: (_ROSTER_STATUS_RANK.get(g["roster_status"], 9), -g["finding_count"], g["signer"]))
     total_findings = sum(g["finding_count"] for g in group_items)
+    unknown_findings = sum(g["finding_count"] for g in group_items if g["unknown"])
+    unmatched_findings = sum(g["finding_count"] for g in group_items if g["roster_status"] in (MATCH_AMBIGUOUS, MATCH_UNMATCHED))
     warnings: list[str] = []
     if ocr_errors:
         warnings.append(f"签名 OCR 异常：{sorted(ocr_errors)[0]}")
     elif not ocr_available():
-        warnings.append("当前环境未安装 RapidOCR，无法识别签名，问题已归入“未识别签名”，请手动修改责任人姓名。")
+        warnings.append("当前环境未安装 RapidOCR，无法识别签名，问题已归入“未识别签名”，可在分组中指定责任人。")
+    if not nurses:
+        warnings.append("尚未维护护士名单：OCR 识别出的姓名暂未对应到名单。请点击右上角“护士名单”添加护士姓名，或在分组中直接新建/指定护士。")
+    else:
+        unresolved_names: list[str] = []
+        for g in group_items:
+            if g["roster_status"] in (MATCH_AMBIGUOUS, MATCH_UNMATCHED):
+                for name in g["ocr_names"] or [g["signer"]]:
+                    if name not in unresolved_names:
+                        unresolved_names.append(name)
+        if unresolved_names:
+            shown = "、".join(unresolved_names[:5]) + ("…" if len(unresolved_names) > 5 else "")
+            warnings.append(f"有 {unmatched_findings} 条问题暂未对应到护士名单（OCR 识别为：{shown}），请在分组卡片中对应到名单中的护士或新建护士。")
     if any(g["unknown"] for g in group_items):
-        warnings.append("部分文书未识别到责任人签名（如电子体温单无签名栏或 OCR 未识别），已归入“未识别签名”，导出前可修改责任人姓名。")
+        warnings.append("部分文书未识别到责任人签名（如电子体温单无签名栏或 OCR 未识别），已归入“未识别签名”，可在分组中指定责任人。")
     return {
         "ok": True,
         "generated_at": now_iso(),
@@ -863,7 +1025,9 @@ def build_rectification_preview(
             "case_count": len({f["case_id"] for g in group_items for f in g["findings"]}),
             "finding_count": total_findings,
             "group_count": len(group_items),
-            "unknown_findings": sum(g["finding_count"] for g in group_items if g["unknown"]),
+            "unknown_findings": unknown_findings,
+            "unmatched_findings": unmatched_findings,
+            "roster_count": len(nurses),
             "ocr_available": ocr_available(),
         },
         "warnings": warnings,
