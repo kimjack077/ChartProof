@@ -59,6 +59,7 @@
     settings: null,
     aiBaselineSeq: 0,
     busyCancellable: false,
+    busyQueued: false,
     stopBatch: false,
     currentAuditTaskId: null,
     busyBatch: false,
@@ -133,25 +134,6 @@
     openModal({
       title: title || "提示",
       body: `<div class="${cls}" style="white-space:pre-wrap;line-height:1.7;">${list.map((x) => esc(String(x))).join("\n")}</div>`,
-      footer: `<button class="btn btn-primary" data-action="close-modal">知道了</button>`,
-    });
-  }
-  function showOtherPatientDocsModal(reassigned, currentCase) {
-    const curName = currentCase && currentCase.patient_name ? `「${currentCase.patient_name}」` : "当前患者";
-    const items = reassigned.map((r) => {
-      const identity = r.identity || {};
-      const c = r.case || {};
-      const doc = r.document || {};
-      const name = identity.patient_name || c.patient_name || "未识别姓名";
-      const no = identity.inpatient_no || c.inpatient_no || "未识别病案号";
-      const action = r.created_case ? "已新建独立病例记录" : "已归入对应患者的已有病例记录";
-      return `<li><strong>${esc(doc.title || doc.original_name || "未命名文书")}</strong>：识别为患者 <strong>${esc(name)}</strong>（病案号 ${esc(no)}），与当前患者不一致，${action} <strong>${esc(c.case_code || "")}</strong>。</li>`;
-    }).join("");
-    openModal({
-      title: "发现其他患者的文书",
-      body: `<div class="modal-warn">以下文书的姓名/病案号与当前患者${esc(curName)}不一致，<strong>没有归到当前患者名下，也不会与当前病例一起审核</strong>：</div>
-        <ul class="modal-list">${items}</ul>
-        <div class="modal-note">这些文书已单独保存，可在工作台病例列表进入对应病例查看和审核。</div>`,
       footer: `<button class="btn btn-primary" data-action="close-modal">知道了</button>`,
     });
   }
@@ -256,7 +238,8 @@
     return `<span class="badge ${cls || "badge-muted"}">${esc(text)}</span>`;
   }
   function docTypeName(code) {
-    return DOC_NAMES[code] || code || "未分类";
+    if (!code || String(code).toUpperCase() === "UNK") return "未分类";
+    return DOC_NAMES[code] || code;
   }
   function docTypeOptions(selected, includeEmpty) {
     const opts = includeEmpty ? ['<option value="">（未分类）</option>'] : [];
@@ -475,6 +458,8 @@
     const stage = String(prog.stage || "");
     const taskState = String(prog.state || "");
     const queued = prog.queued === true || taskState === "queued";
+    // 取消按钮的动作以最新任务状态为准，不从按钮文案反推
+    state.busyQueued = queued;
     if (taskState === "running" && prog.cancel_requested) busyText.textContent = "正在取消审核…";
     else if (prog.message) busyText.textContent = prog.message;
     updateBusyProgress(prog);
@@ -513,6 +498,7 @@
     const options = opts || {};
     state.busyCancellable = !!options.cancellable;
     state.busyBatch = !!options.batch;
+    state.busyQueued = false;
     state.stopBatch = false;
     const cancelBtn = document.getElementById("busyCancel");
     const cancelAllBtn = document.getElementById("busyCancelAll");
@@ -525,7 +511,7 @@
         if (!state.busyCancellable) return;
         cancelBtn.disabled = true;
         const taskId = state.currentAuditTaskId;
-        const queued = cancelBtn.textContent === "取消排队";
+        const queued = state.busyQueued;
         busyText.textContent = queued ? "正在取消排队中的审核…" : (options.batch ? "正在跳过当前病例…" : "正在取消审核…");
         try { await apiJson("/api/audit/cancel", "POST", taskId ? { task_id: taskId } : {}); } catch (e) { /* ignore */ }
       };
@@ -558,6 +544,7 @@
       stopAiLivePolling();
       state.busyCancellable = false;
       state.busyBatch = false;
+      state.busyQueued = false;
       state.currentAuditTaskId = null;
       if (cancelBtn) {
         cancelBtn.classList.add("hidden");
@@ -2258,7 +2245,15 @@
             summary: mask.querySelector("#draftSummary").value.trim(),
             content,
           };
-          if (draft.target_id && !window.confirm(`将用下方完整正文替换 ${draft.target_id} 的当前内容，是否继续？如需新建，请取消并清空目标条目 ID。`)) return;
+          if (draft.target_id) {
+            const ok = await confirmDialog(
+              "覆盖已有条目",
+              `将用下方完整正文替换 <b>${esc(draft.target_id)}</b> 的当前内容，是否继续？如需新建，请取消并清空目标条目 ID。`,
+              "继续覆盖",
+              true
+            );
+            if (!ok) return;
+          }
           try {
             const res = await apiJson(`/api/feedback/${fb.id}/apply`, "POST", { draft });
             closeModal();
@@ -3545,6 +3540,15 @@
     if (el && el.id === "rcSearch") {
       state.rcKeyword = String(el.value || "").trim();
       refreshRcCaseList({ resetScroll: true });
+    }
+  });
+
+  // 知识库搜索框按回车等同点击“搜索”
+  mainEl.addEventListener("keydown", (e) => {
+    const el = e.target;
+    if (e.key === "Enter" && el && el.id === "kbKeyword" && !e.isComposing) {
+      e.preventDefault();
+      mainEl.querySelector('[data-action="kb-search"]')?.click();
     }
   });
 

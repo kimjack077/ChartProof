@@ -1909,7 +1909,8 @@ class V8Store:
             "matched": matched,
             "suppressed": suppressed,
             "removed": removed,
-            "retained": len(existing) - matched - removed - suppressed,
+            # 未删除、未被本次命中的旧记录（含已抑制的 dismissed 旧记录）都仍保留在库中
+            "retained": len(existing) - matched - removed,
             "total": total,
             "purged_retracted": purged_retracted,
         }

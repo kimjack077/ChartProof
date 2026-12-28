@@ -105,6 +105,21 @@ class V8App:
             if task is not None:
                 task.update(fields)
 
+    def _audit_task_mark_cancelled(self, task_id: str | None, message: str = "审核已取消") -> None:
+        """把排队任务标记为已取消；/api/audit/cancel 已标记过的保留其原始取消时间。"""
+        if not task_id:
+            return
+        from .util import now_iso
+
+        with self._audit_tasks_lock:
+            task = self._audit_tasks.get(task_id)
+            if task is None or str(task.get("state") or "") == "cancelled":
+                return
+            task["state"] = "cancelled"
+            task["message"] = message
+            task["finished_at"] = now_iso()
+            task["finished_ts"] = time.monotonic()
+
     def _prune_audit_tasks_locked(self) -> None:
         finished = sorted(
             (t for t in self._audit_tasks.values() if t.get("state") in ("completed", "cancelled", "failed")),
@@ -173,7 +188,7 @@ class V8App:
         from .util import now_iso
 
         if task_id and cancel_event.is_set():
-            self._audit_task_update(task_id, state="cancelled", finished_at=now_iso(), finished_ts=time.monotonic(), message="审核已取消")
+            self._audit_task_mark_cancelled(task_id)
             return json_response({"ok": True, "cancelled": True, "error": "审核已取消", "task_id": task_id})
         self._cancel_pending_until = 0.0
         self._cancel_event = cancel_event
@@ -613,16 +628,20 @@ class V8App:
             }
             if task_id:
                 # 排队任务使用可中断的加锁等待：取消排队后本请求立即返回 cancelled，不阻塞到前一个审核结束
-                while not cancel_event.is_set():
-                    if self.audit_lock.acquire(timeout=0.1):
-                        break
-                if cancel_event.is_set():
-                    self._audit_task_update(task_id, state="cancelled", finished_at=now_iso(), finished_ts=time.monotonic(), message="审核已取消")
-                    return json_response({"ok": True, "cancelled": True, "error": "审核已取消", "task_id": task_id})
+                acquired = False
                 try:
+                    while not cancel_event.is_set():
+                        if self.audit_lock.acquire(timeout=0.1):
+                            acquired = True
+                            break
+                    if cancel_event.is_set():
+                        # 包括“刚拿到锁的瞬间被取消”：不能进入审核，且 finally 必须释放已持有的锁
+                        self._audit_task_mark_cancelled(task_id)
+                        return json_response({"ok": True, "cancelled": True, "error": "审核已取消", "task_id": task_id})
                     return self._run_audit_locked(**common, task_id=task_id)
                 finally:
-                    self.audit_lock.release()
+                    if acquired:
+                        self.audit_lock.release()
             # 取消事件与进度必须在持有 audit_lock 后登记：否则排队的第二个审核请求会换掉正在运行的取消事件，
             # 先结束的请求还会清掉后一个请求的进度。
             with self.audit_lock:
@@ -646,6 +665,7 @@ class V8App:
                         task["message"] = "审核已取消"
                         task["finished_at"] = now_iso()
                         task["finished_ts"] = time.monotonic()
+                    # 运行中的任务由 _run_audit_locked 结束时写入最终的 cancelled 状态
                     state = str(task.get("state") or "")
                 return json_response({"ok": True, "cancelled": True, "task_id": task_id, "state": state})
             event = self._cancel_event

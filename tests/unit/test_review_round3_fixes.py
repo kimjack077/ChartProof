@@ -18,7 +18,7 @@ from pathlib import Path
 import pymupdf
 import pytest
 
-from chartproof_v8 import audit, rectification, timeline
+from chartproof_v8 import rectification, timeline
 from chartproof_v8.audit import (
     _extract_identity,
     _formal_doc_type_from_pages,
@@ -779,6 +779,85 @@ def test_task_scoped_queue_cancel_does_not_cancel_running_other_window(tmp_path,
         assert live_after["progress"] is None
     finally:
         release.set()
+        server.shutdown()
+        server.server_close()
+        app.close()
+
+
+def test_cancel_at_lock_acquire_moment_releases_audit_lock(tmp_path, monkeypatch):
+    """排队任务恰好在拿到 audit_lock 的瞬间被取消：必须释放已持有的锁，且不覆盖取消时间、不进入审核。"""
+    import chartproof_v8.server as server_mod
+
+    paths = V8Paths(data_dir=tmp_path / "task-queue-race")
+    paths.ensure_dirs()
+    app = V8App(paths)
+    c1 = app.store.create_case({"patient_name": "竞态甲"})
+    ran: list[int] = []
+
+    def fake_run_audit(_paths, _store, _client, case_id, document_id=None, cancel_event=None):
+        ran.append(case_id)
+        return {"findings_count": 0, "new_findings_count": 0, "matched_findings_count": 0, "usage": {}}
+
+    monkeypatch.setattr(server_mod, "run_audit", fake_run_audit)
+
+    real_lock = app.audit_lock
+    state = {"fired": False, "released": 0}
+
+    class CancelOnAcquireLock:
+        """模拟竞态：acquire 返回 True 的同一时刻，/api/audit/cancel 已把任务标记为 cancelled。"""
+
+        def acquire(self, timeout=-1, blocking=True):
+            if not real_lock.acquire(timeout=timeout if timeout and timeout > 0 else -1):
+                return False
+            if not state["fired"]:
+                state["fired"] = True
+                with app._audit_tasks_lock:
+                    task = app._audit_tasks.get("race-1")
+                    if task is not None:
+                        ev = task.get("cancel_event")
+                        if isinstance(ev, threading.Event):
+                            ev.set()
+                        task["state"] = "cancelled"
+                        task["cancel_requested"] = True
+                        task["message"] = "审核已取消"
+                        task["finished_at"] = "2000-01-01T00:00:00+08:00"
+                        task["finished_ts"] = 123.0
+            return True
+
+        def release(self):
+            state["released"] += 1
+            real_lock.release()
+
+    app.audit_lock = CancelOnAcquireLock()
+    server = create_server(app, "127.0.0.1", 0)
+    port = int(server.server_address[1])
+    threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+    try:
+        status, res = _http_json(
+            f"http://127.0.0.1:{port}/api/cases/{c1['id']}/audit",
+            "POST",
+            {"task_id": "race-1"},
+        )
+        assert status == 200 and res.get("cancelled") is True and res.get("task_id") == "race-1"
+        assert ran == [], "已取消的排队任务不得进入审核"
+        assert state["released"] >= 1, "拿到锁后被取消必须释放 audit_lock，否则后续审核永久排队"
+        assert real_lock.acquire(timeout=1.0), "底层 audit_lock 被泄漏，后续审核将永久排队"
+        real_lock.release()
+        _status, live = _http_json(f"http://127.0.0.1:{port}/api/live")
+        task = next(t for t in live["tasks"] if t["task_id"] == "race-1")
+        assert task["state"] == "cancelled"
+        assert task["finished_at"] == "2000-01-01T00:00:00+08:00", "不得覆盖 /api/audit/cancel 已记录的取消时间"
+
+        # 恢复正常锁后，后续审核可以正常拿到锁执行
+        app.audit_lock = real_lock
+        status, res = _http_json(
+            f"http://127.0.0.1:{port}/api/cases/{c1['id']}/audit",
+            "POST",
+            {"task_id": "after-race"},
+        )
+        assert status == 200 and res.get("ok") is True and ran == [c1["id"]]
+    finally:
+        app.audit_lock = real_lock
         server.shutdown()
         server.server_close()
         app.close()

@@ -569,7 +569,7 @@ def auto_import_pdf_batch(
     errors: list[dict[str, str]] = []
     total_files = len(files)
     for idx, (filename, data) in enumerate(files, start=1):
-        def _emit_import(phase: str, processed: int, message: str) -> None:
+        def _emit_import(phase: str, processed: int, message: str, *, _idx: int = idx, _name: str = filename) -> None:
             if not callable(on_progress):
                 return
             try:
@@ -577,11 +577,11 @@ def auto_import_pdf_batch(
                     {
                         "stage": "import",
                         "phase": phase,
-                        "index": idx,
-                        "current": idx,
+                        "index": _idx,
+                        "current": _idx,
                         "processed": processed,
                         "total": total_files,
-                        "name": filename,
+                        "name": _name,
                         "message": message,
                     }
                 )
