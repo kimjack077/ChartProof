@@ -15,10 +15,10 @@ def normalize_quote(value: str) -> str:
     return re.sub(r"[\s，。；：、（）()【】\[\],.;:!?！？\"'“”‘’|｜]", "", value)
 
 
-def contains_quote(text: str, quote: str) -> bool:
-    """参数均已规范化。临床数值必须完整，不能用 14 命中 140 或用 5 命中 36.5。"""
+def find_quote(text: str, quote: str) -> int:
+    """返回 quote 在 text 中满足数值边界要求的首次起始位置；找不到返回 -1。"""
     if not quote:
-        return False
+        return -1
     start = 0
     while (pos := text.find(quote, start)) >= 0:
         end = pos + len(quote)
@@ -26,9 +26,14 @@ def contains_quote(text: str, quote: str) -> bool:
             (quote[0].isdigit() and pos and (text[pos - 1].isdigit() or text[pos - 1] == "·"))
             or (quote[-1].isdigit() and end < len(text) and (text[end].isdigit() or text[end] == "·"))
         ):
-            return True
+            return pos
         start = pos + 1
-    return False
+    return -1
+
+
+def contains_quote(text: str, quote: str) -> bool:
+    """参数均已规范化。临床数值必须完整，不能用 14 命中 140 或用 5 命中 36.5。"""
+    return find_quote(text, quote) >= 0
 
 
 _FREQ_KEYWORDS = ("记录频次", "频次不足", "记录空档", "空档", "记录间隔", "长时间无记录", "间隔过长", "未按频次")

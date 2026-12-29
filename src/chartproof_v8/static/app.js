@@ -46,6 +46,7 @@
     rcNurses: [],
     rcStatuses: { accepted: true, pending: false, dismissed: false },
     rcKeyword: "",
+    rcCaseView: (function () { try { return localStorage.getItem("v8.rcCaseView") === "card" ? "card" : "list"; } catch (e) { return "list"; } })(),
     rcPreview: null,
     feedback: [],
     feedbackFilter: "",
@@ -2818,6 +2819,24 @@
     return (statuses || []).reduce((sum, key) => sum + Number(c[map[key]] || 0), 0);
   }
   const RC_ROSTER_RANK = { matched: 0, ambiguous: 1, unmatched: 2, unknown: 3, unlocated: 3 };
+  const RC_SEV_RANK = { 高: 0, 中: 1, 低: 2 };
+  const RC_STATUS_TIME_LABELS = { accepted: "确认时间", dismissed: "忽略时间", pending: "生成时间" };
+  // 整改文档排序与导入后的病例列表保持一致（最新导入的病例在前，与后端一致）；
+  // 同一病例内按严重度/文书/页码/问题 ID，确认时间不影响顺序
+  function rcSortFindings(list) {
+    return [...(list || [])].sort((a, b) => {
+      const ca = Number(a.case_id || 0);
+      const cb = Number(b.case_id || 0);
+      if (ca !== cb) return cb - ca;
+      const ra = RC_SEV_RANK[a.severity] ?? 9;
+      const rb = RC_SEV_RANK[b.severity] ?? 9;
+      if (ra !== rb) return ra - rb;
+      const ka = [Number(a.document_id || 0), Number(a.page_index || 0), Number(a.id || 0)];
+      const kb = [Number(b.document_id || 0), Number(b.page_index || 0), Number(b.id || 0)];
+      for (let i = 0; i < ka.length; i++) if (ka[i] !== kb[i]) return ka[i] - kb[i];
+      return 0;
+    });
+  }
   function rcIsPendingGroup(g) {
     if (!g) return false;
     const name = String(g.signer || "").trim();
@@ -2890,6 +2909,7 @@
       const isPending = isUnknown || g.signer === RC_PENDING_SIGNER;
       return {
         ...g,
+        findings: rcSortFindings(g.findings),
         unknown: isUnknown,
         roster_status: isUnknown ? "unknown" : g.signer === RC_PENDING_SIGNER ? "unlocated" : g.roster_status,
         match_types: isPending ? [] : g.match_types,
@@ -2967,6 +2987,8 @@
     const findingsHtml = (g.findings || []).map((f) => {
       const evidence = String(f.evidence || "");
       const shortEvidence = evidence.length > 240 ? evidence.slice(0, 240) + "…" : evidence;
+      const statusTime = f.status_updated_at || f.created_at || "";
+      const statusTimeHtml = statusTime ? ` · <span class="rc-finding-time">${esc(RC_STATUS_TIME_LABELS[f.status] || "状态时间")} ${esc(fmtTime(statusTime))}</span>` : "";
       const findingAssign = needsAction || nurses.length > 1
         ? nurses.length
           ? `<div class="rc-finding-assign"><span class="muted xs">本条责任人：</span><select class="select rc-finding-select" data-change="rc-assign-finding" data-idx="${idx}" data-fid="${f.id}" title="只把本条问题指定给该护士"><option value="">指定本条责任人…</option>${nurses.map((n) => `<option value="${n.id}">${esc(n.name)}</option>`).join("")}</select></div>`
@@ -2978,7 +3000,7 @@
           ${badge(f.category || "其他", "badge-muted")}
           <span class="rc-finding-title">${esc(f.title || "未命名问题")}</span>
         </div>
-        <div class="rc-finding-meta muted xs">${esc(f.patient_name || "（未填姓名）")}${f.case_code ? `（${esc(f.case_code)}）` : ""} · ${esc(f.location || f.document_title || "页码待核")} · ${esc(f.doc_type_name || "—")}</div>
+        <div class="rc-finding-meta muted xs">${esc(f.patient_name || "（未填姓名）")}${f.case_code ? `（${esc(f.case_code)}）` : ""} · ${esc(f.location || f.document_title || "页码待核")} · ${esc(f.doc_type_name || "—")}${statusTimeHtml}</div>
         ${findingAssign}
         <div class="rc-finding-line"><span class="k">问题说明</span><span>${esc(f.reason || "—")}</span></div>
         <div class="rc-finding-line"><span class="k">整改建议</span><span>${esc(f.suggestion || "请核对 HIS 原始记录并按规范修改。")}</span></div>
@@ -3013,37 +3035,69 @@
     if (!kw) return allCases;
     return allCases.filter((c) => [c.patient_name, c.inpatient_no, c.case_code, c.bed_no, c.department].some((v) => String(v || "").toLowerCase().includes(kw)));
   }
+  function rcCaseCountsHtml(c) {
+    return `${badge(`已确认 ${Number(c.findings_accepted || 0)}`, c.findings_accepted ? "badge-ok" : "badge-muted")}
+      ${badge(`待确认 ${Number(c.findings_pending || 0)}`, c.findings_pending ? "badge-warn" : "badge-muted")}
+      ${badge(`已忽略 ${Number(c.findings_dismissed || 0)}`, "badge-muted")}`;
+  }
+  function rcCaseRowHtml(c, selected, statuses) {
+    const count = rcCaseCount(c, statuses);
+    const checked = selected.has(Number(c.id));
+    const disabled = count <= 0;
+    return `<label class="rc-case-row ${checked ? "active" : ""} ${disabled ? "disabled" : ""}">
+      <input type="checkbox" data-change="rc-case" data-id="${c.id}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
+      <span class="rc-case-main">
+        <span class="rc-case-name">${esc(c.patient_name || "（未填姓名）")}</span>
+        <span class="muted xs">${esc(c.case_code || "")}${c.inpatient_no ? " · 住院号 " + esc(c.inpatient_no) : ""}${c.department ? " · " + esc(c.department) : ""}${c.bed_no ? " · 床号 " + esc(c.bed_no) : ""}</span>
+      </span>
+      <span class="rc-case-counts">${rcCaseCountsHtml(c)}</span>
+      <span class="rc-case-avail">${disabled ? "无可导出" : `本次可导出 ${count} 条`}</span>
+    </label>`;
+  }
+  function rcCaseCardHtml(c, selected, statuses) {
+    const count = rcCaseCount(c, statuses);
+    const checked = selected.has(Number(c.id));
+    const disabled = count <= 0;
+    const meta = [
+      c.inpatient_no ? `住院号 ${esc(c.inpatient_no)}` : "",
+      c.department ? esc(c.department) : "",
+      c.bed_no ? `床号 ${esc(c.bed_no)}` : "",
+    ].filter(Boolean).join(" · ");
+    return `<label class="rc-case-card ${checked ? "active" : ""} ${disabled ? "disabled" : ""}" title="${disabled ? "当前问题范围内没有可导出问题" : "点击选择该病例"}">
+      <input type="checkbox" data-change="rc-case" data-id="${c.id}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
+      <span class="rc-case-card-head">
+        <span class="rc-case-name">${esc(c.patient_name || "（未填姓名）")}</span>
+        <span class="rc-case-code">${esc(c.case_code || "")}</span>
+      </span>
+      ${meta ? `<span class="rc-case-card-meta">${meta}</span>` : ""}
+      <span class="rc-case-counts">${rcCaseCountsHtml(c)}</span>
+      <span class="rc-case-avail">${disabled ? "无可导出" : `本次可导出 ${count} 条`}</span>
+    </label>`;
+  }
   function rcCaseRowsHtml(cases, selected, statuses) {
     const kw = (state.rcKeyword || "").trim().toLowerCase();
     if (!cases.length) {
       return `<div class="empty-hint">${kw ? "没有匹配的病例，请调整搜索关键词。" : "还没有病例，请先在工作台上传并审核病历。"}</div>`;
     }
-    return cases.map((c) => {
-      const count = rcCaseCount(c, statuses);
-      const checked = selected.has(Number(c.id));
-      const disabled = count <= 0;
-      return `<label class="rc-case-row ${checked ? "active" : ""} ${disabled ? "disabled" : ""}">
-        <input type="checkbox" data-change="rc-case" data-id="${c.id}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
-        <span class="rc-case-main">
-          <span class="rc-case-name">${esc(c.patient_name || "（未填姓名）")}</span>
-          <span class="muted xs">${esc(c.case_code || "")}${c.inpatient_no ? " · 住院号 " + esc(c.inpatient_no) : ""}${c.department ? " · " + esc(c.department) : ""}${c.bed_no ? " · 床号 " + esc(c.bed_no) : ""}</span>
-        </span>
-        <span class="rc-case-counts">
-          ${badge(`已确认 ${Number(c.findings_accepted || 0)}`, c.findings_accepted ? "badge-ok" : "badge-muted")}
-          ${badge(`待确认 ${Number(c.findings_pending || 0)}`, c.findings_pending ? "badge-warn" : "badge-muted")}
-          ${badge(`已忽略 ${Number(c.findings_dismissed || 0)}`, "badge-muted")}
-        </span>
-        <span class="rc-case-avail">${disabled ? "无可导出" : `本次可导出 ${count} 条`}</span>
-      </label>`;
-    }).join("");
+    const cardMode = state.rcCaseView === "card";
+    return cases.map((c) => (cardMode ? rcCaseCardHtml(c, selected, statuses) : rcCaseRowHtml(c, selected, statuses))).join("");
   }
   function refreshRcCaseList(options) {
     const listEl = mainEl.querySelector(".rc-case-list");
     if (!listEl) return;
     const statuses = rcSelectedStatuses();
     const selected = new Set((state.rcCaseIds || []).map((x) => Number(x)));
+    listEl.classList.toggle("rc-case-grid", state.rcCaseView === "card");
     listEl.innerHTML = rcCaseRowsHtml(rcFilteredCases(), selected, statuses);
     if (options && options.resetScroll) listEl.scrollTop = 0;
+  }
+  function setRcCaseView(view) {
+    const next = view === "card" ? "card" : "list";
+    if (state.rcCaseView === next) return;
+    state.rcCaseView = next;
+    try { localStorage.setItem("v8.rcCaseView", next); } catch (e) { /* ignore */ }
+    renderRectification();
+    mainEl.querySelector(`[data-action="rc-case-view"][data-view="${next}"]`)?.focus({ preventScroll: true });
   }
   function renderRectification() {
     const prevList = mainEl.querySelector(".rc-case-list");
@@ -3051,6 +3105,7 @@
     const prevWindowScroll = window.scrollY || document.documentElement.scrollTop || 0;
     const statuses = rcSelectedStatuses();
     const selected = new Set((state.rcCaseIds || []).map((x) => Number(x)));
+    const rcCardMode = state.rcCaseView === "card";
     const statusChecks = RC_STATUS_OPTIONS.map(([key, label, hint]) => `<label class="checkbox rc-status-check"><input type="checkbox" data-change="rc-status" data-status="${key}" ${state.rcStatuses[key] ? "checked" : ""}><span><b>${esc(label)}</b> <span class="muted xs">${esc(hint)}</span></span></label>`).join("");
     const caseRows = rcCaseRowsHtml(rcFilteredCases(), selected, statuses);
     const preview = state.rcPreview;
@@ -3104,9 +3159,13 @@
           <button class="btn btn-sm" data-action="rc-case-none">清空选择</button>
           <span class="muted xs">已选 <b id="rcSelectedCount">${selected.size}</b> 个病例</span>
           <span class="spacer"></span>
+          <div class="view-toggle" role="group" aria-label="切换病例展示样式">
+            <button type="button" aria-pressed="${rcCardMode ? "false" : "true"}" data-action="rc-case-view" data-view="list" title="列表视图">${icon("list", 16)}列表</button>
+            <button type="button" aria-pressed="${rcCardMode ? "true" : "false"}" data-action="rc-case-view" data-view="card" title="卡片视图">${icon("grid", 16)}卡片</button>
+          </div>
           <button class="btn btn-primary" id="rcPreviewBtn" data-action="rc-preview" ${selected.size ? "" : "disabled"}>生成按责任人分组预览</button>
         </div>
-        <div class="rc-case-list">
+        <div class="rc-case-list ${rcCardMode ? "rc-case-grid" : ""}">
           ${caseRows}
         </div>
       </div>
@@ -3427,6 +3486,7 @@
       else if (action === "go-skills") navigate("#/skills");
       else if (action === "go-kb") navigate("#/kb");
       else if (action === "go-llm") navigate("#/llm");
+      else if (action === "rc-case-view") setRcCaseView(el.dataset.view);
       else if (action === "rc-case-all") {
         const statuses = rcSelectedStatuses();
         state.rcCaseIds = (state.rcCases || []).filter((c) => rcCaseCount(c, statuses) > 0).map((c) => Number(c.id));
@@ -3588,7 +3648,7 @@
         if (el.checked) set.add(cid); else set.delete(cid);
         state.rcCaseIds = Array.from(set);
         // 只更新局部状态，不重绘整个病例列表，避免滚动条跳回顶部
-        const row = el.closest(".rc-case-row");
+        const row = el.closest(".rc-case-row, .rc-case-card");
         if (row) row.classList.toggle("active", !!el.checked);
         const countEl = document.getElementById("rcSelectedCount");
         if (countEl) countEl.textContent = String(state.rcCaseIds.length);

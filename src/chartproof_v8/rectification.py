@@ -23,7 +23,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import V8Paths
-from .evidence import contains_quote, normalize_quote
+from .evidence import contains_quote, find_quote, normalize_quote
 from .pdf import fangsong_font_path
 from .store import DOC_TYPE_NAMES, V8Store
 from .util import now_iso
@@ -33,7 +33,7 @@ PENDING_SIGNER = "待确认责任人"
 SOURCE_UNLOCATED = "unlocated"
 ALLOWED_STATUSES = ("accepted", "pending", "dismissed")
 DEFAULT_STATUSES = ("accepted",)
-SIGNATURE_CACHE_VERSION = 3
+SIGNATURE_CACHE_VERSION = 4
 OCR_DPI = 250
 
 _NAME_RE = re.compile(r"^[\u4e00-\u9fff·]{2,6}$")
@@ -42,6 +42,19 @@ _LABEL_TEXTS = {
     "出生时间", "操作者", "清点者", "核对者", "执行者", "录入者",
 }
 _ROW_HEADER_TEXTS = ("签名", "签字", "检查者", "检查者签名", "执行者签名", "护士签名", "核对者", "操作者", "记录者", "录入者", "签名/日期")
+_TIME_MARKER_RE = re.compile(r"^\d{1,2}[:：]\d{2}$")
+_DURATION_MARKER_RE = re.compile(r"^(?:\d+(?:小时|时|分钟|分))+$")
+_LEADING_DATE_RE = re.compile(r"^\d{4}[.\-/年]\d{1,2}[.\-/月]\d{1,2}日?$")
+_GLUED_DATETIME_RE = re.compile(r"^(\d{4}[-./年]\d{1,2}[-./月])(\d{2,4})[:：](\d{2})(?!\d)(.*)$", re.S)
+_DATETIME_PREFIX_RE = re.compile(
+    r"^("
+    r"\d{4}[-./年]\d{1,2}[-./月]\d{1,2}日?\s+\d{1,2}[:：]\d{2}"
+    r"|\d{1,2}[-./月]\d{1,2}日?\s+\d{1,2}[:：]\d{2}"
+    r"|\d{1,2}[:：]\d{2}"
+    r")\s+(\S.*)$",
+    re.S,
+)
+_MARKER_X_RATIO = 0.32
 _TABLE_HEADER_WORDS = ("日期", "时间", "备注", "签名", "项目", "内容", "单位", "宫缩", "胎心", "胎动", "血压", "体温", "脉搏", "呼吸", "入量", "出量", "尿量", "姓名", "床号", "性别", "年龄")
 _BOTTOM_ROLE_PRIORITY = {"记录者签名": 0, "接生者": 1, "操作者/清点者": 2, "助产士": 3, "医师": 4, "巡回者": 5, "督导者": 6, "清宫者": 7}
 
@@ -394,13 +407,127 @@ def _extract_bottom_signers(
     return _dedupe_signers(signers)
 
 
+def _marker_center_tolerance(markers: list[float]) -> float:
+    """签名行/文字行归属记录时允许高于记录时间标记的距离（记录内首行可能略高于时间文字）。"""
+    pitches = sorted(b - a for a, b in zip(markers, markers[1:]) if b - a > 1.0)
+    if not pitches:
+        return 12.0
+    median = pitches[len(pitches) // 2]
+    return min(12.0, max(6.0, median * 0.6))
+
+
+def _pick_record_signer(members: list[dict[str, Any]]) -> dict[str, Any] | None:
+    """同一条记录内可能有多行签名（OCR 写法略有差异），按累计置信度选一个代表姓名。"""
+    totals: dict[str, dict[str, Any]] = {}
+    for signer in members:
+        name = str(signer.get("name") or "")
+        box = signer.get("bbox")
+        if not name or not box or len(box) != 4:
+            continue
+        score = float(signer.get("score") or 0.0)
+        cy = (float(box[1]) + float(box[3])) / 2
+        item = totals.get(name)
+        if item is None:
+            item = {"name": name, "total": 0.0, "best_score": -1.0, "earliest": cy, "best": signer}
+            totals[name] = item
+        item["total"] += score
+        if score > item["best_score"]:
+            item["best_score"] = score
+            item["best"] = signer
+        if cy < item["earliest"]:
+            item["earliest"] = cy
+    if not totals:
+        return None
+    best = max(totals.values(), key=lambda it: (round(it["total"], 4), it["best_score"], -it["earliest"]))
+    return {"name": best["name"], "score": round(best["best_score"], 3)}
+
+
+def _extract_record_signers(
+    words: list[Any],
+    row_signers: list[dict[str, Any]],
+    header_bottom: float,
+    page_width: float,
+    page_height: float,
+) -> list[dict[str, Any]]:
+    """按左侧时间列（或产后观察的“15分钟/1小时”）把页面切成记录，每条记录只保留一个代表签名。
+
+    待产记录、产程观察、危重单等常把一条记录的内容分成多行，每行都签同一个护士（OCR 写法略有差异）；
+    一条记录从左侧时间标记开始，直到下一条记录的时间标记。记录签名覆盖该记录全部纵向范围，
+    证据命中记录内任意一行都能归属到这条记录的护士。
+    """
+    if not row_signers:
+        return []
+    centers: list[float] = []
+    for word in words:
+        text = re.sub(r"\s+", "", str(word[4] or ""))
+        if not (_TIME_MARKER_RE.match(text) or _DURATION_MARKER_RE.match(text)):
+            continue
+        x0, y0, x1, y1 = float(word[0]), float(word[1]), float(word[2]), float(word[3])
+        if (x0 + x1) / 2 > page_width * _MARKER_X_RATIO:
+            continue
+        if y0 < header_bottom - 1.0 or y1 > page_height - 18.0:
+            continue
+        centers.append((y0 + y1) / 2)
+    centers.sort()
+    markers: list[float] = []
+    for cy in centers:
+        if markers and abs(cy - markers[-1]) <= 6.0:
+            continue
+        markers.append(cy)
+    if not markers:
+        return []
+    tol = _marker_center_tolerance(markers)
+    boundaries = [cy - tol for cy in markers]
+    groups: dict[int, list[dict[str, Any]]] = defaultdict(list)
+    for signer in row_signers:
+        box = signer.get("bbox")
+        if not box or len(box) != 4:
+            continue
+        cy = (float(box[1]) + float(box[3])) / 2
+        idx = -1
+        for i, boundary in enumerate(boundaries):
+            if cy >= boundary:
+                idx = i
+            else:
+                break
+        groups[idx].append(signer)
+    records: list[dict[str, Any]] = []
+    for idx in sorted(groups):
+        members = groups[idx]
+        rep = _pick_record_signer(members)
+        if not rep:
+            continue
+        if idx < 0:
+            # 第一处时间标记之前：上一条记录跨页延续到本页的部分
+            start = header_bottom
+            end = boundaries[0]
+        else:
+            start = max(header_bottom, boundaries[idx])
+            end = boundaries[idx + 1] if idx + 1 < len(boundaries) else page_height
+        if end <= start:
+            continue
+        x0 = min(float(s["bbox"][0]) for s in members)
+        x1 = max(float(s["bbox"][2]) for s in members)
+        records.append(
+            {
+                "name": rep["name"],
+                "score": rep["score"],
+                "bbox": [round(x0, 2), round(start, 2), round(x1, 2), round(end, 2)],
+                "role": "row",
+                "source": "row",
+                "record": True,
+            }
+        )
+    return records
+
+
 def _extract_page_signers(pdf_path: Path, page_index: int, engine: Any) -> dict[str, Any]:
     import pymupdf
 
     doc = pymupdf.open(str(pdf_path))
     try:
         if not (1 <= page_index <= len(doc)):
-            return {"row_signers": [], "bottom_signers": []}
+            return {"row_signers": [], "record_signers": [], "bottom_signers": []}
         page = doc[page_index - 1]
         words = page.get_text("words")
         page_width, page_height = float(page.rect.width), float(page.rect.height)
@@ -424,6 +551,7 @@ def _extract_page_signers(pdf_path: Path, page_index: int, engine: Any) -> dict[
         if peers:
             row_headers.append(word)
     row_headers = _dedupe_words(row_headers)
+    header_bottom = max((float(word[3]) for word in row_headers), default=0.0)
 
     row_signers: list[dict[str, Any]] = []
     image = None
@@ -466,11 +594,18 @@ def _extract_page_signers(pdf_path: Path, page_index: int, engine: Any) -> dict[
                     }
                 )
         row_signers = _dedupe_signers(row_signers)
+    record_signers = _extract_record_signers(words, row_signers, header_bottom, page_width, page_height)
     if image is None:
         image, _pw, _ph = _render_page_image(pdf_path, page_index)
         scale = image.width / max(page_width, 1.0)
     bottom_signers = _extract_bottom_signers(engine, image, scale, words, page_width, page_height)
-    return {"row_signers": row_signers, "bottom_signers": bottom_signers, "page_width": page_width, "page_height": page_height}
+    return {
+        "row_signers": row_signers,
+        "record_signers": record_signers,
+        "bottom_signers": bottom_signers,
+        "page_width": page_width,
+        "page_height": page_height,
+    }
 
 
 def _signature_cache_file(paths: V8Paths, document_id: int) -> Path:
@@ -594,8 +729,107 @@ def _header_only_tokens(tokens: list[str], core: str) -> bool:
     return has_label and all(len(tk) <= 14 for tk in tokens)
 
 
+def _table_row_group_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """把同一表格行内上下略错位的文字块（如日期列略高于时间列）合并为一行，用于跨列证据匹配。"""
+    rows: list[dict[str, Any]] = []
+    ordered = sorted(items, key=lambda it: ((float(it["bbox"][1]) + float(it["bbox"][3])) / 2, float(it["bbox"][0])))
+    for item in ordered:
+        box = item["bbox"]
+        mid = (float(box[1]) + float(box[3])) / 2
+        height = max(float(box[3]) - float(box[1]), 0.004)
+        row = next((r for r in rows if abs(r["mid"] - mid) <= max(height, r["h"]) * 1.15), None)
+        if row is None:
+            row = {"mid": mid, "h": height, "items": [], "mid_sum": 0.0}
+            rows.append(row)
+        row["items"].append(item)
+        row["mid_sum"] += mid
+        row["mid"] = row["mid_sum"] / len(row["items"])
+        row["h"] = max(row["h"], height)
+    return rows
+
+
+def _row_reading_items(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """按表格列从左到右、同一列内从上到下排序，尽量还原表格单元格原文顺序。"""
+    ordered = sorted(items, key=lambda it: (float(it["bbox"][0]), float(it["bbox"][1])))
+    columns: list[list[dict[str, Any]]] = []
+    for item in ordered:
+        x0 = float(item["bbox"][0])
+        if columns and x0 - float(columns[-1][0]["bbox"][0]) <= 0.03:
+            columns[-1].append(item)
+        else:
+            columns.append([item])
+    out: list[dict[str, Any]] = []
+    for column in columns:
+        out.extend(sorted(column, key=lambda it: (float(it["bbox"][1]), float(it["bbox"][0]))))
+    return out
+
+
+def _strip_leading_date(core: str) -> str:
+    """去掉证据开头只印在首行的日期（如“2026.1 2.23 08:00 ...”中跨行的日期单元格）。"""
+    parts = core.split()
+    for count in (1, 2):
+        if len(parts) <= count:
+            break
+        if _LEADING_DATE_RE.match("".join(parts[:count])):
+            return " ".join(parts[count:])
+    return core
+
+
+def _split_glued_datetime(core: str) -> list[str]:
+    """拆开粘连的“日期+时间”（如 2026-12-0113:04），还原表格相邻单元格之间的空格边界。"""
+    match = _GLUED_DATETIME_RE.match(core)
+    if not match:
+        return []
+    head, digits, minutes, tail = match.groups()
+    out: list[str] = []
+    for day_len in (2, 1):
+        hour = digits[day_len:]
+        if day_len > len(digits) or len(hour) not in (1, 2):
+            continue
+        if not 1 <= int(digits[:day_len]) <= 31 or int(hour) > 23:
+            continue
+        out.append(f"{head}{digits[:day_len]} {hour}:{minutes}{tail}")
+    return out
+
+
+def _evidence_variants(core: str) -> list[str]:
+    """证据的排版容错变体：跨行日期只印在首行、日期与时间粘连等文字提取差异。"""
+    variants: list[str] = []
+
+    def add(value: str) -> None:
+        if value and value != core and value not in variants:
+            variants.append(value)
+
+    stripped = _strip_leading_date(core)
+    add(stripped)
+    for base in (core, stripped):
+        if not base:
+            continue
+        for alt in _split_glued_datetime(base):
+            add(alt)
+            add(_strip_leading_date(alt))
+        parts = re.split(r"([|｜])", base)
+        for i, part in enumerate(parts):
+            if not part or part in ("|", "｜"):
+                continue
+            split = _split_glued_datetime(part)
+            if split:
+                add("".join(parts[:i] + [split[0]] + parts[i + 1 :]))
+    # 证据“日期时间 + 备注”连写、但表格中二者之间还隔着胎心/宫缩等数值列时，按单元格分别匹配。
+    for base in list(variants) + [core]:
+        match = _DATETIME_PREFIX_RE.match(base)
+        if match:
+            add(f"{match.group(1)}|{match.group(2)}")
+    return variants
+
+
 def _finding_hit_blocks(blocks: list[dict[str, Any]], finding: dict[str, Any]) -> list[dict[str, Any]]:
-    """按问题证据匹配页面文字块，返回命中块（用于把问题定位到具体表格行）。"""
+    """按问题证据匹配页面文字块，返回命中块（用于把问题定位到具体记录行）。
+
+    优先沿用严格规则：整段证据必须落在同一行且命中行唯一。找不到时再按表格行（允许同一行各列
+    上下错位、单元格多行）和相邻行拼接匹配，支持跨多行的备注/护理记录，以及被拆到两行的日期。
+    重复出现或存在多种匹配时不猜测，返回空。
+    """
     out: list[dict[str, Any]] = []
     if not blocks:
         return out
@@ -615,8 +849,113 @@ def _finding_hit_blocks(blocks: list[dict[str, Any]], finding: dict[str, Any]) -
         indexed.append((idx, block, normalize_quote(text), box))
     if not indexed:
         return out
-    # 不在重复记录中任选一行：必须整段在同一行成立，且命中行唯一。
-    rows = _row_group_items([{"block": block, "norm": norm, "bbox": box} for _, block, norm, box in indexed if norm])
+    items = [{"idx": idx, "block": block, "norm": norm, "bbox": box} for idx, block, norm, box in indexed if norm]
+    if not items:
+        return out
+
+    def build_rows(grouped: list[dict[str, Any]], *, reading: bool) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for row in grouped:
+            row_items = _row_reading_items(row["items"]) if reading else sorted(row["items"], key=lambda it: it["bbox"][0])
+            joined = normalize_quote("|".join(it["norm"] for it in row_items))
+            if joined:
+                rows.append({"mid": row["mid"], "items": row_items, "joined": joined})
+        rows.sort(key=lambda r: r["mid"])
+        return rows
+
+    strict_rows = build_rows(_row_group_items(items), reading=False)
+    table_rows = build_rows(_table_row_group_items(items), reading=True)
+
+    def anchor_tier(span_rows: list[dict[str, Any]], tokens: list[str], quote: str, *, pipe: bool) -> int:
+        """证据开头在候选首行中的锚定程度：2=位于首行开头，1=位于首行内，0=不在首行。"""
+        if not span_rows:
+            return 0
+        first = span_rows[0]["joined"]
+        if pipe:
+            if not tokens:
+                return 0
+            if first.startswith(tokens[0]):
+                return 2
+            return 1 if contains_quote(first, tokens[0]) else 0
+        if first.startswith(quote) or (len(first) >= 2 and quote.startswith(first)):
+            return 2
+        return 1 if find_quote(first, quote[: min(len(quote), 8)]) >= 0 else 0
+
+    def match_rows(rows: list[dict[str, Any]], tokens: list[str], quote: str, *, pipe: bool) -> list[tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        if pipe:
+            return [([r], r["items"]) for r in rows if all(contains_quote(r["joined"], tk) for tk in tokens)]
+        return [([r], r["items"]) for r in rows if contains_quote(r["joined"], quote)]
+
+    def match_spans(rows: list[dict[str, Any]], tokens: list[str], quote: str, *, pipe: bool) -> list[tuple[list[dict[str, Any]], list[dict[str, Any]]]]:
+        def ok(text: str) -> bool:
+            if pipe:
+                return all(contains_quote(text, tk) for tk in tokens)
+            return contains_quote(text, quote)
+
+        spans: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]] = []
+        n = len(rows)
+        for i in range(n):
+            for j in range(i + 1, n):
+                joined = normalize_quote("|".join(r["joined"] for r in rows[i : j + 1]))
+                if not ok(joined):
+                    continue
+                if j - i >= 2:
+                    left = normalize_quote("|".join(r["joined"] for r in rows[i:j]))
+                    right = normalize_quote("|".join(r["joined"] for r in rows[i + 1 : j + 1]))
+                    if ok(left) or ok(right):
+                        continue
+                spans.append((rows[i : j + 1], [it for r in rows[i : j + 1] for it in r["items"]]))
+        return spans
+
+    def judge(cands: list[tuple[list[dict[str, Any]], list[dict[str, Any]]]], tokens: list[str], quote: str, *, pipe: bool) -> tuple[str, list[dict[str, Any]]]:
+        """唯一命中 / 多种匹配（不猜测）/ 未找到；重复文本被证据开头锚定到唯一候选时仍可区分。"""
+        if not cands:
+            return "none", []
+        if len(cands) == 1:
+            return "hit", cands[0][1]
+        tiers = [anchor_tier(span_rows, tokens, quote, pipe=pipe) for span_rows, _ in cands]
+        best = max(tiers)
+        if best > 0:
+            kept = [items for (_, items), tier in zip(cands, tiers) if tier == best]
+            if len(kept) == 1:
+                return "hit", kept[0]
+        return "ambiguous", []
+
+    def search(tokens: list[str], quote: str, *, pipe: bool) -> tuple[str, list[dict[str, Any]]]:
+        for cands in (
+            match_rows(strict_rows, tokens, quote, pipe=pipe),
+            match_rows(table_rows, tokens, quote, pipe=pipe),
+            match_spans(table_rows, tokens, quote, pipe=pipe),
+        ):
+            state, items = judge(cands, tokens, quote, pipe=pipe)
+            if state != "none":
+                return state, items
+        return "none", []
+
+    def locate_quote(tokens: list[str], core: str, *, pipe: bool) -> list[list[dict[str, Any]]] | None:
+        """返回命中候选（每个候选是一组文字块）；None 表示本段证据在页面中找不到。"""
+        quote = tokens[0] if tokens else normalize_quote(core)
+        if not quote:
+            return None
+        state, items = search(tokens, quote, pipe=pipe)
+        if state == "hit":
+            return [items]
+        if state == "ambiguous":
+            return []
+        for alt in _evidence_variants(core):
+            alt_tokens = [normalize_quote(t) for t in re.split(r"[|｜]", alt) if normalize_quote(t)]
+            alt_pipe = len(alt_tokens) >= 2
+            alt_quote = alt_tokens[0] if alt_tokens else normalize_quote(alt)
+            if not alt_quote or alt_quote == quote:
+                continue
+            state, items = search(alt_tokens, alt_quote, pipe=alt_pipe)
+            if state == "hit":
+                return [items]
+            if state == "ambiguous":
+                return []
+        return None
+
+    seen: set[int] = set()
     for raw_seg in re.split(r"[；;\n]+", raw):
         core = _strip_evidence_citations(raw_seg)
         if not core:
@@ -624,17 +963,19 @@ def _finding_hit_blocks(blocks: list[dict[str, Any]], finding: dict[str, Any]) -
         tokens = [normalize_quote(t) for t in re.split(r"[|｜]", core) if normalize_quote(t)]
         if _header_only_tokens(tokens, core) or len(_norm_text(core)) < 2:
             return []
-        matches = []
-        for row in rows:
-            items = sorted(row["items"], key=lambda item: item["bbox"][0])
-            joined = normalize_quote("|".join(it["norm"] for it in items))
-            if tokens and all(contains_quote(joined, tk) for tk in tokens):
-                matches.append(items)
-        if len(matches) != 1:
-            if not matches and not finding.get("document_id"):
+        hits = locate_quote(tokens, core, pipe=len(tokens) >= 2)
+        if hits is None:
+            if not finding.get("document_id"):
                 continue  # 跨文书的另一段证据可来自其他页
             return []
-        out.extend(it["block"] for it in matches[0])
+        if not hits:
+            return []
+        for row_items in hits:
+            for it in row_items:
+                if it["idx"] in seen:
+                    continue
+                seen.add(it["idx"])
+                out.append(it["block"])
     return out
 
 
@@ -653,20 +994,24 @@ def _primary_bottom_signer(bottom_signers: list[dict[str, Any]]) -> dict[str, An
 
 
 def _signer_from_row_hits(row_signers: list[dict[str, Any]], hit_blocks: list[dict[str, Any]]) -> dict[str, Any] | None:
-    """按证据命中的记录行匹配该行签名；定位不到记录行时返回 None，不按出现次数或位置猜测责任人。"""
+    """按证据命中的文字块匹配记录签名；定位不到记录或跨多个不同签名时返回 None，不猜测责任人。"""
     if not row_signers or not hit_blocks:
         return None
     confirmed: dict[str, dict[str, Any]] = {}
     for hit in hit_blocks:
         box = hit["bbox"]
         mid = (box[1] + box[3]) / 2
-        # 签名和文字的中心须在同一行附近，禁止沿用上一条记录的签名。
+        # 记录级签名覆盖整条记录（多行内容同一护士）；逐行签名要求中心在同一行附近。
         candidates = []
         for signer in row_signers:
             sb = signer["bbox"]
-            tolerance = max(8.0, min(14.0, 0.75 * max(box[3] - box[1], sb[3] - sb[1])))
-            if abs((sb[1] + sb[3]) / 2 - mid) <= tolerance:
-                candidates.append(signer)
+            if signer.get("record"):
+                if sb[1] - 0.5 <= mid <= sb[3] + 0.5:
+                    candidates.append(signer)
+            else:
+                tolerance = max(8.0, min(14.0, 0.75 * max(box[3] - box[1], sb[3] - sb[1])))
+                if abs((sb[1] + sb[3]) / 2 - mid) <= tolerance:
+                    candidates.append(signer)
         if not candidates:
             return None
         for signer in candidates:
@@ -713,7 +1058,8 @@ def _locate_row_signer(
     page = store.get_page(int(document_id), int(page_index))
     blocks = page.get("blocks") if page else []
     hit_blocks = _hit_blocks_in_page_points(_finding_hit_blocks(blocks or [], finding), page_signers)
-    row = _signer_from_row_hits(page_signers.get("row_signers") or [], hit_blocks)
+    signers = page_signers.get("record_signers") or page_signers.get("row_signers") or []
+    row = _signer_from_row_hits(signers, hit_blocks)
     if not row:
         return None
     return {"name": row["name"], "score": row.get("score", 0.0), "source": source, "role": row.get("role") or "row"}
@@ -953,6 +1299,22 @@ def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[
 
 # ------------------------------------------------------------------ 预览与归组
 
+_STATUS_TIME_LABELS = {"accepted": "确认时间", "dismissed": "忽略时间", "pending": "生成时间"}
+
+
+def _finding_status_time(finding: dict[str, Any]) -> str:
+    """问题状态最近一次变更时间（已确认问题即确认时间）；旧库无该字段时退回创建时间。"""
+    return str(finding.get("status_updated_at") or finding.get("created_at") or "")
+
+
+def _status_time_label(status: Any) -> str:
+    return _STATUS_TIME_LABELS.get(str(status or "pending"), "状态时间")
+
+
+def _format_status_time(value: Any) -> str:
+    return str(value or "").replace("T", " ").strip()[:19]
+
+
 def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str, Any] | None = None) -> dict[str, Any]:
     case_id = int(finding.get("case_id") or 0)
     case = store.get_case(case_id) if case_id else None
@@ -995,6 +1357,8 @@ def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str,
         "evidence": str(finding.get("evidence") or ""),
         "evidence_verified": bool(finding.get("evidence_verified")),
         "status": str(finding.get("status") or "pending"),
+        "status_updated_at": str(finding.get("status_updated_at") or ""),
+        "created_at": str(finding.get("created_at") or ""),
     }
     if doc_id:
         dto["location"] = f"{dto['document_title']} 第 {dto['page_index']} 页"
@@ -1138,7 +1502,9 @@ def build_rectification_preview(
     group_items: list[dict[str, Any]] = []
     for bucket in buckets.values():
         findings = bucket["findings"]
-        findings.sort(key=lambda f: (severity_rank.get(f["severity"], 9), f["case_id"], f["document_id"] or 0, f["page_index"] or 0, f["id"]))
+        findings.sort(key=lambda f: (severity_rank.get(f["severity"], 9), f["document_id"] or 0, f["page_index"] or 0, f["id"]))
+        # 与导入后的病例列表排序保持一致（最新导入的病例在前），同一病例内按严重度/文书/页码/问题 ID；确认时间不影响顺序
+        findings.sort(key=lambda f: -f["case_id"])
         cases = {f["case_id"] for f in findings}
         scores = [float(f.get("signer_score") or 0.0) for f in findings if f.get("signer_source") not in ("unknown", "unlocated", "row_fallback", "bottom_fallback")]
         notes = bucket["match_notes"]
@@ -1263,22 +1629,15 @@ def _render_group_pdf(signer_name: str, findings: list[dict[str, Any]], generate
     ordered = sorted(
         findings,
         key=lambda f: (
-            str(f.get("case_code") or ""),
-            int(f.get("case_id") or 0),
+            -int(f.get("case_id") or 0),
             severity_rank.get(str(f.get("severity") or "低"), 9),
             int(f.get("document_id") or 0),
-            int(f.get("page_index") or 1),
+            int(f.get("page_index") or 0),
             int(f.get("id") or 0),
         ),
     )
-    case_order: list[int] = []
-    by_case: dict[int, list[dict[str, Any]]] = defaultdict(list)
-    for f in ordered:
-        cid = int(f.get("case_id") or 0)
-        if cid not in by_case:
-            case_order.append(cid)
-        by_case[cid].append(f)
-    case_count = len(case_order)
+    # 整份通知单的排序与病例列表保持一致：最新导入的病例在前，同一病例内按严重度/文书/页码/问题 ID；确认时间不影响顺序
+    case_count = len({int(f.get("case_id") or 0) for f in ordered})
     generated_text = str(generated_at or "").replace("T", " ")[:19]
 
     title_style = ParagraphStyle("title", fontName=font, fontSize=18, leading=24, alignment=1, spaceAfter=6, textColor=colors.HexColor("#0f172a"), wordWrap="CJK", keepWithNext=True)
@@ -1301,35 +1660,40 @@ def _render_group_pdf(signer_name: str, findings: list[dict[str, Any]], generate
     ]
 
     seq = 0
-    for case_id in case_order:
-        items = by_case[case_id]
-        first = items[0]
-        case_parts = [f"病例：{first.get('patient_name') or '（未填姓名）'}"]
-        if first.get("case_code"):
-            case_parts.append(f"病例编号：{first['case_code']}")
-        if first.get("inpatient_no"):
-            case_parts.append(f"住院号/病案号：{first['inpatient_no']}")
-        if first.get("department"):
-            case_parts.append(f"科室：{first['department']}")
-        if first.get("bed_no"):
-            case_parts.append(f"床号：{first['bed_no']}")
-        story.append(_pdf_paragraph("　｜　".join(case_parts), case_style))
-        for f in items:
-            seq += 1
-            severity = str(f.get("severity") or "低")
-            color = "#b91c1c" if severity == "高" else ("#b45309" if severity == "中" else "#1d4ed8")
-            safe_title = html.escape(str(f.get("title") or "未命名问题"))
-            header_html = f"<font color='{color}'>【{html.escape(severity)} · {html.escape(str(f.get('category') or '其他'))}】</font> {seq}. {safe_title}"
-            story.append(Paragraph(header_html, finding_title_style))
-            doc_line = f"所属文书：{f['location']}　（{f.get('doc_type_name') or '—'}）"
-            story.append(_pdf_paragraph(doc_line, sub_style))
-            story.append(_pdf_paragraph(f"问题说明：{f.get('reason') or '—'}", body_style))
-            story.append(_pdf_paragraph(f"整改建议：{f.get('suggestion') or '请核对 HIS 原始记录并按规范修改。'}", body_style))
-            evidence = str(f.get("evidence") or "").strip()
-            if len(evidence) > 600:
-                evidence = evidence[:600] + "…"
-            story.append(_pdf_paragraph(f"原文依据：{evidence or '—'}", sub_style))
-            story.append(Spacer(1, 2.5))
+    prev_case_id: int | None = None
+    for f in ordered:
+        case_id = int(f.get("case_id") or 0)
+        # 同一病例的问题连续排列，按病例切换输出病例抬头
+        if case_id != prev_case_id:
+            case_parts = [f"病例：{f.get('patient_name') or '（未填姓名）'}"]
+            if f.get("case_code"):
+                case_parts.append(f"病例编号：{f['case_code']}")
+            if f.get("inpatient_no"):
+                case_parts.append(f"住院号/病案号：{f['inpatient_no']}")
+            if f.get("department"):
+                case_parts.append(f"科室：{f['department']}")
+            if f.get("bed_no"):
+                case_parts.append(f"床号：{f['bed_no']}")
+            story.append(_pdf_paragraph("　｜　".join(case_parts), case_style))
+            prev_case_id = case_id
+        seq += 1
+        severity = str(f.get("severity") or "低")
+        color = "#b91c1c" if severity == "高" else ("#b45309" if severity == "中" else "#1d4ed8")
+        safe_title = html.escape(str(f.get("title") or "未命名问题"))
+        header_html = f"<font color='{color}'>【{html.escape(severity)} · {html.escape(str(f.get('category') or '其他'))}】</font> {seq}. {safe_title}"
+        story.append(Paragraph(header_html, finding_title_style))
+        doc_line = f"所属文书：{f['location']}　（{f.get('doc_type_name') or '—'}）"
+        story.append(_pdf_paragraph(doc_line, sub_style))
+        status_time = _format_status_time(_finding_status_time(f))
+        if status_time:
+            story.append(_pdf_paragraph(f"{_status_time_label(f.get('status'))}：{status_time}", sub_style))
+        story.append(_pdf_paragraph(f"问题说明：{f.get('reason') or '—'}", body_style))
+        story.append(_pdf_paragraph(f"整改建议：{f.get('suggestion') or '请核对 HIS 原始记录并按规范修改。'}", body_style))
+        evidence = str(f.get("evidence") or "").strip()
+        if len(evidence) > 600:
+            evidence = evidence[:600] + "…"
+        story.append(_pdf_paragraph(f"原文依据：{evidence or '—'}", sub_style))
+        story.append(Spacer(1, 2.5))
     story.append(HRFlowable(width="100%", thickness=0.6, color=colors.HexColor("#cbd5e1"), spaceBefore=9, spaceAfter=3))
     story.append(_pdf_paragraph("整改确认：责任人签字：____________________　　日期：________年____月____日", confirm_style))
     story.append(_pdf_paragraph("（本单由护士长按责任人分别下发，整改完成后请签字交回）", meta_style))

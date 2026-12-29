@@ -809,3 +809,347 @@ def test_ocr_engine_reads_chinese_name_repeatedly():
     assert first and second, "重复调用 OCR 引擎不应因参数状态残留而返回空结果"
     assert any("张" in line["text"] or "三" in line["text"] for line in first)
     assert any("张" in line["text"] or "三" in line["text"] for line in second)
+
+
+def _record_signers(records: list[tuple[str, float, float]], page_width: float = 600.0, page_height: float = 800.0) -> dict:
+    return {
+        "row_signers": [
+            {"name": name, "score": 0.95, "bbox": [430.0, y0 + 4.0, 490.0, y0 + 16.0], "role": "row", "source": "row"}
+            for name, y0, y1 in records
+        ],
+        "record_signers": [
+            {"name": name, "score": 0.95, "bbox": [430.0, y0, 490.0, y1], "role": "row", "source": "row", "record": True}
+            for name, y0, y1 in records
+        ],
+        "bottom_signers": [],
+        "page_width": page_width,
+        "page_height": page_height,
+    }
+
+
+def test_extract_record_signers_groups_multiline_record_by_marker():
+    """待产记录等多行一条记录：按左侧时间/时长标记切成记录，每条记录只取一个代表护士。"""
+    words = [
+        (30.0, 115.0, 70.0, 125.0, "08:00"),
+        (30.0, 175.0, 70.0, 185.0, "09:00"),
+        (30.0, 235.0, 70.0, 245.0, "45分钟"),
+        (30.0, 295.0, 90.0, 305.0, "1小时15分钟"),
+        (450.0, 115.0, 490.0, 125.0, "08:00"),  # 右侧同数字文字不是左侧时间标记
+        (30.0, 400.0, 70.0, 410.0, "备注"),
+    ]
+    row_signers = [
+        {"name": "王前", "score": 0.9, "bbox": [430.0, 74.0, 490.0, 86.0]},  # 首条时间前的跨页延续段
+        {"name": "张甲", "score": 0.95, "bbox": [430.0, 114.0, 490.0, 126.0]},
+        {"name": "张甲", "score": 0.91, "bbox": [430.0, 134.0, 490.0, 146.0]},
+        {"name": "张佳", "score": 0.70, "bbox": [430.0, 154.0, 490.0, 166.0]},  # 同一护士的 OCR 写法差异
+        {"name": "李乙", "score": 0.93, "bbox": [430.0, 174.0, 490.0, 186.0]},
+        {"name": "李乙", "score": 0.93, "bbox": [430.0, 194.0, 490.0, 206.0]},
+        {"name": "赵丙", "score": 0.92, "bbox": [430.0, 234.0, 490.0, 246.0]},
+        {"name": "钱丁", "score": 0.92, "bbox": [430.0, 294.0, 490.0, 306.0]},
+    ]
+    records = rectification._extract_record_signers(
+        words, row_signers, header_bottom=60.0, page_width=600.0, page_height=800.0
+    )
+    assert [(r["name"], r["bbox"][1], r["bbox"][3]) for r in records] == [
+        ("王前", 60.0, 108.0),
+        ("张甲", 108.0, 168.0),
+        ("李乙", 168.0, 228.0),
+        ("赵丙", 228.0, 288.0),
+        ("钱丁", 288.0, 800.0),
+    ]
+    assert all(r["record"] is True for r in records)
+    assert records[1]["score"] == 0.95
+
+
+def test_finding_hit_blocks_matches_multiline_note_and_glued_datetime():
+    blocks = [
+        {"text": "08:00", "bbox": [0.05, 0.20, 0.12, 0.215]},
+        {"text": "给予阿托西班68.25mg", "bbox": [0.30, 0.20, 0.60, 0.215]},
+        {"text": "静脉泵入无不良反应", "bbox": [0.30, 0.225, 0.60, 0.24]},
+        {"text": "09:00", "bbox": [0.05, 0.30, 0.12, 0.315]},
+        {"text": "胎心140", "bbox": [0.30, 0.30, 0.60, 0.315]},
+    ]
+    hit = rectification._finding_hit_blocks(blocks, {"evidence": "给予阿托西班68.25mg 静脉泵入无不良反应"})
+    assert {b["text"] for b in hit} == {"08:00", "给予阿托西班68.25mg", "静脉泵入无不良反应"}
+
+    blocks2 = [
+        {"text": "2026-12-01", "bbox": [0.05, 0.30, 0.15, 0.315]},
+        {"text": "13:04", "bbox": [0.16, 0.30, 0.22, 0.315]},
+        {"text": "给予阿托西班68.25mg", "bbox": [0.25, 0.30, 0.55, 0.315]},
+        {"text": "入液24ml/h静脉泵入", "bbox": [0.25, 0.325, 0.55, 0.34]},
+        {"text": "2026-12-01", "bbox": [0.05, 0.40, 0.15, 0.415]},
+        {"text": "17:00", "bbox": [0.16, 0.40, 0.22, 0.415]},
+        {"text": "146", "bbox": [0.23, 0.40, 0.27, 0.415]},
+        {"text": "无", "bbox": [0.28, 0.40, 0.30, 0.415]},
+        {"text": "好", "bbox": [0.31, 0.40, 0.33, 0.415]},
+        {"text": "阿托西班以8ml/", "bbox": [0.40, 0.40, 0.70, 0.415]},
+        {"text": "h静脉泵入顺利未", "bbox": [0.40, 0.425, 0.70, 0.44]},
+    ]
+    glued = rectification._finding_hit_blocks(
+        blocks2, {"evidence": "2026-12-0113:04 给予阿托西班68.25mg 入液24ml/h静脉泵入"}
+    )
+    assert {b["text"] for b in glued} == {"2026-12-01", "13:04", "给予阿托西班68.25mg", "入液24ml/h静脉泵入"}
+    # 证据把日期时间与备注连写，但表格中间还隔着胎心/宫缩等数值列
+    skipped = rectification._finding_hit_blocks(
+        blocks2, {"evidence": "2026-12-0117:00 阿托西班以8ml/ h静脉泵入顺利"}
+    )
+    assert {b["text"] for b in skipped} == {"2026-12-01", "17:00", "146", "无", "好", "阿托西班以8ml/", "h静脉泵入顺利未"}
+
+
+def test_finding_hit_blocks_anchors_duplicate_text_to_record_start():
+    blocks = [
+        {"text": "02:00", "bbox": [0.05, 0.20, 0.12, 0.215]},
+        {"text": "巡视病房，孕妇睡眠状态，呼吸平稳留陪", "bbox": [0.30, 0.20, 0.80, 0.215]},
+        {"text": "人，继续观察病情变化。", "bbox": [0.30, 0.225, 0.80, 0.24]},
+        {"text": "04:00", "bbox": [0.05, 0.30, 0.12, 0.315]},
+        {"text": "巡视病房，孕妇睡眠状态，呼吸平稳留陪", "bbox": [0.30, 0.30, 0.80, 0.315]},
+        {"text": "人，继续观察病情变化。", "bbox": [0.30, 0.325, 0.80, 0.34]},
+    ]
+    hit = rectification._finding_hit_blocks(
+        blocks, {"evidence": "|04:00|巡视病房，孕妇睡眠状态，呼吸平稳留陪 人，继续观察病情变化。|"}
+    )
+    assert len(hit) == 3 and all(b["bbox"][1] >= 0.30 for b in hit)
+    # 证据没有时间开头时两段完全相同的记录无法区分，不猜测
+    assert not rectification._finding_hit_blocks(
+        blocks, {"evidence": "|巡视病房，孕妇睡眠状态，呼吸平稳留陪 人，继续观察病情变化。|"}
+    )
+
+
+def test_finding_hit_blocks_merges_staggered_table_row_cells():
+    blocks = [
+        {"text": "2026-12-01", "bbox": [0.05, 0.200, 0.15, 0.212]},
+        {"text": "36.5", "bbox": [0.20, 0.208, 0.27, 0.220]},
+        {"text": "08:00", "bbox": [0.30, 0.214, 0.38, 0.226]},
+        {"text": "2026-12-01", "bbox": [0.05, 0.300, 0.15, 0.312]},
+        {"text": "37.2", "bbox": [0.20, 0.308, 0.27, 0.320]},
+        {"text": "14:00", "bbox": [0.30, 0.314, 0.38, 0.326]},
+    ]
+    hit = rectification._finding_hit_blocks(blocks, {"evidence": "|2026-12-01|36.5|08:00|"})
+    assert {b["text"] for b in hit} == {"2026-12-01", "36.5", "08:00"}
+    assert all(b["bbox"][1] < 0.25 for b in hit)
+
+
+def test_resolve_finding_signer_uses_record_signer_for_multiline_record(tmp_path, monkeypatch):
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        blocks = [
+            {"text": "08:00", "bbox": [0.05, 0.125, 0.12, 0.140]},
+            {"text": "给予阿托西班68.25mg", "bbox": [0.30, 0.125, 0.60, 0.140]},
+            {"text": "静脉泵入无不良反应", "bbox": [0.30, 0.180, 0.60, 0.195]},
+            {"text": "09:00", "bbox": [0.05, 0.300, 0.12, 0.315]},
+            {"text": "胎心140", "bbox": [0.30, 0.300, 0.60, 0.315]},
+        ]
+        _case, _doc_id, created = _seed_case(
+            store,
+            patient="记录归属患者",
+            blocks=blocks,
+            findings=[
+                {"severity": "中", "category": "记录规范", "title": "首条记录问题", "evidence": "给予阿托西班68.25mg 静脉泵入无不良反应"},
+                {"severity": "中", "category": "记录规范", "title": "跨记录问题", "evidence": "给予阿托西班68.25mg 静脉泵入无不良反应；胎心140"},
+            ],
+        )
+        by_title = {f["title"]: f for f in created}
+        page_signers = _record_signers([("张甲", 100.0, 170.0), ("李乙", 170.0, 260.0)])
+        monkeypatch.setattr(rectification, "get_page_signers", lambda *a, **kw: page_signers)
+        first = rectification.resolve_finding_signer(paths, store, by_title["首条记录问题"])
+        assert first["name"] == "张甲" and first["source"] == "row"
+        # 证据跨两条由不同护士签名的记录：不猜测，保留待确认
+        cross = rectification.resolve_finding_signer(paths, store, by_title["跨记录问题"])
+        assert cross["name"] == rectification.PENDING_SIGNER and cross["source"] == rectification.SOURCE_UNLOCATED
+    finally:
+        store.close()
+
+
+def test_update_finding_status_tracks_confirmation_time(tmp_path, monkeypatch):
+    import chartproof_v8.store as store_module
+
+    clock = {"now": "2026-12-29T09:00:00"}
+    monkeypatch.setattr(store_module, "now_iso", lambda: clock["now"])
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        case, doc_id, created = _seed_case(
+            store,
+            patient="时间测试患者",
+            findings=[
+                {"severity": "高", "category": "记录规范", "title": "问题一", "evidence": "证据一"},
+                {"severity": "中", "category": "记录规范", "title": "问题二", "evidence": "证据二"},
+            ],
+        )
+        first = created[0]
+        # 新建的待确认问题自带生成时间
+        assert first["status_updated_at"] == "2026-12-29T09:00:00" == first["created_at"]
+        clock["now"] = "2026-12-29T09:10:00"
+        store.update_finding_status(first["id"], "accepted")
+        assert store.get_finding(first["id"])["status_updated_at"] == "2026-12-29T09:10:00"
+        # 重复提交同一状态不刷新确认时间
+        clock["now"] = "2026-12-29T09:20:00"
+        store.update_finding_status(first["id"], "accepted")
+        assert store.get_finding(first["id"])["status_updated_at"] == "2026-12-29T09:10:00"
+        # 改判后重新确认，以最近一次确认时间为准
+        clock["now"] = "2026-12-29T09:30:00"
+        store.update_finding_status(first["id"], "pending")
+        assert store.get_finding(first["id"])["status_updated_at"] == "2026-12-29T09:30:00"
+        clock["now"] = "2026-12-29T09:40:00"
+        store.update_finding_status(first["id"], "accepted")
+        assert store.get_finding(first["id"])["status_updated_at"] == "2026-12-29T09:40:00"
+        # 重新审核命中已确认问题时保留原确认时间
+        run_id = store.create_audit_run(case["id"])
+        clock["now"] = "2026-12-29T10:00:00"
+        store.merge_findings(
+            case["id"],
+            run_id,
+            [{"document_id": doc_id, "page": 1, "severity": "高", "category": "记录规范", "title": "问题一", "evidence": "证据一"}],
+        )
+        assert store.get_finding(first["id"])["status"] == "accepted"
+        assert store.get_finding(first["id"])["status_updated_at"] == "2026-12-29T09:40:00"
+        # 重审新增的待确认问题记录本次生成时间
+        clock["now"] = "2026-12-29T10:05:00"
+        merged = store.merge_findings(
+            case["id"],
+            run_id,
+            [{"document_id": doc_id, "page": 1, "severity": "低", "category": "记录规范", "title": "新问题", "evidence": "新证据"}],
+        )
+        new_row = next(f for f in merged["findings"] if f["title"] == "新问题")
+        assert new_row["status_updated_at"] == "2026-12-29T10:05:00"
+    finally:
+        store.close()
+
+
+def _seed_time_order_cases(store: V8Store):
+    case_a, _doc_a, findings_a = _seed_case(
+        store,
+        patient="患者甲",
+        findings=[
+            {"severity": "高", "category": "临床逻辑", "title": "甲高", "evidence": "甲高证据", "reason": "原因甲高", "suggestion": "建议甲高"},
+            {"severity": "中", "category": "记录规范", "title": "甲中", "evidence": "甲中证据", "reason": "原因甲中", "suggestion": "建议甲中"},
+        ],
+    )
+    case_b, _doc_b, findings_b = _seed_case(
+        store,
+        patient="患者乙",
+        findings=[{"severity": "低", "category": "记录规范", "title": "乙低", "evidence": "乙低证据", "reason": "原因乙低", "suggestion": "建议乙低"}],
+    )
+    return case_a, case_b, {f["title"]: f for f in [*findings_a, *findings_b]}
+
+
+def test_preview_orders_findings_by_case_list_order_regardless_of_confirmation_time(tmp_path, monkeypatch):
+    import chartproof_v8.store as store_module
+
+    clock = {"now": "2026-12-29T09:00:00"}
+    monkeypatch.setattr(store_module, "now_iso", lambda: clock["now"])
+    monkeypatch.setattr(
+        rectification,
+        "resolve_finding_signer",
+        lambda *a, **kw: {"name": "张甲", "score": 0.95, "source": "row", "role": "row"},
+    )
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        store.create_nurse("张甲")
+        case_a, case_b, by_title = _seed_time_order_cases(store)
+        # 病例列表按最新导入在前（case_id 倒序）：后导入的患者乙应排在患者甲前面
+        listed = [c["id"] for c in store.list_cases()]
+        assert listed.index(case_b["id"]) < listed.index(case_a["id"])
+        # 确认时间与病例列表顺序相反：甲高最晚确认、乙低最早确认，排序仍以病例列表为准
+        for title, at in (("乙低", "2026-12-29T10:00:00"), ("甲中", "2026-12-29T10:05:00"), ("甲高", "2026-12-29T10:10:00")):
+            clock["now"] = at
+            store.update_finding_status(by_title[title]["id"], "accepted")
+        preview = rectification.build_rectification_preview(paths, store, [case_a["id"], case_b["id"]])
+        assert len(preview["groups"]) == 1
+        group = preview["groups"][0]
+        # 后导入的患者乙排在前面；同一病例内严重度高在前，与确认时间无关
+        assert [f["title"] for f in group["findings"]] == ["乙低", "甲高", "甲中"]
+        assert [f["status_updated_at"] for f in group["findings"]] == [
+            "2026-12-29T10:00:00",
+            "2026-12-29T10:10:00",
+            "2026-12-29T10:05:00",
+        ]
+        # 即使请求里的 case_ids 顺序反过来，预览仍按病例列表顺序排列
+        preview2 = rectification.build_rectification_preview(paths, store, [case_b["id"], case_a["id"]])
+        assert [f["title"] for f in preview2["groups"][0]["findings"]] == ["乙低", "甲高", "甲中"]
+    finally:
+        store.close()
+
+
+def test_export_rectification_orders_by_case_list_order(tmp_path, monkeypatch):
+    import chartproof_v8.store as store_module
+
+    clock = {"now": "2026-12-29T09:00:00"}
+    monkeypatch.setattr(store_module, "now_iso", lambda: clock["now"])
+    monkeypatch.setattr(
+        rectification,
+        "resolve_finding_signer",
+        lambda *a, **kw: {"name": "张甲", "score": 0.95, "source": "row", "role": "row"},
+    )
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        nurse = store.create_nurse("张甲")
+        case_a, case_b, by_title = _seed_time_order_cases(store)
+        for title, at in (("乙低", "2026-12-29T10:00:00"), ("甲中", "2026-12-29T10:05:00"), ("甲高", "2026-12-29T10:10:00")):
+            clock["now"] = at
+            store.update_finding_status(by_title[title]["id"], "accepted")
+        preview = rectification.build_rectification_preview(paths, store, [case_a["id"], case_b["id"]])
+        rows = preview["groups"][0]["findings"]
+        assert [f["title"] for f in rows] == ["乙低", "甲高", "甲中"]
+        data, content_type, _filename = rectification.export_rectification(paths, store, "pdf", [_assign(nurse, rows)])
+        assert content_type == "application/pdf"
+        text = "\n".join(_pdf_pages_text(data))
+        # 导出顺序与病例列表一致：后导入的患者乙在前，同一病例内高严重度在前，与确认时间无关
+        assert text.index("乙低") < text.index("甲高") < text.index("甲中")
+        assert "1. 乙低" in text and "2. 甲高" in text and "3. 甲中" in text
+        assert text.index("病例：患者乙") < text.index("病例：患者甲")
+        assert text.count("病例：患者甲") == 1 and text.count("病例：患者乙") == 1
+        assert "涉及病例：2 例" in text
+        # 确认时间仍逐条展示，供护士长核对
+        assert "确认时间：2026-12-29 10:10" in text
+        assert "确认时间：2026-12-29 10:05" in text
+        assert "确认时间：2026-12-29 10:00" in text
+        # 导出请求里 finding_ids 的顺序不影响结果：倒序传入仍按病例列表顺序输出
+        data2, _ct2, _name2 = rectification.export_rectification(paths, store, "pdf", [_assign(nurse, list(reversed(rows)))])
+        text2 = "\n".join(_pdf_pages_text(data2))
+        assert text2.index("乙低") < text2.index("甲高") < text2.index("甲中")
+    finally:
+        store.close()
+
+
+def test_store_migrates_legacy_finding_table_without_status_updated_at(tmp_path):
+    import sqlite3
+
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        _case, _doc_id, created = _seed_case(
+            store,
+            patient="旧库患者",
+            findings=[{"severity": "中", "category": "记录规范", "title": "旧库问题", "evidence": "旧库证据"}],
+        )
+        fid = created[0]["id"]
+        store.update_finding_status(fid, "accepted")
+    finally:
+        store.close()
+
+    # 模拟升级前的旧库：finding 表没有 status_updated_at 列，已确认问题也没有记录确认时间
+    conn = sqlite3.connect(str(paths.db_path))
+    try:
+        conn.execute("ALTER TABLE finding DROP COLUMN status_updated_at")
+        conn.commit()
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(finding)").fetchall()}
+        assert "status_updated_at" not in cols
+    finally:
+        conn.close()
+
+    reopened = V8Store(paths)
+    try:
+        cols = {row["name"] for row in reopened.conn.execute("PRAGMA table_info(finding)").fetchall()}
+        assert "status_updated_at" in cols
+        legacy = reopened.get_finding(fid)
+        assert legacy["status"] == "accepted" and legacy["status_updated_at"] is None
+        # 旧数据无确认时间时退回创建时间参与排序和展示
+        dto = rectification._finding_dto(reopened, legacy)
+        assert dto["status_updated_at"] == "" and dto["created_at"] == legacy["created_at"]
+        assert rectification._finding_status_time(legacy) == legacy["created_at"]
+    finally:
+        reopened.close()

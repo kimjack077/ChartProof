@@ -1027,7 +1027,8 @@ class V8Store:
                     evidence_verified INTEGER DEFAULT 0,
                     related_docs_json TEXT DEFAULT '[]',
                     status TEXT DEFAULT 'pending',
-                    created_at TEXT NOT NULL
+                    created_at TEXT NOT NULL,
+                    status_updated_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS feedback (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1102,6 +1103,9 @@ class V8Store:
             find_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(finding)").fetchall()}
             if "related_docs_json" not in find_cols:
                 self.conn.execute("ALTER TABLE finding ADD COLUMN related_docs_json TEXT DEFAULT '[]'")
+            # 兼容旧库：记录问题状态最近一次变更时间（已确认问题即确认时间），供整改文档展示确认时间
+            if "status_updated_at" not in find_cols:
+                self.conn.execute("ALTER TABLE finding ADD COLUMN status_updated_at TEXT")
             self.conn.commit()
 
     def close(self) -> None:
@@ -1644,7 +1648,7 @@ class V8Store:
             self.conn.execute("DELETE FROM finding WHERE case_id = ?", (case_id,))
             for f in findings:
                 self.conn.execute(
-                    "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, status, created_at, status_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                     (
                         case_id,
                         run_id,
@@ -1661,6 +1665,7 @@ class V8Store:
                         1 if f.get("evidence_verified") else 0,
                         json.dumps(f.get("related_docs") or [], ensure_ascii=False),
                         "pending",
+                        now,
                         now,
                     ),
                 )
@@ -1885,8 +1890,8 @@ class V8Store:
                 else:
                     added += 1
                     self.conn.execute(
-                        "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (case_id, run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, "pending", now),
+                        "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, status, created_at, status_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (case_id, run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, "pending", now, now),
                     )
             # 对账清理：本次未再命中的机器 pending 旧问题（人工 accepted/dismissed 永远保留）
             for row in existing:
@@ -1935,7 +1940,16 @@ class V8Store:
     def update_finding_status(self, finding_id: int, status: str) -> None:
         if status not in ("pending", "accepted", "dismissed"):
             raise ValueError("无效的问题处理状态")
-        self._exec("UPDATE finding SET status = ? WHERE id = ?", (status, finding_id))
+        with self._lock:
+            row = self.conn.execute("SELECT status FROM finding WHERE id = ?", (finding_id,)).fetchone()
+            if row is None or str(row["status"] or "pending") == status:
+                # 状态未变化不刷新时间，重复提交同一状态不改变确认时间
+                return
+            self.conn.execute(
+                "UPDATE finding SET status = ?, status_updated_at = ? WHERE id = ?",
+                (status, now_iso(), finding_id),
+            )
+            self.conn.commit()
 
     def delete_finding(self, finding_id: int) -> None:
         self._exec("DELETE FROM finding WHERE id = ?", (finding_id,))
