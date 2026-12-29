@@ -899,8 +899,6 @@ def retrieve_kb(store: V8Store, query_text: str, doc_codes: list[str], event_tag
     try:
         kb.upsert_chunks(chunks)
         hits = kb.retrieve(query_text=query_text, doc_types=doc_codes, event_tags=event_tags, top_k=top_k)
-        if not hits:
-            hits = chunks[:top_k]
         return hits
     finally:
         kb.close()
@@ -953,6 +951,7 @@ def _build_audit_prompt(
     *,
     scope_doc: dict[str, Any] | None = None,
     date_shifted: bool = False,
+    masked: bool = True,
 ) -> tuple[str, str]:
     focus = scope_doc is not None
     if focus:
@@ -1006,10 +1005,16 @@ def _build_audit_prompt(
         "不得报告“舒张压高于收缩压/脉压为负/数值异常/误录”；"
         "③本地确定性统计指标给出“多胎妊娠程序判定”时直接采信该结论，不得对上述两类情况输出问题；"
     )
+    effective_date_shifted = bool(masked and date_shifted)
     date_rule = (
         "注意：摘要包中的日期已脱敏平移为【D0】【D1】…等相对日期占位符（【D0】为入院当日），请按相对日期理解；不要检查或报告“日期写法不统一/日期格式不一致”。\n"
-        if date_shifted
+        if effective_date_shifted
         else ""
+    )
+    digest_heading_note = (
+        "（已脱敏；日期已平移为【D0】【D1】…等占位符，请按相对日期理解）"
+        if effective_date_shifted
+        else ("（已脱敏；日期保持原文未平移）" if masked else "（未开启脱敏，展示原始文本）")
     )
     if focus:
         cross_rule = ""
@@ -1035,7 +1040,7 @@ def _build_audit_prompt(
 ## 三、本地知识库条款（仅用于各条款列明的适用文书，* 通用；RAG 检索；rule_ref 只能引用下方方括号内实际给出的条目 ID）
 {kb_block}
 
-## 四、患者跨文书摘要包（已脱敏；日期可能平移为【D0】【D1】…等占位符，请按相对日期理解）
+## 四、患者跨文书摘要包{digest_heading_note}
 {date_rule}摘要包中同时包含：带列名的跨文书时间线（每行格式为“列名=值”）、以及按文书逐页整理的 Markdown 原文（含表格上下的页眉字段、备注、诊断等页面文字；表格每行对应原 PDF 的同一行，列名与数值一一对应；请优先按表格列名对应关系理解数据）。同类型有多份文书时，方括号标签带 #编号 后缀（如 HL#12），用于区分具体文书。
 {masked_digest}
 
@@ -1079,6 +1084,22 @@ def _page_matches_segment(segment: str, text: str, docs: list[dict[str, Any]]) -
     return False
 
 
+def _allowed_tags_for_doc(document_id: Any, doc_list: list[dict[str, Any]]) -> set[str] | None:
+    """返回指定文书允许匹配的时间线 TAG；同类型多份文书时仅限带 #id 的精确标签，防止跨文书串页。"""
+    if document_id is None:
+        return None
+    doc_obj = next((d for d in doc_list if d.get("id") == document_id), None)
+    if doc_obj is None:
+        return None
+    code = str(doc_obj.get("doc_type") or "").upper()
+    if not code:
+        return None
+    same_type_count = sum(1 for d in doc_list if str(d.get("doc_type") or "").upper() == code)
+    if same_type_count > 1:
+        return {f"{code}#{document_id}"}
+    return {code, f"{code}#{document_id}"}
+
+
 def _verify_evidence(
     evidence: str,
     document_id: Any,
@@ -1106,30 +1127,52 @@ def _verify_evidence(
             candidates.sort(key=lambda item: item[0] != seg_page)
         if any(_page_matches_segment(segment, text, doc_list) for _pno, text in candidates):
             continue
-        # 明确带来源的时间线行允许使用列名=值的合成写法，仍需同一行；页码不符时回退到同 TAG 的任意页
-        if document_id is None and tag:
-            digest_pages = [seg_page, None] if seg_page is not None else [None]
-            if any(
-                _digest_tagged_line_hit(q, tag, masked_digest, digest_page)
-                for digest_page in digest_pages
-                for q in _segment_text_candidates(segment, doc_list)
-            ):
-                continue
+        # 摘要包中的统一时间线（“[时间 | TAG P页] 列名=值 | …”）和关键事件切片（“[TAG P页] …”）：
+        # 模型按提示词要求不写 [TAG] 前缀时，同样允许在限定文书范围内的单条摘要行中核验。
+        if tag:
+            allowed_tags: set[str] | None = {tag}
+        else:
+            allowed_tags = _allowed_tags_for_doc(document_id, doc_list)
+        digest_pages = [seg_page, None] if seg_page is not None else [None]
+        if any(
+            _digest_tagged_line_hit(q, allowed_tags, masked_digest, digest_page)
+            for digest_page in digest_pages
+            for q in _segment_text_candidates(segment, doc_list)
+        ):
+            continue
         return False
     return bool(segments)
 
 
-def _locate_evidence_page(masked_pages: dict[tuple[Any, int], str], document_id: Any, preferred_page: int | None, q: str, docs: list[dict[str, Any]] | None = None) -> int | None:
+def _locate_evidence_page(
+    masked_pages: dict[tuple[Any, int], str],
+    document_id: Any,
+    preferred_page: int | None,
+    q: str,
+    docs: list[dict[str, Any]] | None = None,
+    masked_digest: str = "",
+) -> int | None:
     """证据在指定页未命中时，按同文书实际命中页自动修正页码；多段证据以第一段定位。"""
-    segments = _split_evidence_segments(q, known_tags=set(_doc_tag_map(docs or [])))
+    doc_list = docs or []
+    segments = _split_evidence_segments(q, known_tags=set(_doc_tag_map(doc_list)))
     if not segments:
         return preferred_page
-    _, seg_page, segment = segments[0]
+    tag, seg_page, segment = segments[0]
     pages = [pno for did, pno in masked_pages if did == document_id]
     pages.sort(key=lambda n: (n != (seg_page or preferred_page), n))
     for pno in pages:
-        if _page_matches_segment(segment, masked_pages[document_id, pno], docs or []):
+        if _page_matches_segment(segment, masked_pages[document_id, pno], doc_list):
             return pno
+    if masked_digest:
+        allowed_tags = {tag} if tag else _allowed_tags_for_doc(document_id, doc_list)
+        for cand in _segment_text_candidates(segment, doc_list):
+            hit_pages = [p for _t, p in _digest_line_sources(cand, masked_digest, allowed_tags=allowed_tags) if p is not None]
+            if hit_pages:
+                if seg_page in hit_pages:
+                    return seg_page
+                if preferred_page in hit_pages:
+                    return preferred_page
+                return hit_pages[0]
     return preferred_page
 
 
@@ -1150,6 +1193,7 @@ def _related_evidence_docs(
     text_hint: str,
     matched_doc: dict[str, Any] | None,
     preferred_page: int | None = None,
+    masked_digest: str = "",
 ) -> list[dict[str, Any]]:
     """逐段查实际证据页；标题只表示依赖，不用第 1 页占位抢走后续段的定位。
 
@@ -1177,6 +1221,19 @@ def _related_evidence_docs(
             else:
                 pages = [pages[0]]
             hits.extend((d, pno) for pno in pages)
+        if not hits and masked_digest:
+            # 模型按提示词省略 [TAG] 并引用时间线“列名=值”行时，从摘要时间线/切片前缀反查对应文书与页码
+            target_ids = {d["id"] for d in targets}
+            for cand in _segment_text_candidates(segment, docs):
+                for d_tag, d_page in _digest_line_sources(cand, masked_digest, allowed_tags={tag} if tag else None):
+                    for did in _doc_ids_for_tag(d_tag, docs):
+                        if did not in target_ids:
+                            continue
+                        doc_obj = next((d for d in targets if d["id"] == did), None)
+                        if doc_obj is not None and d_page is not None:
+                            hits.append((doc_obj, d_page))
+                if hits:
+                    break
         if not tag and hinted and any(d in hinted for d, _ in hits):
             hits = [(d, pno) for d, pno in hits if d in hinted]
         for doc, pno in hits:
@@ -1384,9 +1441,20 @@ def _is_multi_fetal_false_positive(finding: dict[str, Any], multi_fetal: dict[st
         "/".join(reversed(v.split("/"))) for v in fhr_values if "/" in v
     }
     fhr_values |= reversed_values
-    if fhr_values and _BP_ANOMALY_TEXT_RE.search(text) and _FETAL_HEART_TEXT_RE.search(text):
-        if _finding_pair_values(combined) & fhr_values:
-            return True
+    if fhr_values and _BP_ANOMALY_TEXT_RE.search(text):
+        bp_pairs = {str(v).strip() for v in (ctx.get("bp_pair_values") or []) if str(v or "").strip()}
+        # 只看标题/原因真正质疑的数值对，避免引用了含双胎胎心和真实血压的同一时间线行
+        # （如“胎心=138/150 | 血压=110/98”）时误杀真正的血压脉压差异常问题。
+        text_pairs = _finding_pair_values(text)
+        if text_pairs:
+            if (text_pairs & fhr_values) - bp_pairs:
+                return True
+        else:
+            ev_pairs = _finding_pair_values(evidence)
+            if _FETAL_HEART_TEXT_RE.search(text) and (ev_pairs & fhr_values):
+                return True
+            if ev_pairs and ev_pairs <= fhr_values and not (ev_pairs & bp_pairs):
+                return True
     # 2) 出生记录病案号副号不同被误判为病案号不一致
     birth_numbers = {str(n).strip() for n in (ctx.get("birth_record_numbers") or []) if str(n or "").strip()}
     birth_bases = {str(b).strip() for b in (ctx.get("birth_record_bases") or []) if str(b or "").strip()}
@@ -1526,24 +1594,68 @@ def _tokens_covered(candidate: str, page_norm: str) -> bool:
     return True
 
 
-def _digest_tagged_line_hit(candidate: str, tag: str, masked_digest: str, page: int | None = None) -> bool:
-    """跨文书时间线行（“[BZ P22] 列名=值 | …”）由页面原文合成，带 TAG 的时间线行命中同样视为有原文依据。"""
-    if not masked_digest or not tag:
-        return False
-    suffix = rf"P\s*{page}" if page is not None else r"(?:P\s*\d+)?"
-    prefix_re = re.compile(r"^\s*[\[【]\s*" + re.escape(tag) + r"\s*" + suffix + r"\s*[\]】]")
+_DIGEST_LINE_HEADER_RE = re.compile(
+    r"^\s*(?:\[\s*(?:([^\]|｜]+?)[|｜]\s*)?([A-Za-z]{2,6}(?:#\d+)?)(?:\s+P\s*(\d+))?\s*\]"
+    r"|【\s*(?:([^】|｜]+?)[|｜]\s*)?([A-Za-z]{2,6}(?:#\d+)?)(?:\s+P\s*(\d+))?\s*】)"
+)
+
+
+def _digest_line_sources(
+    candidate: str,
+    masked_digest: str,
+    allowed_tags: set[str] | None = None,
+    page: int | None = None,
+) -> list[tuple[str, int | None]]:
+    """在摘要包的时间线（[时间 | TAG P页]）或关键事件切片（[TAG P页]）单行中查找命中的 (TAG, 页码)。"""
+    if not masked_digest:
+        return []
 
     def _norm(value: str) -> str:
-        # 时间线行含“列名=值 | …”等分隔符，比对时两侧都去掉全部标点
+        # 时间线行含“列名=值 | …”等分隔符，比对时两侧都去掉全部标点与等号
         return normalize_quote(str(value or "")).replace("=", "")
 
     target = _norm(candidate)
     if not target:
-        return False
+        return []
+    allowed_upper = {str(t).strip().upper() for t in allowed_tags if str(t or "").strip()} if allowed_tags is not None else None
+    out: list[tuple[str, int | None]] = []
     for line in str(masked_digest).splitlines():
-        if prefix_re.match(line) and contains_quote(_norm(prefix_re.sub("", line)), target):
-            return True
-    return False
+        m = _DIGEST_LINE_HEADER_RE.match(line)
+        if not m:
+            continue
+        ts_part = (m.group(1) or m.group(4) or "").strip()
+        raw_tag = m.group(2) or m.group(5) or ""
+        raw_page = m.group(3) or m.group(6)
+        line_tag = raw_tag.upper()
+        line_page = int(raw_page) if raw_page else None
+        if allowed_upper is not None:
+            base_tag = line_tag.split("#", 1)[0]
+            if line_tag not in allowed_upper and base_tag not in allowed_upper:
+                continue
+        if page is not None and line_page != page:
+            continue
+        body = line[m.end():]
+        # 同时支持不含时间戳的正文引用（“胎心=140 | 宫缩=规律”）与含时间戳的自然引用（“【D0】 08:00 胎心=140 | 宫缩=规律”）
+        if contains_quote(_norm(body), target) or (ts_part and contains_quote(_norm(f"{ts_part} {body}"), target)):
+            out.append((line_tag, line_page))
+    return out
+
+
+def _digest_tagged_line_hit(
+    candidate: str,
+    tag: str | set[str] | None,
+    masked_digest: str,
+    page: int | None = None,
+) -> bool:
+    """跨文书时间线行（“[时间 | BZ P22] 列名=值 | …”或“[BZ P22] …”）单行命中视为有原文依据。"""
+    if not masked_digest:
+        return False
+    allowed: set[str] | None
+    if isinstance(tag, str):
+        allowed = {tag} if tag else None
+    else:
+        allowed = tag
+    return bool(_digest_line_sources(candidate, masked_digest, allowed_tags=allowed, page=page))
 
 
 def _strip_evidence_prefixes(segment: str, docs: list[dict[str, Any]]) -> str:
@@ -1720,12 +1832,20 @@ def _parse_findings(
         q = _strip_punct_ws(evidence)
         if is_cross:
             text_hint = f"{doc_title} {session.restore(evidence)} {session.restore(reason)}"
-            related_docs = _related_evidence_docs(work_docs, masked_pages, evidence, text_hint, doc, preferred_page=page)
+            related_docs = _related_evidence_docs(
+                work_docs,
+                masked_pages,
+                evidence,
+                text_hint,
+                doc,
+                preferred_page=page,
+                masked_digest=masked_digest,
+            )
             # 跨文书矛盾统一不挂单一 document_id，前端按跨文书筛选/定位/删除依赖处理
             doc = None
             page = None
         elif doc is not None and q:
-            page = _locate_evidence_page(masked_pages, doc.get("id"), page, evidence, work_docs)
+            page = _locate_evidence_page(masked_pages, doc.get("id"), page, evidence, work_docs, masked_digest=masked_digest)
         verified = _verify_evidence(evidence, doc.get("id") if doc else None, page, masked_pages, "", docs=work_docs, masked_digest=masked_digest)
         if doc is None and not is_cross and work_scope is None and doc_title and doc_title not in ("跨文书",):
             # 同名多份文书无法消歧或证据无法归属：不能凭“证据在某页出现过”标为已匹配，明确待人工核对。
@@ -1910,6 +2030,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     settings = client.settings
     mask_on = bool(settings.get("mask", True))
     shift_dates = bool(settings.get("shift_dates", True))
+    effective_date_shifted = bool(mask_on and shift_dates)
     identities = [
         {
             "patient_name": case.get("patient_name"),
@@ -1917,9 +2038,22 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             "bed_no": case.get("bed_no"),
         }
     ]
-    session = Deidentifier(enabled=mask_on, shift_dates=shift_dates).create_session(identities=identities, admission_date=case.get("admission_date"))
-    # 不做静默抽页；模型容量不足应明确失败，不能将部分审核登记为完整审核。
-    raw_digest = digest.to_prompt_text(max_timeline_lines=0, max_snippets=0, max_table_chars=0)
+    staff_names = [
+        str(n.get("name") or "").strip()
+        for n in store.list_nurses()
+        if len(str(n.get("name") or "").strip()) >= 2
+    ]
+    session = Deidentifier(enabled=mask_on, shift_dates=effective_date_shifted).create_session(
+        identities=identities,
+        staff_names=staff_names,
+        admission_date=case.get("admission_date"),
+    )
+    # 绝不静默抽页（max_table_chars=0 保证全部逐页原文完整送审）；但限制时间线与切片索引上限，避免长病例同一记录重复 2-3 遍。
+    raw_digest = digest.to_prompt_text(
+        max_timeline_lines=80 if scope_doc is not None else 180,
+        max_snippets=25 if scope_doc is not None else 40,
+        max_table_chars=0,
+    )
     masked_digest = session.mask(raw_digest)
     masked_pages: dict[tuple[int, int], str] = {}
     for doc, packet in zip(docs, packets, strict=True):
@@ -1945,7 +2079,16 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         prompt_tag = code if code_counts[code] == 1 else f"{code}#{d.get('id')}"
         masked_docs.append({**d, "title": session.mask(str(d.get("title") or "")), "prompt_tag": prompt_tag})
     masked_scope = masked_docs[0] if scope_doc is not None else None
-    system, prompt = _build_audit_prompt(masked_case, masked_docs, skills, kb_chunks, masked_digest, scope_doc=masked_scope, date_shifted=shift_dates)
+    system, prompt = _build_audit_prompt(
+        masked_case,
+        masked_docs,
+        skills,
+        kb_chunks,
+        masked_digest,
+        scope_doc=masked_scope,
+        date_shifted=effective_date_shifted,
+        masked=mask_on,
+    )
 
     content_stamp = store.audit_content_stamp(case_id)
     run_id = store.create_audit_run(
@@ -2145,13 +2288,20 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
     settings = getattr(client, "settings", {}) or {}
     mask_on = bool(settings.get("mask", True))
     shift_dates = bool(settings.get("shift_dates", True))
+    effective_date_shifted = bool(mask_on and shift_dates)
     identity = {
         "patient_name": (case or {}).get("patient_name"),
         "inpatient_no": (case or {}).get("inpatient_no"),
         "bed_no": (case or {}).get("bed_no"),
     }
-    session = Deidentifier(enabled=mask_on, shift_dates=shift_dates).create_session(
+    staff_names = [
+        str(n.get("name") or "").strip()
+        for n in store.list_nurses()
+        if len(str(n.get("name") or "").strip()) >= 2
+    ]
+    session = Deidentifier(enabled=mask_on, shift_dates=effective_date_shifted).create_session(
         identities=[identity] if case else [],
+        staff_names=staff_names,
         admission_date=(case or {}).get("admission_date"),
     )
 

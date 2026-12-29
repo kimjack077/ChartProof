@@ -1745,13 +1745,20 @@ class V8Store:
             if not same_reason and any(is_frequency_finding(f.get("title"), f.get("reason")) for f in (existing, incoming)):
                 return 0.0  # 频次问题的日期和时段可能只写在原因中
             same_reason_only = not old_evidence and not new_evidence and same_reason
-            if not title_equal or old_anchors != new_anchors:
+            if not title_equal:
                 return 0.0
-            evidence_matches = evidence_equal or same_reason_only
+            anchors_equal = old_anchors == new_anchors
+            evidence_matches = (evidence_equal and anchors_equal) or same_reason_only
             if not evidence_matches and old_evidence and new_evidence:
-                # 同一标题、同一数值/时间锚点下，允许模型在证据外套用引用或截短引文
+                # 同一标题下，允许模型在证据外套用同一行其余列（如加日期/邻列数值）或截短引文：
+                # 要求较短引文是较长引文的逐字子串（>=8字），且较短引文的全部数字锚点均包含在较长引文中，且时间/日期锚点无冲突。
                 shorter, longer = sorted((old_evidence, new_evidence), key=len)
-                evidence_matches = len(shorter) >= 8 and shorter in longer
+                shorter_anchors = old_anchors if len(old_evidence) <= len(new_evidence) else new_anchors
+                longer_anchors = new_anchors if len(old_evidence) <= len(new_evidence) else old_anchors
+                times_ok = not (old_times and new_times) or old_times == new_times
+                dates_ok = not (old_dates and new_dates) or old_dates == new_dates
+                if len(shorter) >= 8 and shorter in longer and shorter_anchors <= longer_anchors and times_ok and dates_ok:
+                    evidence_matches = True
             if not evidence_matches:
                 return 0.0
         title_ratio = SequenceMatcher(None, old_title, new_title).ratio()

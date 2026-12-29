@@ -53,15 +53,21 @@
     skills: [],
     skillsTotal: 0,
     skillsDocType: "",
+    skillsEnabled: "",
     kb: [],
+    kbTotal: 0,
     kbKeyword: "",
     kbDocType: "",
+    kbEnabled: "",
+    kbPage: 1,
+    kbPageSize: 25,
     llmCalls: null,
     settings: null,
     aiBaselineSeq: 0,
     busyCancellable: false,
     busyQueued: false,
     stopBatch: false,
+    batchAuditing: false,
     currentAuditTaskId: null,
     busyBatch: false,
   };
@@ -69,6 +75,7 @@
   let routeSeq = 0;
   let caseLoadSeq = 0;
   let modalCloseCallback = null;
+  let confirmCloseCallback = null;
   const toastQueue = [];
 
   // ------------------------------------------------------------------ 工具
@@ -93,7 +100,20 @@
     return String(v).slice(0, 10);
   }
   function normalize(s) {
-    return String(s || "").replace(/[\s，。；：、（）()\[\],.;:!?！？"'“”‘’|｜]/g, "");
+    // 与后端 evidence.py normalize_quote 保持一致：统一日历日期格式、保留小数点为 ·，防止 36.5 变成 365 或相邻数字粘连
+    return String(s || "")
+      .replace(/【D(-?\d+)_\d+】/g, "【D$1】")
+      .replace(/(?<!\d)((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)/g, (m, y, mo, d) => {
+        const mi = parseInt(mo, 10);
+        const di = parseInt(d, 10);
+        return mi >= 1 && mi <= 12 && di >= 1 && di <= 31
+          ? `${y}-${String(mi).padStart(2, "0")}-${String(di).padStart(2, "0")}`
+          : m;
+      })
+      .replace(/【([^】\n]{1,80})】/g, "¦$1¦")
+      .replace(/(?<=\d)\.(?=\d)/g, "·")
+      .replace(/(?<=\d)[\s|｜，,、;；]+(?=\d)/g, "¦")
+      .replace(/[\s，。；：、（）()【】\[\],.;:!?！？"'“”‘’|｜]/g, "");
   }
   function toast(msg, type) {
     const text = String(msg || "").trim();
@@ -363,8 +383,21 @@
       try { cb(); } catch (e) { /* ignore */ }
     }
   }
+  function _runConfirmCloseCallback() {
+    const cb = confirmCloseCallback;
+    confirmCloseCallback = null;
+    if (cb) {
+      try { cb(); } catch (e) { /* ignore */ }
+    }
+  }
+  function closeConfirmModal() {
+    const mask = modalRoot.querySelector("[data-confirm-mask]");
+    if (mask) mask.remove();
+    _runConfirmCloseCallback();
+  }
   function openModal(opts) {
-    // 若新弹窗直接覆盖旧弹窗，先触发旧弹窗关闭回调，避免 confirmDialog 等 Promise 永久悬挂
+    // 打开新的基础弹窗前先关闭旧的基础弹窗与嵌套确认框
+    closeConfirmModal();
     _runModalCloseCallback();
     modalCloseCallback = typeof opts.onClose === "function" ? opts.onClose : null;
     const wide = opts.wide ? " modal-wide" : "";
@@ -383,6 +416,7 @@
     if (opts.onMount) opts.onMount(mask);
   }
   function closeModal() {
+    closeConfirmModal();
     const cb = modalCloseCallback;
     modalCloseCallback = null;
     modalRoot.innerHTML = "";
@@ -391,6 +425,8 @@
     }
   }
   function confirmDialog(title, messageHtml, okLabel, danger) {
+    // 独立叠加在当前编辑弹窗上方，取消确认时仅移除确认层，绝不销毁底层的编辑表单/AI 草稿
+    closeConfirmModal();
     return new Promise((resolve) => {
       let settled = false;
       const finish = (val) => {
@@ -398,16 +434,25 @@
         settled = true;
         resolve(val);
       };
-      openModal({
-        title,
-        body: `<div class="${danger ? "modal-warn" : "modal-note"}">${messageHtml}</div>`,
-        footer: `<button class="btn" id="cfmNo">取消</button><button class="btn ${danger ? "btn-danger" : "btn-primary"}" id="cfmYes">${esc(okLabel || "确定")}</button>`,
-        onClose: () => finish(false),
-        onMount: (mask) => {
-          mask.querySelector("#cfmNo").addEventListener("click", () => { finish(false); closeModal(); });
-          mask.querySelector("#cfmYes").addEventListener("click", () => { finish(true); closeModal(); });
-        },
+      confirmCloseCallback = () => finish(false);
+      const holder = document.createElement("div");
+      holder.innerHTML = `
+        <div class="modal-mask modal-confirm-mask" data-confirm-mask>
+          <div class="modal" role="alertdialog" aria-modal="true">
+            <div class="modal-head"><h3>${esc(title)}</h3><button class="modal-close" data-action="close-confirm" aria-label="关闭">×</button></div>
+            <div class="modal-body"><div class="${danger ? "modal-warn" : "modal-note"}">${messageHtml}</div></div>
+            <div class="modal-foot"><button class="btn" id="cfmNo">取消</button><button class="btn ${danger ? "btn-danger" : "btn-primary"}" id="cfmYes">${esc(okLabel || "确定")}</button></div>
+          </div>
+        </div>`;
+      const mask = holder.firstElementChild;
+      modalRoot.appendChild(mask);
+      mask.addEventListener("mousedown", (e) => {
+        if (e.target === mask) closeConfirmModal();
       });
+      mask.querySelector("#cfmNo").addEventListener("click", () => { finish(false); closeConfirmModal(); });
+      mask.querySelector("#cfmYes").addEventListener("click", () => { finish(true); closeConfirmModal(); });
+      const focusBtn = mask.querySelector(danger ? "#cfmNo" : "#cfmYes");
+      if (focusBtn) focusBtn.focus();
     });
   }
 
@@ -565,8 +610,18 @@
   // ------------------------------------------------------------------ 路由
   function parseHash() {
     const raw = location.hash.replace(/^#\/?/, "");
-    const parts = raw.split("/").filter(Boolean);
-    if (parts[0] === "case" && parts[1]) return { view: "case", caseId: parseInt(parts[1], 10) || null };
+    const [pathPart, queryPart] = raw.split("?");
+    const params = new URLSearchParams(queryPart || "");
+    const parts = (pathPart || "").split("/").filter(Boolean);
+    if (parts[0] === "case" && parts[1]) {
+      return {
+        view: "case",
+        caseId: parseInt(parts[1], 10) || null,
+        docId: parseInt(params.get("doc") || "", 10) || null,
+        page: parseInt(params.get("page") || "", 10) || null,
+        findingId: parseInt(params.get("finding") || "", 10) || null,
+      };
+    }
     const views = ["cases", "rectification", "feedback", "skills", "kb", "llm"];
     return { view: views.includes(parts[0]) ? parts[0] : "cases", caseId: null };
   }
@@ -605,6 +660,7 @@
     const prevCaseId = state.caseId;
     state.view = route.view;
     state.caseId = route.caseId;
+    mainEl.classList.toggle("case-detail-page", state.view === "case");
     if (route.view !== "case" || route.caseId !== prevCaseId || prevView !== "case") {
       state.fullscreen = false;
       state.focusDoc = false;
@@ -613,6 +669,11 @@
       state.findingFilter = "all";
       state.docFindingFilter = "all";
       state.lastAuditBanner = null;
+    }
+    if (route.view === "case" && (route.docId || route.findingId)) {
+      if (route.docId) state.selectedDocId = route.docId;
+      if (route.page) state.pageIndex = route.page;
+      if (route.findingId) state.highlightFindingId = route.findingId;
     }
     document.querySelectorAll(".nav-item").forEach((btn) => {
       const active = btn.dataset.nav === (state.view === "case" ? "cases" : state.view);
@@ -677,11 +738,25 @@
     if (!docFilterOk) nextDocFilter = "all";
     let selectedDocId = state.selectedDocId;
     let pageIndex = state.pageIndex;
-    let resetHighlight = false;
+    let highlightId = state.highlightFindingId;
+    const targetFinding = highlightId ? findings.find((f) => Number(f.id) === Number(highlightId)) : null;
+    if (!targetFinding) {
+      highlightId = null;
+    } else if (!selectedDocId || !docs.some((d) => d.id === selectedDocId)) {
+      if (targetFinding.document_id && docs.some((d) => d.id === targetFinding.document_id)) {
+        selectedDocId = targetFinding.document_id;
+        pageIndex = targetFinding.page_index || 1;
+      } else {
+        const hitRel = uniqueRelatedDocs(targetFinding).find((d) => d && d.document_id && docs.some((doc) => doc.id === d.document_id));
+        if (hitRel) {
+          selectedDocId = hitRel.document_id;
+          pageIndex = hitRel.page || 1;
+        }
+      }
+    }
     if (!selectedDocId || !docs.some((d) => d.id === selectedDocId)) {
       selectedDocId = docs.length ? docs[0].id : null;
       pageIndex = 1;
-      resetHighlight = true;
     }
     let pageDetail = null;
     if (selectedDocId) {
@@ -697,16 +772,14 @@
     state.docFindingFilter = nextDocFilter;
     state.selectedDocId = selectedDocId;
     state.pageIndex = pageIndex;
-    if (resetHighlight) state.highlightFindingId = null;
+    state.highlightFindingId = highlightId;
     state.pageDetail = pageDetail;
-    if (selectedDocId) state.imageStamp = Date.now();
     return true;
   }
   async function loadPageDetail(docId, pageIndex) {
     state.pageDetail = await api(`/api/documents/${docId}/pages/${pageIndex}`);
     state.selectedDocId = docId;
     state.pageIndex = pageIndex;
-    state.imageStamp = Date.now();
   }
   async function loadFeedback() {
     const q = state.feedbackFilter ? `?status=${encodeURIComponent(state.feedbackFilter)}` : "";
@@ -719,8 +792,11 @@
     if (state.view === "feedback") renderFeedback();
   }
   async function loadSkills() {
-    const q = state.skillsDocType ? `?doc_type=${encodeURIComponent(state.skillsDocType)}` : "";
-    const data = await api("/api/skills" + q);
+    const p = new URLSearchParams();
+    if (state.skillsDocType) p.set("doc_type", state.skillsDocType);
+    if (state.skillsEnabled) p.set("enabled", state.skillsEnabled);
+    const qs = p.toString();
+    const data = await api("/api/skills" + (qs ? `?${qs}` : ""));
     state.skills = data.skills || [];
     state.skillsTotal = data.total || state.skills.length;
   }
@@ -728,9 +804,11 @@
     const p = new URLSearchParams();
     if (state.kbKeyword) p.set("keyword", state.kbKeyword);
     if (state.kbDocType) p.set("doc_type", state.kbDocType);
+    if (state.kbEnabled) p.set("enabled", state.kbEnabled);
     const data = await api("/api/kb?" + p.toString());
     state.kb = data.knowledge || [];
     state.kbTotal = data.total || state.kb.length;
+    state.kbPage = 1;
   }
   async function loadLlmPage() {
     const [settings, calls, logs] = await Promise.all([api("/api/settings"), api("/api/llm/calls?limit=500"), api("/api/logs?lines=150")]);
@@ -1036,7 +1114,7 @@
       if (!Array.isArray(b.bbox) || b.bbox.length !== 4) return;
       const norm = normalize(b.text);
       if (!norm) return;
-      const hit = tokens.some((tk) => norm === tk || (tk.length >= 4 && (norm.includes(tk) || tk.includes(norm))));
+      const hit = tokens.some((tk) => norm === tk || (tk.length >= 4 && (containsTextToken(norm, tk) || containsTextToken(tk, norm))));
       if (hit) matched.push({ idx, norm, box: b.bbox.map(Number) });
     });
     let best = null;
@@ -1090,15 +1168,19 @@
 
   function containsTextToken(haystack, token) {
     if (!haystack || !token || !haystack.includes(token)) return false;
-    // 纯数字/小数块避免命中更长数字中的子串（如“22”误命中“122/93”里的 22）
-    if (!/^[0-9./-]+$/.test(token)) return true;
+    // 与后端 evidence.py find_quote 一致：首尾含数字时检查数字与小数点（·）边界，避免 14 命中 140 或 5 命中 36·5
+    const startDigit = /[0-9]/.test(token[0]);
+    const endDigit = /[0-9]/.test(token[token.length - 1]);
+    if (!startDigit && !endDigit) return true;
     let start = 0;
     while (true) {
       const pos = haystack.indexOf(token, start);
       if (pos < 0) return false;
       const before = pos > 0 ? haystack[pos - 1] : "";
       const after = haystack[pos + token.length] || "";
-      if (!/[0-9]/.test(before) && !/[0-9]/.test(after)) return true;
+      const badBefore = startDigit && /[0-9·]/.test(before);
+      const badAfter = endDigit && /[0-9·]/.test(after);
+      if (!badBefore && !badAfter) return true;
       start = pos + 1;
     }
   }
@@ -1116,7 +1198,7 @@
       if (!Array.isArray(b.bbox) || b.bbox.length !== 4) return;
       const norm = normalize(b.text);
       if (!norm || norm.length < minLen) return;
-      if (norm.includes(quote) || containsTextToken(quote, norm)) matched.push({ idx, norm, box: b.bbox.map(Number) });
+      if (containsTextToken(norm, quote) || containsTextToken(quote, norm)) matched.push({ idx, norm, box: b.bbox.map(Number) });
     });
     if (!matched.length) return [];
     const rows = rowGroupBlocks(blocks, matched);
@@ -1200,7 +1282,36 @@
     return hits;
   }
 
-  function previewHTML() {
+  function pageImageUrl(doc, pageIndex, retryStamp) {
+    const ver = encodeURIComponent(String((doc && (doc.file_hash || doc.created_at || doc.id)) || 1));
+    const retry = retryStamp ? `&r=${encodeURIComponent(String(retryStamp))}` : "";
+    return `/api/documents/${doc.id}/pages/${pageIndex}/image?v=${ver}${retry}`;
+  }
+
+  function bindPreviewImageState(container) {
+    if (!container) return;
+    const img = container.querySelector(".preview-frame img");
+    const statusEl = container.querySelector("[data-img-status]");
+    if (!img || !statusEl) return;
+    const hideStatus = () => {
+      statusEl.classList.add("hidden");
+      statusEl.classList.remove("loading", "error");
+    };
+    const showError = () => {
+      statusEl.classList.remove("hidden", "loading");
+      statusEl.classList.add("error");
+      statusEl.innerHTML = `<div>原图加载失败（原始 PDF 可能不存在或渲染异常）</div><button class="btn btn-xs btn-primary" data-action="retry-page-image">重试加载</button>`;
+    };
+    if (img.complete) {
+      if (img.naturalWidth > 0) hideStatus();
+      else showError();
+    } else {
+      img.addEventListener("load", hideStatus, { once: true });
+      img.addEventListener("error", showError, { once: true });
+    }
+  }
+
+  function previewHTML(retryStamp) {
     const pd = state.pageDetail;
     if (!pd || !pd.page || !state.caseData) {
       return `<div class="panel" id="centerPanel"><div class="panel-head"><span>PDF 原文预览</span></div><div class="preview-stage"><div class="preview-empty">还没有文书可预览。<br>点击左侧“＋ 上传 PDF”添加 HIS 导出的护理文书。</div></div></div>`;
@@ -1230,9 +1341,7 @@
       ? `<div class="preview-evidence">${badge(finding.severity || "低", SEV_BADGE[finding.severity] || "badge-muted")} <b>${esc(finding.title || "")}</b>　原文证据：${esc(finding.evidence || "（无原文引用）")}${relatedBtns}</div>`
       : `<div class="preview-evidence" style="background:#f8fafc;color:#475467;border-color:var(--border);">点击右侧问题条目可定位并高亮原文证据；也可点“专注看原文”或“全屏查看”放大阅读　·　解析方式：${esc(pipelineLabel)}</div>`;
     const zoom = Math.max(100, Math.min(250, Number(state.zoom) || 100));
-    const zoomSteps = [100, 125, 150, 175, 200, 250];
-    const zoomIn = zoomSteps.find((z) => z > zoom) || 250;
-    const zoomOut = [...zoomSteps].reverse().find((z) => z < zoom) || 100;
+    const imgSrc = pageImageUrl(curDoc, page.page_index, retryStamp);
     return `
       <div class="panel${state.fullscreen ? " preview-fullscreen" : ""}" id="centerPanel">
         <div class="panel-head">
@@ -1257,7 +1366,8 @@
         </div>
         <div class="preview-stage${zoom > 100 ? " zoomed" : ""}" id="previewStage">
           <div class="preview-frame" style="width:${zoom}%;">
-            <img src="/api/documents/${doc.id}/pages/${page.page_index}/image?t=${state.imageStamp || 1}" alt="第 ${page.page_index} 页原图" draggable="false">
+            <img src="${imgSrc}" alt="第 ${page.page_index} 页原图" draggable="false">
+            <div class="preview-img-status loading" data-img-status>正在加载第 ${page.page_index} 页原图…</div>
             <div class="overlay">${blocksHtml}</div>
           </div>
         </div>
@@ -1384,10 +1494,48 @@
     const render = (arr) => arr.map((f) => findingCardHTML(f, f.id === state.highlightFindingId)).join("");
     let html = render(verified);
     if (unverified.length) {
-      const foldOpen = verified.length === 0 ? "open" : "";
+      const foldOpen = verified.length === 0 || unverified.some((f) => Number(f.id) === Number(state.highlightFindingId)) ? "open" : "";
       html += `<details class="low-trust" ${foldOpen}><summary>低可信线索：证据未在原文直接匹配（${unverified.length} 条，建议先人工核对原图/原文）</summary>${render(unverified)}</details>`;
     }
     return html;
+  }
+
+  function docCountBadgeHTML(docId) {
+    const all = docFindings(docId);
+    const pending = all.filter((f) => f.status === "pending").length;
+    const accepted = all.filter((f) => f.status === "accepted").length;
+    if (pending > 0) {
+      const extra = accepted > 0 ? ` · ${accepted} 已确认` : "";
+      return `<span class="doc-finding-count pending">${pending} 待确认${extra}</span>`;
+    }
+    if (accepted > 0) return `<span class="doc-finding-count ok">${accepted} 已确认</span>`;
+    if (all.length > 0) return `<span class="doc-finding-count muted">0 待确认（已忽略 ${all.length}）</span>`;
+    return `<span class="doc-finding-count muted">0 条问题</span>`;
+  }
+
+  function caseHeadBadgesHTML(c, findings) {
+    const pending = (findings || []).filter((f) => f.status === "pending").length;
+    return `${pending ? badge(`${pending} 条待确认`, "badge-warn") : ""}${pending && c.audit_coverage === "full" ? badge("全量已审", "badge-ok") : caseAuditBadge({ ...c, findings_pending: 0 })}`;
+  }
+
+  function updateCaseHeadAndDocCounts() {
+    if (!state.caseData) return;
+    const c = state.caseData.case || {};
+    const findings = state.caseData.findings || [];
+    c.findings_pending = findings.filter((f) => f.status === "pending").length;
+    c.findings_accepted = findings.filter((f) => f.status === "accepted").length;
+    c.findings_dismissed = findings.filter((f) => f.status === "dismissed").length;
+    const headBadges = document.getElementById("caseHeadBadges");
+    if (headBadges) headBadges.innerHTML = caseHeadBadgesHTML(c, findings);
+    document.querySelectorAll(".doc-item[data-doc-id]").forEach((el) => {
+      const did = parseInt(el.dataset.docId, 10);
+      const countEl = el.querySelector(".doc-finding-count");
+      if (countEl && did) {
+        const holder = document.createElement("span");
+        holder.innerHTML = docCountBadgeHTML(did);
+        if (holder.firstElementChild) countEl.replaceWith(holder.firstElementChild);
+      }
+    });
   }
 
   function renderCasePage() {
@@ -1400,32 +1548,23 @@
     const c = data.case;
     const docs = data.documents || [];
     const findings = data.findings || [];
-    const pending = findings.filter((f) => f.status === "pending").length;
-    const docItems = docs.map((d) => {
-      const docCount = docFindings(d.id).length;
-      return `
+    const docItems = docs.map((d) => `
       <div class="doc-item ${d.id === state.selectedDocId ? "active" : ""}" data-doc-id="${d.id}">
         <button class="doc-select-btn" data-action="select-doc" data-id="${d.id}" title="${esc(d.parse_note || "查看该文书原文及对应问题")}">
           <div class="doc-title">${esc(d.title || "未命名文书")}</div>
           <div class="doc-sub">
             <span class="doc-type-tag${d.doc_type ? "" : " unset"}" title="自动识别的文书类别，可在下方“编辑类别”修改">${esc(docTypeName(d.doc_type))}</span>
             <span>${d.page_count || 0} 页</span>
-            <span class="doc-finding-count">${docCount} 条问题</span>
+            ${docCountBadgeHTML(d.id)}
           </div>
         </button>
         <div class="doc-actions">
           <button class="btn btn-xs btn-primary" data-action="audit-doc" data-id="${d.id}" title="只审核这份文书，不审核其他文书">审核此文书</button>
           <button class="linklike" data-action="edit-doc-type" data-id="${d.id}" title="自动识别的类别有误时，可在这里重新选择">编辑类别</button>
           <button class="linklike" data-action="move-doc" data-id="${d.id}" title="患者归属识别错了？把这份文书移动到另一个病例">移动病例</button>
-          <span class="spacer"></span>
           <button class="btn btn-xs btn-ghost" data-action="delete-doc" data-id="${d.id}">删除</button>
         </div>
-      </div>`;
-    }).join("");
-    const docQuickOptions = docs.map((d) => {
-      const count = docFindings(d.id).length;
-      return `<option value="${d.id}" ${d.id === state.selectedDocId ? "selected" : ""}>${esc(docTypeName(d.doc_type))}｜${esc(d.title || "未命名文书")}（${d.page_count || 0}页 ${count}问题）</option>`;
-    }).join("");
+      </div>`).join("");
     mainEl.innerHTML = `
       <div class="case-head">
         <div class="row-between">
@@ -1433,8 +1572,7 @@
             <div class="row" style="gap:6px;">
               <button class="btn btn-ghost btn-sm" data-action="back-cases">← 病例列表</button>
               <h1>${esc(c.case_code)}　${esc(c.patient_name || "（未填姓名）")}</h1>
-              ${pending ? badge(`${pending} 条待确认`, "badge-warn") : ""}
-              ${pending && c.audit_coverage === "full" ? badge("全量已审", "badge-ok") : caseAuditBadge({ ...c, findings_pending: 0 })}
+              <span id="caseHeadBadges" class="row" style="gap:6px;">${caseHeadBadgesHTML(c, findings)}</span>
             </div>
             <div class="muted xs" style="margin-top:3px;">住院号 ${esc(c.inpatient_no || "—")} · 床号 ${esc(c.bed_no || "—")} · 科室 ${esc(c.department || "—")} · 入院日期 ${esc(c.admission_date || "—")}　<span class="linklike" data-action="edit-case-info">识别有误？编辑患者信息</span></div>
           </div>
@@ -1449,10 +1587,7 @@
         <div class="panel doc-panel">
           <div class="panel-head"><span>文书 <span class="count">${docs.length}</span></span><button class="linklike" data-action="upload-pdf" title="上传 HIS 导出的护理文书 PDF（支持一次多选）">＋ 上传</button></div>
           <div class="panel-body">
-            ${docs.length ? `<div class="doc-quick">
-              <label class="doc-quick-label" for="docQuickSelect">快速选择文书（按识别类别）</label>
-              <select class="select inline-input doc-quick-select" id="docQuickSelect" data-change="doc-select" title="直接选择文书，无需先点击下方卡片">${docQuickOptions}</select>
-            </div>` : `<button class="btn btn-sm btn-primary" data-action="upload-pdf" style="width:100%;margin-bottom:8px;">＋ 上传 PDF 文书</button>`}
+            ${docs.length ? "" : `<button class="btn btn-sm btn-primary" data-action="upload-pdf" style="width:100%;margin-bottom:8px;">＋ 上传 PDF 文书</button>`}
             <div class="doc-list">
               ${docItems || '<div class="empty-hint">还没有文书。<br>上传 HIS 导出的护理文书 PDF（支持一次多选）。</div>'}
             </div>
@@ -1465,6 +1600,30 @@
           <div class="right-body" id="findingsList">${findingsListHTML()}</div>
         </div>
       </div>`;
+    const centerPanel = document.getElementById("centerPanel");
+    bindPreviewImageState(centerPanel);
+    if (state.highlightFindingId) {
+      const scrollHighlight = () => {
+        const hit = centerPanel && centerPanel.querySelector(".block-box.hit");
+        const stage = centerPanel && centerPanel.querySelector(".preview-stage");
+        if (hit && stage) {
+          const hr = hit.getBoundingClientRect();
+          const sr = stage.getBoundingClientRect();
+          if (hr.height && (hr.top < sr.top || hr.bottom > sr.bottom)) {
+            stage.scrollTop = Math.max(0, stage.scrollTop + (hr.top - sr.top) - Math.max(16, (stage.clientHeight - hr.height) / 2));
+          }
+        }
+        const activeCard = document.querySelector("#findingsList .item-card.active");
+        if (activeCard && typeof activeCard.scrollIntoView === "function") {
+          activeCard.scrollIntoView({ block: "nearest" });
+        }
+      };
+      const previewImg = centerPanel && centerPanel.querySelector(".preview-frame img");
+      if (previewImg && !(previewImg.complete && previewImg.naturalWidth > 0)) {
+        previewImg.addEventListener("load", () => requestAnimationFrame(scrollHighlight), { once: true });
+      }
+      requestAnimationFrame(scrollHighlight);
+    }
   }
 
   function changeZoom(direction) {
@@ -1489,7 +1648,7 @@
     updatePreviewPanel(false);
   }
 
-  function updatePreviewPanel(keepStageScroll) {
+  function updatePreviewPanel(keepStageScroll, retryStamp) {
     const old = document.getElementById("centerPanel");
     if (!old) {
       renderCasePage();
@@ -1498,10 +1657,11 @@
     const stage = old.querySelector(".preview-stage");
     const oldScroll = stage ? stage.scrollTop : 0;
     const holder = document.createElement("div");
-    holder.innerHTML = previewHTML();
+    holder.innerHTML = previewHTML(retryStamp);
     const fresh = holder.firstElementChild;
     if (!fresh) return;
     old.replaceWith(fresh);
+    bindPreviewImageState(fresh);
     if (keepStageScroll) {
       const ns = fresh.querySelector(".preview-stage");
       if (ns) ns.scrollTop = oldScroll;
@@ -1526,12 +1686,6 @@
     document.querySelectorAll(".doc-item").forEach((el) => {
       el.classList.toggle("active", Number(el.dataset.docId) === Number(state.selectedDocId));
     });
-    syncDocQuickSelect();
-  }
-
-  function syncDocQuickSelect() {
-    const sel = document.getElementById("docQuickSelect");
-    if (sel && state.selectedDocId) sel.value = String(state.selectedDocId);
   }
 
   function openDocTypeModal(docId) {
@@ -1677,6 +1831,7 @@
         if (holder.firstElementChild) card.replaceWith(holder.firstElementChild);
       }
       updateFindingsList(false);
+      updateCaseHeadAndDocCounts();
       toast("已更新问题状态");
     } catch (err) { toast(err.message, "err"); }
   }
@@ -1742,6 +1897,8 @@
         let processedCount = 0;
         const newCases = (data.cases || []).filter((entry) => entry.created_case);
         let audited = 0;
+        state.batchAuditing = newCases.length > 0;
+        try {
         for (const entry of data.cases || []) {
           // 归并到已有病例时不自动全量审核，避免消耗大量 tokens，由用户在病例页选择审核哪份文书
           if (!entry.created_case) { skipped += 1; continue; }
@@ -1800,6 +1957,9 @@
           } finally {
             if (state.currentAuditTaskId === taskId) state.currentAuditTaskId = null;
           }
+        }
+        } finally {
+          state.batchAuditing = false;
         }
         return { data, auditErrors, skipped, cancelled, skippedCurrent, stopped: state.stopBatch, auditSuccess: successCount, auditSkipped: skipCount, auditFailed: failedCount, auditProcessed: processedCount };
       }, { cancellable: true, batch: true });
@@ -2286,10 +2446,16 @@
         <div class="muted xs">更新：${esc(fmtTime(s.updated_at))}</div>
         <div class="mc-foot">
           <button class="btn btn-primary btn-xs" data-action="edit-skill" data-id="${esc(s.id)}">编辑</button>
+          <button class="btn btn-xs" data-action="toggle-skill" data-id="${esc(s.id)}" data-enabled="${s.enabled ? "1" : "0"}">${s.enabled ? "停用" : "启用"}</button>
           <button class="btn btn-xs" data-action="skill-history" data-id="${esc(s.id)}">历史版本</button>
         </div>
       </div>`).join("");
     const docFilterOpts = [`<option value="" ${!state.skillsDocType ? "selected" : ""}>全部文书类型</option>`, ...DOC_TYPES.map(([code, name]) => `<option value="${code}" ${state.skillsDocType === code ? "selected" : ""}>${esc(name)}（${code}）</option>`)].join("");
+    const enabledFilterOpts = [
+      ["", "全部状态"],
+      ["true", "仅已启用"],
+      ["false", "仅已停用"],
+    ].map(([val, label]) => `<option value="${val}" ${state.skillsEnabled === val ? "selected" : ""}>${label}</option>`).join("");
     mainEl.innerHTML = `
       <div class="page-head">
         <div><h1 class="page-title">技能包</h1><div class="page-sub">按文书类型维护审核 Prompt 技能：怎么查、检查重点、可以忽略、重点检查、输出要求。共 ${state.skillsTotal || items.length} 个，当前显示 ${items.length} 个。</div></div>
@@ -2298,6 +2464,7 @@
       <div class="card" style="margin-bottom:12px;">
         <div class="row">
           <select class="select inline-input" id="skillsDocType" data-change="skills-doc-type" style="min-width:210px;">${docFilterOpts}</select>
+          <select class="select inline-input" id="skillsEnabledFilter" data-change="skills-enabled">${enabledFilterOpts}</select>
           <span class="muted xs">筛选某个文书类型时，会同时显示“全局通用”技能</span>
         </div>
       </div>
@@ -2383,7 +2550,14 @@
   // ------------------------------------------------------------------ 知识库
   function renderKb() {
     const items = state.kb || [];
-    const rows = items.map((e) => `
+    const pageSize = Math.max(10, Number(state.kbPageSize) || 25);
+    const totalPages = Math.max(1, Math.ceil(items.length / pageSize));
+    const curPage = Math.max(1, Math.min(totalPages, Number(state.kbPage) || 1));
+    state.kbPage = curPage;
+    const startIdx = (curPage - 1) * pageSize;
+    const pageItems = items.slice(startIdx, startIdx + pageSize);
+    const enabledCount = items.filter((e) => e.enabled).length;
+    const rows = pageItems.map((e) => `
       <tr>
         <td class="mono xs">${esc(e.id)}</td>
         <td><b>${esc(e.title || e.name)}</b><div class="muted xs">${esc((e.body || "").slice(0, 100))}</div>${(e.tags || []).length ? `<div class="muted xs">标签：${(e.tags || []).map((t) => esc(t)).join("、")}</div>` : ""}</td>
@@ -2391,17 +2565,37 @@
         <td class="xs">${(e.doc_types || []).map((c) => c === "*" ? "通用" : esc(c)).join(", ")}</td>
         <td>${badge(`v${e.version}`, "badge-muted")} ${e.enabled ? badge("启用", "badge-ok") : badge("停用", "badge-muted")}</td>
         <td class="xs">${esc(fmtTime(e.updated_at))}</td>
-        <td class="nowrap"><button class="btn btn-xs btn-primary" data-action="edit-kb" data-id="${esc(e.id)}">编辑</button> <button class="btn btn-xs" data-action="kb-history" data-id="${esc(e.id)}">历史</button></td>
+        <td class="nowrap">
+          <button class="btn btn-xs btn-primary" data-action="edit-kb" data-id="${esc(e.id)}">编辑</button>
+          <button class="btn btn-xs" data-action="toggle-kb" data-id="${esc(e.id)}" data-enabled="${e.enabled ? "1" : "0"}">${e.enabled ? "停用" : "启用"}</button>
+          <button class="btn btn-xs" data-action="kb-history" data-id="${esc(e.id)}">历史</button>
+        </td>
       </tr>`).join("");
+    const kbEnabledOpts = [
+      ["", "全部状态"],
+      ["true", "仅已启用"],
+      ["false", "仅已停用"],
+    ].map(([val, label]) => `<option value="${val}" ${state.kbEnabled === val ? "selected" : ""}>${label}</option>`).join("");
+    const pagerHtml = totalPages > 1
+      ? `<div class="pager">
+          <span class="muted xs">第 ${curPage} / ${totalPages} 页 · 共 ${items.length} 条（本页 ${startIdx + 1}–${startIdx + pageItems.length}）</span>
+          <div class="pager-btns">
+            <button class="pager-btn" data-action="kb-page" data-page="${curPage - 1}" ${curPage <= 1 ? "disabled" : ""}>上一页</button>
+            ${Array.from({ length: totalPages }, (_, i) => i + 1).map((p) => `<button class="pager-btn ${p === curPage ? "active" : ""}" data-action="kb-page" data-page="${p}">${p}</button>`).join("")}
+            <button class="pager-btn" data-action="kb-page" data-page="${curPage + 1}" ${curPage >= totalPages ? "disabled" : ""}>下一页</button>
+          </div>
+        </div>`
+      : "";
     mainEl.innerHTML = `
       <div class="page-head">
-        <div><h1 class="page-title">知识库</h1><div class="page-sub">本地 Markdown 知识条目，参与 RAG 检索并注入审核 Prompt。共 ${state.kbTotal || items.length} 条，当前显示 ${items.length} 条。</div></div>
+        <div><h1 class="page-title">知识库</h1><div class="page-sub">本地 Markdown 知识条目，参与 RAG 检索并注入审核 Prompt。共 ${state.kbTotal || items.length} 条，当前筛选 ${items.length} 条（其中启用 ${enabledCount} 条、停用 ${items.length - enabledCount} 条）。</div></div>
         <div class="row"><button class="btn btn-primary" data-action="new-kb">＋ 新增知识条目</button></div>
       </div>
       <div class="card" style="margin-bottom:12px;">
         <div class="row">
-          <input class="input" id="kbKeyword" style="max-width:340px;" placeholder="按 ID / 标题 / 内容 / 标签搜索…" value="${esc(state.kbKeyword)}">
-          <select class="select inline-input" id="kbDocType">${["", ...DOC_TYPES.map(([code]) => code)].map((c) => `<option value="${c}" ${state.kbDocType === c ? "selected" : ""}>${c ? esc(docTypeName(c)) : "全部文书类型"}</option>`).join("")}</select>
+          <input class="input" id="kbKeyword" style="max-width:300px;" placeholder="按 ID / 标题 / 内容 / 标签搜索…" value="${esc(state.kbKeyword)}">
+          <select class="select inline-input" id="kbDocType" data-change="kb-doc-type">${["", ...DOC_TYPES.map(([code]) => code)].map((c) => `<option value="${c}" ${state.kbDocType === c ? "selected" : ""}>${c ? esc(docTypeName(c)) : "全部文书类型"}</option>`).join("")}</select>
+          <select class="select inline-input" id="kbEnabledFilter" data-change="kb-enabled">${kbEnabledOpts}</select>
           <button class="btn btn-primary btn-sm" data-action="kb-search">搜索</button>
           <button class="btn btn-sm" data-action="kb-reset">重置</button>
         </div>
@@ -2413,6 +2607,7 @@
             <tbody>${rows || '<tr><td colspan="7" class="empty-row">没有匹配的知识条目。</td></tr>'}</tbody>
           </table>
         </div>
+        ${pagerHtml}
       </div>`;
   }
 
@@ -2574,7 +2769,7 @@
         <div class="row" style="gap:16px;margin-bottom:10px;">
           <label class="checkbox"><input type="checkbox" id="setLlmEnabled" ${settings.llm_enabled ? "checked" : ""}> 启用大模型辅助</label>
           <label class="checkbox"><input type="checkbox" id="setLlmMask" ${settings.mask !== false ? "checked" : ""}> 发送前脱敏患者标识</label>
-          <label class="checkbox"><input type="checkbox" id="setLlmShift" ${settings.shift_dates !== false ? "checked" : ""}> 日期保序平移（【D0】【D1】…）</label>
+          <label class="checkbox" id="setLlmShiftWrap"><input type="checkbox" id="setLlmShift" ${settings.shift_dates !== false ? "checked" : ""} ${settings.mask === false ? "disabled" : ""}> 日期保序平移（【D0】【D1】…）<span id="setLlmShiftHint" class="muted xs">${settings.mask === false ? "（需开启脱敏后生效）" : ""}</span></label>
           <div class="field" style="width:150px;"><label>单次超时（秒）</label><input class="input" id="setLlmTimeout" type="number" min="10" max="600" value="${esc(settings.timeout || 120)}"></div>
           <div class="field" style="width:190px;"><label>输出 max_tokens 上限</label><input class="input" id="setLlmMaxTokens" type="number" min="1024" max="131072" value="${esc(settings.max_tokens || 131072)}"></div>
         </div>
@@ -2608,6 +2803,17 @@
       const markDirty = () => { state.llmProvidersDirty = true; };
       providerListEl.addEventListener("input", markDirty);
       providerListEl.addEventListener("change", markDirty);
+    }
+    const maskCheckbox = document.getElementById("setLlmMask");
+    const shiftCheckbox = document.getElementById("setLlmShift");
+    const shiftHint = document.getElementById("setLlmShiftHint");
+    if (maskCheckbox && shiftCheckbox) {
+      const syncShift = () => {
+        shiftCheckbox.disabled = !maskCheckbox.checked;
+        if (shiftHint) shiftHint.textContent = maskCheckbox.checked ? "" : "（需开启脱敏后生效）";
+      };
+      maskCheckbox.addEventListener("change", syncShift);
+      syncShift();
     }
   }
 
@@ -2994,11 +3200,20 @@
           ? `<div class="rc-finding-assign"><span class="muted xs">本条责任人：</span><select class="select rc-finding-select" data-change="rc-assign-finding" data-idx="${idx}" data-fid="${f.id}" title="只把本条问题指定给该护士"><option value="">指定本条责任人…</option>${nurses.map((n) => `<option value="${n.id}">${esc(n.name)}</option>`).join("")}</select></div>`
           : `<div class="rc-finding-assign muted xs">如需逐条指定责任人，请先在右上角“护士名单”中添加护士。</div>`
         : "";
+      const firstRel = (f.related_docs || []).find((d) => d && d.document_id && d.page) || (f.related_docs || []).find((d) => d && d.document_id);
+      const srcDocId = f.document_id || (firstRel && firstRel.document_id) || "";
+      const srcPage = f.page_index || (firstRel && firstRel.page) || 1;
+      const srcParams = new URLSearchParams();
+      if (srcDocId) srcParams.set("doc", String(srcDocId));
+      if (srcDocId && srcPage) srcParams.set("page", String(srcPage));
+      if (f.id) srcParams.set("finding", String(f.id));
+      const srcHref = f.case_id ? `#/case/${f.case_id}${srcParams.toString() ? "?" + srcParams.toString() : ""}` : "";
       return `<div class="rc-finding">
         <div class="rc-finding-head">
           ${badge(f.severity || "低", SEV_BADGE[f.severity] || "badge-muted")}
           ${badge(f.category || "其他", "badge-muted")}
           <span class="rc-finding-title">${esc(f.title || "未命名问题")}</span>
+          ${srcHref ? `<a class="btn btn-xs rc-source-link" href="${esc(srcHref)}" target="_blank" rel="noopener" title="在新标签页打开原病例文书核对签名（保留当前整改预览）">查看原文 ↗</a>` : ""}
         </div>
         <div class="rc-finding-meta muted xs">${esc(f.patient_name || "（未填姓名）")}${f.case_code ? `（${esc(f.case_code)}）` : ""} · ${esc(f.location || f.document_title || "页码待核")} · ${esc(f.doc_type_name || "—")}${statusTimeHtml}</div>
         ${findingAssign}
@@ -3401,9 +3616,9 @@
                 state.rcNurses = res.nurses || [];
                 rcOnNurseRemoved(nid);
                 toast(`已移除护士“${name}”`);
+                openRosterModal();
               } catch (err) { toast(err.message, "err"); }
             }
-            openRosterModal();
           });
         });
       },
@@ -3533,6 +3748,7 @@
         }
       } else if (action === "page-prev") await gotoPage(state.pageIndex - 1);
       else if (action === "page-next") await gotoPage(state.pageIndex + 1);
+      else if (action === "retry-page-image") updatePreviewPanel(true, Date.now());
       else if (action === "zoom-in") changeZoom("in");
       else if (action === "zoom-out") changeZoom("out");
       else if (action === "zoom-reset") changeZoom("reset");
@@ -3557,16 +3773,37 @@
       else if (action === "reopen-feedback") { await apiJson(`/api/feedback/${id}`, "PATCH", { status: "pending" }); toast("反馈已重新打开为待处理"); await refreshAfterFeedbackChange(); }
       else if (action === "new-skill") await openSkillEditor(null);
       else if (action === "edit-skill") await openSkillEditor(el.dataset.id, false);
+      else if (action === "toggle-skill") {
+        const nextEnabled = el.dataset.enabled !== "1";
+        await apiJson(`/api/skills/${encodeURIComponent(el.dataset.id)}`, "PUT", { enabled: nextEnabled });
+        toast(nextEnabled ? "技能已启用" : "技能已停用");
+        await Promise.all([loadSkills(), loadOverview()]);
+        if (state.view === "skills") renderSkills();
+      }
       else if (action === "skill-history") await openSkillEditor(el.dataset.id, true);
       else if (action === "new-kb") await openKbEditor(null);
       else if (action === "edit-kb") await openKbEditor(el.dataset.id, false);
+      else if (action === "toggle-kb") {
+        const nextEnabled = el.dataset.enabled !== "1";
+        await apiJson(`/api/kb/${encodeURIComponent(el.dataset.id)}`, "PUT", { enabled: nextEnabled });
+        toast(nextEnabled ? "知识条目已启用" : "知识条目已停用");
+        const keepPage = state.kbPage;
+        await Promise.all([loadKb(), loadOverview()]);
+        state.kbPage = keepPage;
+        if (state.view === "kb") renderKb();
+      }
+      else if (action === "kb-page") {
+        const p = parseInt(el.dataset.page, 10);
+        if (p && p >= 1) { state.kbPage = p; renderKb(); }
+      }
       else if (action === "kb-history") await openKbEditor(el.dataset.id, true);
       else if (action === "kb-search") {
         state.kbKeyword = (document.getElementById("kbKeyword").value || "").trim();
         state.kbDocType = document.getElementById("kbDocType").value || "";
+        state.kbEnabled = (document.getElementById("kbEnabledFilter") || {}).value || "";
         await loadKb(); renderKb();
       } else if (action === "kb-reset") {
-        state.kbKeyword = ""; state.kbDocType = "";
+        state.kbKeyword = ""; state.kbDocType = ""; state.kbEnabled = "";
         await loadKb(); renderKb();
       } else if (action === "save-llm-settings") await saveLlmSettings();
       else if (action === "provider-add") addProviderRow();
@@ -3641,6 +3878,22 @@
       state.skillsDocType = el.value || "";
       await loadSkills();
       renderSkills();
+    } else if (el.dataset.change === "skills-enabled") {
+      state.skillsEnabled = el.value || "";
+      await loadSkills();
+      renderSkills();
+    } else if (el.dataset.change === "kb-doc-type") {
+      state.kbDocType = el.value || "";
+      state.kbKeyword = (document.getElementById("kbKeyword") || {}).value?.trim() || "";
+      state.kbEnabled = (document.getElementById("kbEnabledFilter") || {}).value || "";
+      await loadKb();
+      renderKb();
+    } else if (el.dataset.change === "kb-enabled") {
+      state.kbEnabled = el.value || "";
+      state.kbKeyword = (document.getElementById("kbKeyword") || {}).value?.trim() || "";
+      state.kbDocType = (document.getElementById("kbDocType") || {}).value || "";
+      await loadKb();
+      renderKb();
     } else if (el.dataset.change === "rc-case") {
       const cid = parseInt(el.dataset.id, 10);
       if (cid) {
@@ -3679,16 +3932,30 @@
   });
 
   modalRoot.addEventListener("click", (e) => {
+    if (e.target.closest('[data-action="close-confirm"]')) {
+      closeConfirmModal();
+      return;
+    }
     const btn = e.target.closest('[data-action="close-modal"]');
     if (btn) closeModal();
   });
   document.addEventListener("keydown", (e) => {
     if (e.key !== "Escape") return;
+    if (modalRoot.querySelector("[data-confirm-mask]")) {
+      closeConfirmModal();
+      return;
+    }
     if (state.fullscreen) {
       toggleFullscreen(false);
       return;
     }
     closeModal();
+  });
+  window.addEventListener("beforeunload", (e) => {
+    if (state.batchAuditing || state.currentAuditTaskId) {
+      e.preventDefault();
+      e.returnValue = "";
+    }
   });
   document.querySelectorAll(".nav-item").forEach((btn) => {
     btn.insertAdjacentHTML("afterbegin", icon(btn.dataset.nav, 19));

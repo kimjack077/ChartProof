@@ -176,25 +176,72 @@ class CaseDigest:
         return self.to_prompt_text()
 
 
+_HEADER_LABEL_WORDS = {
+    "姓名", "性别", "年龄", "病案号", "住院号", "科室", "科别", "床号", "入院日期",
+    "孕产次", "预产期", "胎位", "诊断", "备注", "日期", "时间",
+}
+_NEXT_HEADER_LABEL_RE = (
+    r"(?:姓\s*名|性\s*别|年\s*龄|病\s*案\s*号|住\s*院\s*号|科\s*室|科\s*别|"
+    r"床\s*号|入\s*院\s*日\s*期|孕\s*产\s*次|预\s*产\s*期|胎\s*位|诊\s*断|日\s*期|时\s*间)"
+)
+
+
 def _extract_header_fields(doc_code: str, title: str, first_page: str) -> dict[str, str]:
     compact_lines = [ln.strip() for ln in (first_page or "").splitlines() if ln.strip()][:20]
     head_text = "\n".join(compact_lines)
+    # 兼容 HIS 无冒号表头与 Markdown 管道表头（如“| 姓名 | 张三 | 病案号 | 1009857_1 |”），与 audit._parse_identity_text 口径一致
+    norm_head = re.sub(r"[|｜]", " ", head_text)
+
+    def _until_next_label(rest: str) -> str:
+        stop = re.search(rf"(?=\s*(?:{_NEXT_HEADER_LABEL_RE})|\n|[;；,，])", rest)
+        return rest[: stop.start()] if stop else rest
+
     info: dict[str, str] = {"doc_code": doc_code, "title": title}
-    if m := re.search(r"姓\s*名\s*[:：]\s*([^\s|]+)", head_text):
-        info["姓名"] = m.group(1).strip()
-    if m := re.search(r"(?:病\s*案\s*号|住\s*院\s*号)\s*[:：]\s*([A-Za-z0-9_\-]+)", head_text):
-        info["病案号"] = m.group(1).strip()
-    if m := _GPAL_RE.search(head_text):
+    if m := re.search(r"姓[ \t]*名[ \t]*[:：]?[ \t]*", norm_head):
+        raw_name = _until_next_label(norm_head[m.end():]).strip()
+        parts = [p for p in raw_name.split() if p]
+        if parts:
+            # 兼容 HIS 逐字空格姓名（如“唐 晓 岚”），同时避免吞入后续无标签列（如“张三 32岁”）
+            if len(parts) >= 2 and all(len(p) == 1 and "\u4e00" <= p <= "\u9fff" for p in parts[:4]):
+                cand_name = "".join(parts[:4])
+            else:
+                cand_name = parts[0]
+            cand_name = cand_name.strip("·-_")
+            if (
+                2 <= len(cand_name) <= 12
+                and re.fullmatch(r"[\u4e00-\u9fff·]+", cand_name)
+                and cand_name not in _HEADER_LABEL_WORDS
+            ):
+                info["姓名"] = cand_name
+    if m := re.search(r"(?:病[ \t]*案[ \t]*号|住[ \t]*院[ \t]*号)[ \t]*[:：]?[ \t]*", norm_head):
+        raw_no = _until_next_label(norm_head[m.end():]).strip()
+        tok = re.match(r"([A-Za-z0-9][A-Za-z0-9_\-]{2,29})", raw_no)
+        if tok and tok.group(1) not in _HEADER_LABEL_WORDS and not re.match(r"^(?:19|20)\d{2}[-/.]\d{1,2}", tok.group(1)):
+            info["病案号"] = tok.group(1).strip()
+    if m := _GPAL_RE.search(norm_head):
         info["GPAL"] = f"G{m.group(1)}P{m.group(2)}A{m.group(3)}L{m.group(4)}"
-    if m := _WEEK_RE.search(head_text):
+    if m := _WEEK_RE.search(norm_head):
         info["孕周"] = re.sub(r"\s+", "", m.group(1))
-    if m := _BED_RE.search(head_text):
-        info["床号"] = m.group(1)
+    if m := re.search(r"床[ \t]*号[ \t]*[:：]?[ \t]*", norm_head):
+        raw_bed = _until_next_label(norm_head[m.end():]).strip()
+        tok = re.match(r"([A-Za-z0-9\u4e00-\u9fff]{1,10})", raw_bed)
+        if (
+            tok
+            and tok.group(1) not in _HEADER_LABEL_WORDS
+            and not re.match(r"^(?:19|20)\d{2}(?:$|[-/.])", tok.group(1))
+            and not tok.group(1).startswith(("住院", "病案", "性别", "年龄", "科室"))
+        ):
+            info["床号"] = tok.group(1)
     if m := _DIAG_RE.search(head_text):
         info["诊断"] = m.group(1).strip()
+    elif m := re.search(r"诊[ \t]*断[ \t]*[:：]?[ \t]*", norm_head):
+        raw_diag = _until_next_label(norm_head[m.end():]).strip()
+        if len(raw_diag) >= 2 and raw_diag not in _HEADER_LABEL_WORDS and not re.match(r"^[-_]+$", raw_diag):
+            info["诊断"] = raw_diag[:100]
     # 分娩记录里的关键时间锚点
+    norm_full = re.sub(r"[|｜]", " ", first_page or "")
     for label in ("宫缩规律时间", "破膜时间", "宫口开全时间", "胎儿娩出时间", "胎盘娩出时间"):
-        lm = re.search(rf"{label}[:：]\s*(20\d{{2}}-\d{{2}}-\d{{2}}\s+\d{{2}}:\d{{2}})", first_page or "")
+        lm = re.search(rf"{label}\s*[:：]?\s*(20\d{{2}}-\d{{2}}-\d{{2}}\s+\d{{2}}:\d{{2}})", norm_full)
         if lm:
             info[label] = lm.group(1)
     return info
@@ -1010,6 +1057,7 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
 
     typo_counts: Counter[str] = Counter()
     narrow_bp_events: list[str] = []
+    bp_pair_values: list[str] = []
     dup_ts_rows: list[str] = []
     key_outcome_parts: list[str] = []
     birth_record_entries: list[tuple[str, str]] = []
@@ -1106,11 +1154,13 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
             # 血压脉压差异常（< 20 mmHg）；要求同一行/表格同列存在血压语境，避免误抓普通比值/配比
             for bp_match in _BP_RE.finditer(page_text):
                 sbp, dbp = int(bp_match.group(1)), int(bp_match.group(2))
-                if not (70 <= sbp <= 260 and 30 <= dbp <= 160 and (sbp - dbp) < 20):
+                if not (70 <= sbp <= 260 and 30 <= dbp <= 160):
                     continue
                 if not _bp_context_ok(page_text, bp_match.start(), bp_match.end()):
                     continue
-                narrow_bp_events.append(f"{line_code} P{page_no}: {sbp}/{dbp} (脉压={sbp-dbp})")
+                bp_pair_values.append(f"{sbp}/{dbp}")
+                if (sbp - dbp) < 20:
+                    narrow_bp_events.append(f"{line_code} P{page_no}: {sbp}/{dbp} (脉压={sbp-dbp})")
 
             # 重复时间戳检测（按文书解析出的记录行统计，避免页眉/汇总中的同一时间被重复计入）
             for ts_key, _body in records:
@@ -1196,6 +1246,7 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
         "twin_fetal_heart_values": list(dict.fromkeys(twin_fhr_values)),
         "twin_fetal_heart_pages": list(dict.fromkeys(twin_fhr_pages)),
         "twin_fetal_heart_count": len(twin_fhr_values),
+        "bp_pair_values": list(dict.fromkeys(bp_pair_values)),
         "diagnosis_mentions": list(dict.fromkeys(multi_diag_mentions)),
     }
 

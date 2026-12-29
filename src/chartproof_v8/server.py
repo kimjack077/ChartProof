@@ -276,7 +276,7 @@ class V8App:
     def handle(self, method: str, path: str, query: dict[str, str], req: RequestHandler) -> tuple[int, bytes, str, dict[str, str]]:
         try:
             if method == "GET":
-                return self._get(path, query)
+                return self._get(path, query, req)
             if method == "POST":
                 return self._post(path, query, req)
             if method == "PUT":
@@ -306,7 +306,7 @@ class V8App:
         return 200, target.read_bytes(), ctype, {"Cache-Control": "no-cache"}
 
     # ------------------------------------------------------------------ GET
-    def _get(self, path: str, query: dict[str, str]) -> tuple[int, bytes, str, dict[str, str]]:
+    def _get(self, path: str, query: dict[str, str], req: Any = None) -> tuple[int, bytes, str, dict[str, str]]:
         if path in ("/", "/index.html"):
             return self._static("index.html")
         if path.startswith("/static/"):
@@ -389,14 +389,29 @@ class V8App:
                 image_path = ensure_page_image(self.paths, self.store, doc_id, page_index)
             except (KeyError, ValueError) as exc:
                 raise ApiError(404, str(exc)) from exc
-            return 200, image_path.read_bytes(), "image/jpeg", {"Cache-Control": "no-cache"}
+            try:
+                st = image_path.stat()
+                etag = f'"{image_path.name}-{st.st_size}-{st.st_mtime_ns}"'
+            except OSError:
+                etag = f'"{image_path.name}"'
+            cache_headers = {"Cache-Control": "private, max-age=3600", "ETag": etag}
+            req_headers = getattr(req, "headers", None)
+            inm = str(req_headers.get("If-None-Match") or "").strip() if req_headers is not None else ""
+            if inm and (inm == etag or inm == f"W/{etag}" or etag in [p.strip() for p in inm.split(",")]):
+                return 304, b"", "image/jpeg", cache_headers
+            return 200, image_path.read_bytes(), "image/jpeg", cache_headers
         if path == "/api/skills":
             builtin_ids = builtin_skill_ids()
             all_items = [{**s, "builtin": s["id"] in builtin_ids} for s in self.store.skills.list()]
             items = all_items
             doc_type = (query.get("doc_type") or "").strip().upper()
+            enabled_filter = (query.get("enabled") or "").strip().lower()
             if doc_type:
                 items = [s for s in items if "*" in s.get("doc_types", []) or doc_type in [str(x).upper() for x in s.get("doc_types", [])]]
+            if enabled_filter in ("true", "1", "yes"):
+                items = [s for s in items if s.get("enabled", True)]
+            elif enabled_filter in ("false", "0", "no"):
+                items = [s for s in items if not s.get("enabled", True)]
             return json_response({"skills": items, "total": len(all_items), "filtered": len(items)})
         m = re.fullmatch(r"/api/skills/([^/]+)", path)
         if m:
@@ -414,9 +429,14 @@ class V8App:
             items = [{**e, "builtin": e["id"] in builtin_kb_ids} for e in self.store.knowledge.list()]
             keyword = (query.get("keyword") or "").strip().lower()
             doc_type = (query.get("doc_type") or "").strip().upper()
+            enabled_filter = (query.get("enabled") or "").strip().lower()
             out = []
             for item in items:
                 if doc_type and not ("*" in item.get("doc_types", []) or doc_type in [str(x).upper() for x in item.get("doc_types", [])]):
+                    continue
+                if enabled_filter in ("true", "1", "yes") and not item.get("enabled", True):
+                    continue
+                if enabled_filter in ("false", "0", "no") and item.get("enabled", True):
                     continue
                 haystack = (item["id"] + " " + item["title"] + " " + item["category"] + " " + item["body"] + " " + " ".join(item.get("tags") or [])).lower()
                 if keyword and keyword not in haystack:
@@ -687,13 +707,13 @@ class V8App:
             fid = _int(m.group(1), 0) or 0
             if self.store.get_feedback(fid) is None:
                 raise ApiError(404, "反馈不存在")
-            with self.lock:
-                try:
-                    draft = generate_feedback_draft(self.paths, self.store, self.client, fid)
-                except LlmError as exc:
-                    raise ApiError(502, str(exc)) from exc
-                except (ValueError, KeyError) as exc:
-                    raise ApiError(400, str(exc)) from exc
+            # 反馈草稿调用远端大模型耗时较长，不占用全局写锁，避免阻塞新建病例/上传/改状态
+            try:
+                draft = generate_feedback_draft(self.paths, self.store, self.client, fid)
+            except LlmError as exc:
+                raise ApiError(502, str(exc)) from exc
+            except (ValueError, KeyError) as exc:
+                raise ApiError(400, str(exc)) from exc
             return json_response({"ok": True, "draft": draft})
         m = re.fullmatch(r"/api/feedback/(\d+)/apply", path)
         if m:
@@ -801,25 +821,25 @@ class V8App:
             return json_response({"ok": True, "nurse": nurse, "nurses": self.store.list_nurses()})
         if path == "/api/rectification/preview":
             body = req.read_json()
-            with self.lock:
-                try:
-                    payload = build_rectification_preview(self.paths, self.store, body.get("case_ids") or [], body.get("statuses"))
-                except ValueError as exc:
-                    raise ApiError(400, str(exc)) from exc
+            # 整改预览需执行多页 OCR，内部已有 _OCR_LOCK/_SIGNATURE_CACHE_LOCK/store._lock，不占用全局写锁
+            try:
+                payload = build_rectification_preview(self.paths, self.store, body.get("case_ids") or [], body.get("statuses"))
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from exc
             return json_response(payload)
         if path == "/api/rectification/pdf":
             body = req.read_json()
-            with self.lock:
-                try:
-                    data, content_type, filename = export_rectification(
-                        self.paths,
-                        self.store,
-                        str(body.get("mode") or "zip"),
-                        body.get("groups"),
-                        body.get("statuses"),
-                    )
-                except ValueError as exc:
-                    raise ApiError(400, str(exc)) from exc
+            # 整改 PDF 渲染不修改业务写状态，不占用全局写锁
+            try:
+                data, content_type, filename = export_rectification(
+                    self.paths,
+                    self.store,
+                    str(body.get("mode") or "zip"),
+                    body.get("groups"),
+                    body.get("statuses"),
+                )
+            except ValueError as exc:
+                raise ApiError(400, str(exc)) from exc
             headers = {
                 "Content-Disposition": f"attachment; filename=\"rectification\"; filename*=UTF-8''{urllib.parse.quote(filename)}",
                 "Cache-Control": "no-store",
@@ -1087,15 +1107,16 @@ class RequestHandler(BaseHTTPRequestHandler):
     def _send(self, method: str, status: int, body: bytes, content_type: str, headers: dict[str, str]) -> None:
         try:
             self.send_response(status)
-            self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(body)))
+            if status != 304:
+                self.send_header("Content-Type", content_type)
+                self.send_header("Content-Length", str(len(body)))
             self.send_header("X-Content-Type-Options", "nosniff")
             for key, value in headers.items():
                 self.send_header(key, value)
             if self.close_connection:
                 self.send_header("Connection", "close")
             self.end_headers()
-            if method != "HEAD":
+            if method != "HEAD" and status != 304:
                 self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError, ConnectionAbortedError):
             self.close_connection = True

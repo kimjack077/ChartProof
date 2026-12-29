@@ -44,7 +44,33 @@ _LABEL_TEXTS = {
 _ROW_HEADER_TEXTS = ("签名", "签字", "检查者", "检查者签名", "执行者签名", "护士签名", "核对者", "操作者", "记录者", "录入者", "签名/日期")
 _TIME_MARKER_RE = re.compile(r"^\d{1,2}[:：]\d{2}$")
 _DURATION_MARKER_RE = re.compile(r"^(?:\d+(?:小时|时|分钟|分))+$")
-_LEADING_DATE_RE = re.compile(r"^\d{4}[.\-/年]\d{1,2}[.\-/月]\d{1,2}日?$")
+_LEADING_DATE_RE = re.compile(r"^((?:19|20)\d{2})[.\-/年](\d{1,2})[.\-/月](\d{1,2})日?$")
+_SHORT_DATE_MARKER_RE = re.compile(r"^(\d{1,2})([.\-/月])(\d{1,2})日?$")
+_GLUED_DATETIME_MARKER_RE = re.compile(r"^(?:(?:19|20)\d{2}[.\-/年])?(\d{1,2})[.\-/月](\d{1,2})日?(\d{1,2})[:：](\d{2})$")
+
+
+def _is_valid_glued_datetime_marker(text: str) -> bool:
+    m = _GLUED_DATETIME_MARKER_RE.match(text)
+    if not m:
+        return False
+    mo, d, hh, mm = int(m.group(1)), int(m.group(2)), int(m.group(3)), int(m.group(4))
+    return 1 <= mo <= 12 and 1 <= d <= 31 and 0 <= hh <= 23 and 0 <= mm <= 59
+
+
+def _is_valid_date_marker(text: str) -> bool:
+    if m := _LEADING_DATE_RE.match(text):
+        mo, d = int(m.group(2)), int(m.group(3))
+        return 1 <= mo <= 12 and 1 <= d <= 31
+    if m := _SHORT_DATE_MARKER_RE.match(text):
+        mo_s, sep, d_s = m.group(1), m.group(2), m.group(3)
+        mo, d = int(mo_s), int(d_s)
+        if not (1 <= mo <= 12 and 1 <= d <= 31):
+            return False
+        # 点号分隔的短日期必须两位日（如 12.20 / 01.05），防止 36.5 / 10.5 等小数误当日期边界
+        if sep == "." and len(d_s) < 2:
+            return False
+        return True
+    return False
 _GLUED_DATETIME_RE = re.compile(r"^(\d{4}[-./年]\d{1,2}[-./月])(\d{2,4})[:：](\d{2})(?!\d)(.*)$", re.S)
 _DATETIME_PREFIX_RE = re.compile(
     r"^("
@@ -409,7 +435,7 @@ def _extract_bottom_signers(
 
 def _marker_center_tolerance(markers: list[float]) -> float:
     """签名行/文字行归属记录时允许高于记录时间标记的距离（记录内首行可能略高于时间文字）。"""
-    pitches = sorted(b - a for a, b in zip(markers, markers[1:]) if b - a > 1.0)
+    pitches = sorted(b - a for a, b in zip(markers, markers[1:], strict=False) if b - a > 1.0)
     if not pitches:
         return 12.0
     median = pitches[len(pitches) // 2]
@@ -458,16 +484,21 @@ def _extract_record_signers(
     if not row_signers:
         return []
     centers: list[float] = []
+    date_centers: list[float] = []
     for word in words:
         text = re.sub(r"\s+", "", str(word[4] or ""))
-        if not (_TIME_MARKER_RE.match(text) or _DURATION_MARKER_RE.match(text)):
-            continue
         x0, y0, x1, y1 = float(word[0]), float(word[1]), float(word[2]), float(word[3])
         if (x0 + x1) / 2 > page_width * _MARKER_X_RATIO:
             continue
         if y0 < header_bottom - 1.0 or y1 > page_height - 18.0:
             continue
-        centers.append((y0 + y1) / 2)
+        if _TIME_MARKER_RE.match(text) or _DURATION_MARKER_RE.match(text) or _is_valid_glued_datetime_marker(text):
+            centers.append((y0 + y1) / 2)
+        elif _is_valid_date_marker(text):
+            date_centers.append((y0 + y1) / 2)
+    # 仅有日期列而无时分列的评估单/护理单，回退按日期行划分多行记录范围
+    if not centers and date_centers:
+        centers = date_centers
     centers.sort()
     markers: list[float] = []
     for cy in centers:
@@ -916,7 +947,7 @@ def _finding_hit_blocks(blocks: list[dict[str, Any]], finding: dict[str, Any]) -
         tiers = [anchor_tier(span_rows, tokens, quote, pipe=pipe) for span_rows, _ in cands]
         best = max(tiers)
         if best > 0:
-            kept = [items for (_, items), tier in zip(cands, tiers) if tier == best]
+            kept = [items for (_, items), tier in zip(cands, tiers, strict=False) if tier == best]
             if len(kept) == 1:
                 return "hit", kept[0]
         return "ambiguous", []
