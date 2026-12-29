@@ -1402,6 +1402,12 @@
     const relatedTitles = Array.from(new Set(uniqueRelatedDocs(f).map((d) => d.title).filter(Boolean)));
     const crossName = relatedTitles.length ? `跨文书（${relatedTitles.slice(0, 3).join(" × ")}）` : "跨文书（综合多份文书）";
     const docName = isCross ? crossName : (f.document_title || "未命名文书");
+    const candidateRef = f.status === "pending" && f.candidate_finding_id
+      ? ((state.caseData && state.caseData.findings) || []).find((x) => Number(x.id) === Number(f.candidate_finding_id))
+      : null;
+    const candidateHint = candidateRef && (candidateRef.status === "accepted" || candidateRef.status === "dismissed")
+      ? `<div class="item-meta"><span>疑似与历史${candidateRef.status === "dismissed" ? "已忽略" : "已确认"}问题重复：「${esc(candidateRef.title || "")}」（请人工核对后决定，系统未自动忽略）</span></div>`
+      : "";
     return `
       <div class="item-card ${cls}" data-action="locate-finding" data-id="${f.id}" data-finding-id="${f.id}">
         <div class="item-head">
@@ -1420,6 +1426,7 @@
         <div class="item-text">${esc(f.reason || "")}</div>
         ${f.evidence ? `<div class="item-quote">${esc(f.evidence)}</div>` : ""}
         ${f.suggestion ? `<div class="item-text">修改建议：${esc(f.suggestion)}</div>` : ""}
+        ${candidateHint}
         ${f.rule_ref ? `<div class="item-meta"><span>依据：${esc(f.rule_ref)}</span></div>` : ""}
         <div class="item-actions">
           ${f.status !== "accepted" ? `<button class="btn btn-xs btn-primary" data-action="finding-status" data-id="${f.id}" data-status="accepted">确认问题</button>` : ""}

@@ -903,17 +903,18 @@ def _norm_finding_text(value: Any) -> str:
 
 
 def finding_text_key(value: Any) -> str:
-    """问题文本的“无损格式归一”键：只处理全半角、大小写、空白与句读符号。
+    """问题文本的“无损格式归一”键：只处理全半角、大小写、空白与纯句读符号。
 
-    绝不删除任何有临床含义的字词（前/后、左/右、量/部位、药名、数值……），也不做同义词归并。
-    小数点与时间冒号仅在数字之间保留，避免 36.5 与 365、8:00 与 800 变成同一个键。
+    绝不删除任何有临床含义的字词（前/后、左/右、量/部位、药名、数值……）及比较/算术符号
+    （<、>、≤、≥、=、+、-、±、/、% 等），也不做同义词归并。
+    小数点（含前导小数点如 .5mg）与时间/比例冒号（08:00、1:100）完整保留，仅剔除不紧邻数字的英文句点/冒号。
     """
     import unicodedata
 
     text = unicodedata.normalize("NFKC", str(value or "")).lower()
-    text = re.sub(r"[\s，。；、！？“”‘’「」『』（）()【】\[\]{}《》\"'<>,;!?·]", "", text)
-    text = re.sub(r"(?<!\d)\.|\.(?!\d)", "", text)
-    text = re.sub(r"(?<!\d):|:(?!\d)", "", text)
+    text = re.sub(r"[\s，。；、！？“”‘’「」『』（）()【】\[\]{}《》\"',;!?·]", "", text)
+    text = re.sub(r"(?<!\d)\.(?!\d)", "", text)
+    text = re.sub(r"(?<!\d):(?!\d)", "", text)
     return text
 
 
@@ -1033,6 +1034,7 @@ class V8Store:
                     rule_ref TEXT,
                     evidence_verified INTEGER DEFAULT 0,
                     related_docs_json TEXT DEFAULT '[]',
+                    candidate_finding_id INTEGER,
                     status TEXT DEFAULT 'pending',
                     created_at TEXT NOT NULL,
                     status_updated_at TEXT
@@ -1113,6 +1115,8 @@ class V8Store:
             # 兼容旧库：记录问题状态最近一次变更时间（已确认问题即确认时间），供整改文档展示确认时间
             if "status_updated_at" not in find_cols:
                 self.conn.execute("ALTER TABLE finding ADD COLUMN status_updated_at TEXT")
+            if "candidate_finding_id" not in find_cols:
+                self.conn.execute("ALTER TABLE finding ADD COLUMN candidate_finding_id INTEGER")
             self.conn.commit()
 
     def close(self) -> None:
@@ -1793,14 +1797,13 @@ class V8Store:
     ) -> dict[str, Any]:
         """本次审核与已有问题对账合并。**保守原则：信息不足时绝不自动合并，也绝不自动继承人工结论。**
 
-        继承/抑制旧问题只有两条路径：
-        1. 严格相同：文书、页码、类别、标题、证据、原因逐项一致（仅无损格式归一，见 _findings_identical）；
-        2. 模型显式对账：模型在 matched_finding_id 中声明本条就是某条已确认/已忽略的历史问题，
-           且该编号确在本次提示给出的范围内，并通过客观冲突否决（见 _claim_conflicts）。
-        其余一律作为新的 pending 问题追加——文字相似度不再决定任何结果。
+        自动继承/抑制旧问题只有唯一路径：
+        - 严格相同：文书、页码、类别、标题、证据、原因逐项一致（仅无损格式归一，见 _findings_identical）。
+        模型在 matched_finding_id 中声明的关联，**仅作为非破坏性的候选重复提示（candidate_finding_id）保存**，
+        绝不直接触发自动抑制（dismissed）或覆盖人工结论（accepted）；即使模型认领错了编号，新问题仍以 pending 保留由人工核对。
 
-        - 命中已忽略(dismissed)的旧问题：抑制本次输出，不改旧记录状态；
-        - 命中已确认(accepted)的旧问题：更新内容并保留人工状态；
+        - 命中已忽略(dismissed)的旧问题（仅严格相同）：抑制本次输出，不改旧记录状态；
+        - 命中已确认(accepted)的旧问题（仅严格相同）：更新内容并保留人工状态；
         - 命中 pending 的旧问题（仅严格相同）：原位更新；
         - 未命中的机器 pending 旧问题按本次审核范围清理（全量审核=全病例；聚焦审核=该文书）；
         - 已确认/已忽略的人工结论始终保留。
@@ -1850,7 +1853,8 @@ class V8Store:
             )
             used: set[int] = set()
             assigned: dict[int, dict[str, Any]] = {}
-            # 第一轮：只认逐项完全相同
+            candidate_links: dict[int, int] = {}
+            # 第一轮：只有逐项完全相同才能自动继承/抑制旧问题
             for idx, f in enumerate(findings):
                 for row in candidates:
                     if int(row["id"]) in used:
@@ -1859,7 +1863,7 @@ class V8Store:
                         used.add(int(row["id"]))
                         assigned[idx] = row
                         break
-            # 第二轮：模型显式对账（只对已确认/已忽略的历史问题，且一对一、可被客观冲突否决）
+            # 第二轮：模型声明的 matched_finding_id 仅记录为候选关联提示，不触发自动抑制或状态继承
             for idx, f in enumerate(findings):
                 if idx in assigned:
                     continue
@@ -1875,8 +1879,7 @@ class V8Store:
                     continue
                 if self._claim_conflicts(row, f):
                     continue
-                used.add(claim)
-                assigned[idx] = row
+                candidate_links[idx] = claim
             for idx, f in enumerate(findings):
                 severity = f.get("severity") or "低"
                 category = f.get("category") or "其他"
@@ -1890,22 +1893,23 @@ class V8Store:
                 rule_ref = f.get("rule_ref") or ""
                 verified = 1 if f.get("evidence_verified") else 0
                 related_json = json.dumps(f.get("related_docs") or [], ensure_ascii=False)
+                candidate_id = candidate_links.get(idx)
                 best_row = assigned.get(idx)
                 if best_row is not None:
                     if best_row.get("status") == "dismissed":
-                        # 人工已忽略的同一问题：抑制本次输出，不修改旧记录状态
+                        # 人工已忽略的完全相同问题：抑制本次输出，不修改旧记录状态
                         suppressed += 1
                         continue
                     matched += 1
                     self.conn.execute(
-                        "UPDATE finding SET run_id = ?, severity = ?, category = ?, title = ?, document_id = ?, document_title = ?, page_index = ?, evidence = ?, reason = ?, suggestion = ?, rule_ref = ?, evidence_verified = ?, related_docs_json = ? WHERE id = ?",
+                        "UPDATE finding SET run_id = ?, severity = ?, category = ?, title = ?, document_id = ?, document_title = ?, page_index = ?, evidence = ?, reason = ?, suggestion = ?, rule_ref = ?, evidence_verified = ?, related_docs_json = ?, candidate_finding_id = NULL WHERE id = ?",
                         (run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, int(best_row["id"])),
                     )
                 else:
                     added += 1
                     self.conn.execute(
-                        "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, status, created_at, status_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (case_id, run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, "pending", now, now),
+                        "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, candidate_finding_id, status, created_at, status_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (case_id, run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, candidate_id, "pending", now, now),
                     )
             # 对账清理：本次未再命中的机器 pending 旧问题（人工 accepted/dismissed 永远保留）
             for row in existing:

@@ -1,9 +1,9 @@
-"""问题身份与对账回归：任何“文字相似”都不能让一个问题吞掉另一个问题。
+"""问题身份与对账回归：任何“文字相似”或“模型误认领”都不能让一个问题吞掉另一个问题。
 
 稳定规则（本文件围绕它们断言，而不是围绕某几个词）：
-1. 同次响应与跨次审核的自动合并/继承，只认“逐项完全相同”（仅无损格式归一）；
-2. 检查项、阶段（前/后）、部位、数量/剂量/途径、事件时间点任一不同，就一定是不同问题；
-3. 仅标题措辞不同的“同一问题”，只能由模型通过 matched_finding_id 显式认领，且必须通过客观冲突否决；
+1. 同次响应与跨次审核的自动合并/抑制，只认“逐项完全相同”（仅无损格式归一，保留比较运算符与完整数值）；
+2. 检查项、阶段（前/后）、部位、数量/剂量/途径、比较方向（</>/≤/≥）、前导小数点（.5 vs 5）任一不同，就一定是不同问题；
+3. 模型填写的 matched_finding_id 仅记录为非破坏性的候选重复提示（candidate_finding_id），绝不直接触发自动抑制或覆盖人工状态；
 4. 信息不足时一律保留为新的待确认问题——代价只是可能多一条重复，绝不静默漏报。
 """
 
@@ -47,12 +47,17 @@ def test_finding_text_key_only_normalizes_format_and_keeps_clinical_meaning():
     assert finding_text_key("未记录 镇痛前疼痛评分。") == finding_text_key("未记录镇痛前疼痛评分")
     assert finding_text_key("体温（℃）：36.5") == finding_text_key("体温(℃):36.5")
     assert finding_text_key("ＦＨＲ１６０") == finding_text_key("fhr160")
-    # 有临床含义的字词一律保留：前/后、左/右、量/部位、数值小数点、时间冒号
+    # 有临床含义的字词与比较/数值符号一律保留：前/后、左/右、量/部位、</>、前导小数点、时间冒号
     assert finding_text_key("镇痛前疼痛评分") != finding_text_key("镇痛后疼痛评分")
     assert finding_text_key("左侧乳房") != finding_text_key("右侧乳房")
     assert finding_text_key("未记录出血量") != finding_text_key("未记录出血部位")
     assert finding_text_key("体温36.5") != finding_text_key("体温365")
+    assert finding_text_key(".5mg") != finding_text_key("5mg")
+    assert finding_text_key("0.5mg") != finding_text_key("5mg")
+    assert finding_text_key("血糖<3.9") != finding_text_key("血糖>3.9")
+    assert finding_text_key("血糖＜3.9") == finding_text_key("血糖<3.9")
     assert finding_text_key("08:00") != finding_text_key("0800")
+    assert finding_text_key("尿蛋白+") != finding_text_key("尿蛋白-")
     # 不做同义词归并
     assert finding_text_key("未签名") != finding_text_key("缺少签名")
 
@@ -120,6 +125,8 @@ def test_all_clinical_pairs_never_merged_or_suppressed_without_heuristic_lists(t
             ("引流记录缺失", "未记录引流颜色", "未记录引流量"),
             ("出血记录缺失", "未记录出血量", "未记录出血部位"),
             ("疼痛评分缺失", "未记录镇痛前疼痛评分", "未记录镇痛后疼痛评分"),
+            ("血糖异常未处理", "血糖<3.9mmol/L未处理", "血糖>3.9mmol/L未处理"),
+            ("给药剂量错误", "实给.5mg与医嘱不符", "实给5mg与医嘱不符"),
         ]
         for title, reason_a, reason_b in pairs:
             # 1) 同次响应两条都必须保留
@@ -222,35 +229,51 @@ def _claim_setup(store, status="dismissed"):
     return case["id"], doc, other, saved[0]["id"], run, old
 
 
-def test_model_claim_links_reworded_issue_to_dismissed_one(tmp_path):
+def test_model_claim_is_candidate_hint_only_and_never_suppresses_or_overwrites(tmp_path):
+    """即使模型主动认领 matched_finding_id（包括误将镇痛后认领为镇痛前），也不得触发自动抑制或覆盖人工状态。"""
     _, store = _new_store(tmp_path)
     try:
         cid, doc, _other, old_id, run, old = _claim_setup(store)
         reworded = {**old, "title": "产时出血情况缺少记录", "reason": "未填写出血量", "matched_finding_id": old_id}
         merged = store.merge_findings(cid, run, [reworded], claimable_ids={old_id})
-        assert (merged["added"], merged["suppressed"]) == (0, 1)
+        # 绝不抑制：保留为 pending，仅记录 candidate_finding_id 供界面提示人工核对
+        assert (merged["added"], merged["suppressed"]) == (1, 0)
+        rows = store.list_findings(cid)
+        assert len(rows) == 2
+        new_row = next(r for r in rows if r["id"] != old_id)
+        assert new_row["status"] == "pending" and new_row["candidate_finding_id"] == old_id
         assert store.get_finding(old_id)["status"] == "dismissed"
-        # 没有认领时，同一个改写只会成为新的待确认问题（不被代码猜测吞掉）
-        _, run2 = _seed(store, cid, [old], ["dismissed"])
-        merged2 = store.merge_findings(cid, run2, [{**reworded, "matched_finding_id": None}])
-        assert (merged2["added"], merged2["suppressed"]) == (1, 0)
+
+        # 关键反例：模型把“镇痛后评分缺失”误认领成已忽略的“镇痛前评分缺失”，仍必须是新增 1、抑制 0
+        before = _f(doc, "疼痛评分缺失", "镇痛前未见疼痛评分")
+        after = _f(doc, "疼痛评分缺失", "镇痛后未见疼痛评分")
+        saved_b, run_b = _seed(store, cid, [before], ["dismissed"])
+        bid = saved_b[0]["id"]
+        merged_misclaim = store.merge_findings(cid, run_b, [{**after, "matched_finding_id": bid}], claimable_ids={bid})
+        assert (merged_misclaim["added"], merged_misclaim["suppressed"]) == (1, 0)
+        by_reason = {r["reason"]: r for r in store.list_findings(cid)}
+        assert by_reason["镇痛前未见疼痛评分"]["status"] == "dismissed"
+        assert by_reason["镇痛后未见疼痛评分"]["status"] == "pending"
+        assert by_reason["镇痛后未见疼痛评分"]["candidate_finding_id"] == bid
     finally:
         store.close()
 
 
-def test_model_claim_on_accepted_updates_content_and_keeps_status(tmp_path):
+def test_model_claim_on_accepted_does_not_overwrite_accepted_row(tmp_path):
     _, store = _new_store(tmp_path)
     try:
         cid, doc, _other, old_id, run, old = _claim_setup(store, "accepted")
         merged = store.merge_findings(cid, run, [{**old, "title": "出血量栏漏填", "severity": "高", "matched_finding_id": old_id}], claimable_ids={old_id})
-        assert (merged["added"], merged["matched"], merged["suppressed"]) == (0, 1, 0)
-        row = store.get_finding(old_id)
-        assert row["status"] == "accepted" and row["title"] == "出血量栏漏填" and row["severity"] == "高"
+        assert (merged["added"], merged["matched"], merged["suppressed"]) == (1, 0, 0)
+        old_row = store.get_finding(old_id)
+        assert old_row["status"] == "accepted" and old_row["title"] == "出血量未记录"
+        new_row = next(r for r in store.list_findings(cid) if r["id"] != old_id)
+        assert new_row["status"] == "pending" and new_row["candidate_finding_id"] == old_id
     finally:
         store.close()
 
 
-def test_invalid_or_conflicting_claims_are_ignored_and_never_suppress(tmp_path):
+def test_invalid_or_conflicting_claims_do_not_attach_candidate_link(tmp_path):
     _, store = _new_store(tmp_path)
     try:
         cid, doc, other_doc, old_id, run, old = _claim_setup(store)
@@ -259,49 +282,59 @@ def test_invalid_or_conflicting_claims_are_ignored_and_never_suppress(tmp_path):
             fresh, fresh_run = _seed(store, cid, [old], ["dismissed"])
             fid = fresh[0]["id"]
             item = {**old, "title": "改写后的标题", "reason": "改写后的原因", "matched_finding_id": fid, **change}
-            return store.merge_findings(cid, fresh_run, [item], claimable_ids={fid} if claimable else set())
+            merged = store.merge_findings(cid, fresh_run, [item], claimable_ids={fid} if claimable else set())
+            new_row = next(r for r in store.list_findings(cid) if r["id"] != fid)
+            return merged, new_row
 
-        # 客观冲突：不同文书 / 页码 / 类别 / 事件时间 / 数值 —— 认领被否决，结果保留为新问题
+        # 客观冲突：不同文书 / 页码 / 类别 / 事件时间 / 数值 —— 不抑制，也不挂无效候选关联
         for change in (
             {"document_id": other_doc}, {"page": 2}, {"category": "临床逻辑"},
             {"evidence": "|2026-12-20|09:30|分娩|出血200ml|"}, {"evidence": "|2026-12-20|08:00|分娩|出血800ml|"},
         ):
-            merged = attempt(change)
+            merged, new_row = attempt(change)
             assert (merged["added"], merged["suppressed"]) == (1, 0), change
-        # 编号不在本次提示范围内（模型臆造）：忽略
-        merged = attempt({}, claimable=False)
+            assert new_row["candidate_finding_id"] is None, change
+        # 编号不在本次提示范围内（模型臆造）：不挂候选关联
+        merged, new_row = attempt({}, claimable=False)
         assert (merged["added"], merged["suppressed"]) == (1, 0)
-        # 垃圾编号、不存在的编号：忽略
+        assert new_row["candidate_finding_id"] is None
+        # 垃圾编号、不存在的编号：不挂候选关联
         for bad in ("abc", True, -3, 999999):
             fresh, fresh_run = _seed(store, cid, [old], ["dismissed"])
+            fid = fresh[0]["id"]
             merged = store.merge_findings(cid, fresh_run, [{**old, "title": "另一种写法", "matched_finding_id": bad}])
+            new_row = next(r for r in store.list_findings(cid) if r["id"] != fid)
             assert (merged["added"], merged["suppressed"]) == (1, 0), bad
+            assert new_row["candidate_finding_id"] is None, bad
     finally:
         store.close()
 
 
-def test_claim_cannot_target_pending_row_and_is_one_to_one(tmp_path):
+def test_claim_cannot_target_pending_or_already_exact_matched_row(tmp_path):
     _, store = _new_store(tmp_path)
     try:
         cid, doc, _other, old_id, run, old = _claim_setup(store)
-        # pending 旧问题不可被认领（它没有人工结论可继承）
+        # pending 旧问题不可作为候选关联目标
         pend, run_p = _seed(store, cid, [{**old, "title": "待确认旧问题"}], ["pending"])
         merged = store.merge_findings(cid, run_p, [{**old, "title": "新写法", "reason": "新原因", "matched_finding_id": pend[0]["id"]}])
         assert (merged["added"], merged["suppressed"]) == (1, 0)
-        # 同一历史编号只能被一条结果认领，另一条保留为新问题
+        assert store.list_findings(cid)[0]["candidate_finding_id"] is None
+        # 两条均声称关联同一旧问题：两条都保留为 pending，绝不抑制
         saved, run2 = _seed(store, cid, [old], ["dismissed"])
         fid = saved[0]["id"]
         a = {**old, "title": "写法甲", "reason": "原因甲", "matched_finding_id": fid}
         b = {**old, "title": "写法乙", "reason": "原因乙", "matched_finding_id": fid}
         merged2 = store.merge_findings(cid, run2, [a, b], claimable_ids={fid})
-        assert (merged2["added"], merged2["suppressed"]) == (1, 1)
-        # 严格相同优先于模型认领：认领不会抢走另一条结果本该精确命中的旧问题
+        assert (merged2["added"], merged2["suppressed"]) == (2, 0)
+        # 严格相同优先：若某旧问题已被另一条精确命中，其他条目的认领不再挂到它头上
         saved3, run3 = _seed(store, cid, [old, {**old, "title": "第二条旧问题", "reason": "第二条原因"}], ["dismissed", "dismissed"])
         id1, id2 = saved3[0]["id"], saved3[1]["id"]
         exact_for_1 = {**old}
         claims_1 = {**old, "title": "无关写法", "reason": "无关原因", "matched_finding_id": id1}
         merged3 = store.merge_findings(cid, run3, [claims_1, exact_for_1], claimable_ids={id1, id2})
         assert (merged3["added"], merged3["suppressed"]) == (1, 1)
+        new_row = next(r for r in store.list_findings(cid) if r["status"] == "pending")
+        assert new_row["candidate_finding_id"] is None
     finally:
         store.close()
 
@@ -317,6 +350,8 @@ def test_frequency_findings_with_different_periods_cannot_be_claimed(tmp_path):
         other_period = {**old, "reason": "2026-12-21 14:00-18:00 未按频次记录体温", "matched_finding_id": fid}
         merged = store.merge_findings(case["id"], run, [other_period], claimable_ids={fid})
         assert (merged["added"], merged["suppressed"]) == (1, 0)
+        new_row = next(r for r in store.list_findings(case["id"]) if r["id"] != fid)
+        assert new_row["candidate_finding_id"] is None
     finally:
         store.close()
 
@@ -375,15 +410,18 @@ def test_end_to_end_reaudit_never_loses_the_second_problem(tmp_path):
         statuses = {r["reason"]: r["status"] for r in store.list_findings(case["id"])}
         assert statuses == {"未记录出血量": "dismissed", "未记录出血部位": "pending"}
 
-        # 模型把已忽略的“量”换了说法并显式认领历史编号 → 抑制；对“部位”填 null → 保留
+        # 模型把已忽略的“量”换了说法并填 matched_finding_id → 仅挂候选关联提示、不自动抑制；对“部位”填 null → 正常保留
         volume_id = rows["未记录出血量"]["id"]
         fake.answer = {"findings": [
             {**item, "title": "产时出血情况缺少记录", "reason": "出血量栏漏填", "matched_finding_id": f"F{volume_id}"},
             {**item, "reason": "出血部位漏填", "matched_finding_id": None},
         ]}
         fourth = audit.run_audit(paths, store, fake, case["id"])
-        assert fourth["suppressed_findings_count"] == 1
-        titles = sorted(r["reason"] for r in store.list_findings(case["id"]))
-        assert titles == ["出血部位漏填", "未记录出血量"]
+        assert fourth["suppressed_findings_count"] == 0
+        by_reason = {r["reason"]: r for r in store.list_findings(case["id"])}
+        assert set(by_reason) == {"未记录出血量", "出血量栏漏填", "出血部位漏填"}
+        assert by_reason["出血量栏漏填"]["status"] == "pending"
+        assert by_reason["出血量栏漏填"]["candidate_finding_id"] == volume_id
+        assert by_reason["出血部位漏填"]["candidate_finding_id"] is None
     finally:
         store.close()
