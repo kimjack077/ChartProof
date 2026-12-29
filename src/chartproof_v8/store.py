@@ -902,24 +902,31 @@ def _norm_finding_text(value: Any) -> str:
     return re.sub(r"[\s，。；：、（）()【】\[\],.;:!?！？\"'“”‘’\-—_/]", "", str(value or "")).lower()
 
 
-def _canonical_finding_title(value: Any) -> str:
-    """把“未签名/无签名/签名缺失”等同一问题的安全同义写法归一，保留问题对象词。"""
-    text = re.sub(r"\s+", "", str(value or ""))
-    # 后缀式：签名缺失 -> 缺少签名；记录缺失 -> 缺少记录
-    text = re.sub(r"(签字|签署|签名)(?:缺失|遗漏|漏项|不全)", "缺少签名", text)
-    text = re.sub(
-        r"(记录|记载|填写|书写|评估|勾选|测量|监测|核对|标注|注明|登记|执行|记录单|生命体征|血压|体温|脉搏|呼吸|尿量|血糖|胎心)(?:缺失|遗漏|漏项)",
-        r"缺少\1",
-        text,
-    )
-    # 否定式：未签名/无签名/漏签字 -> 缺少签名；未记录/无记录/没有填写 -> 缺少记录/填写
-    text = re.sub(r"(?:没有|未|无|漏)(签字|签署|签名)", "缺少签名", text)
-    text = re.sub(r"(?:没有|未|无|漏)(记录|记载|填写|书写|评估|勾选|测量|监测|核对|标注|注明|登记|执行)", r"缺少\1", text)
-    text = text.replace("漏记", "缺少记录")
-    # 词序式：缺少血压记录 / 未记录血压 / 血压缺少记录 -> 缺少记录血压；便于几种写法互配
-    text = re.sub(r"缺少([\u4e00-\u9fff]{2,10})(记录|填写|评估|监测)", r"缺少\2\1", text)
-    text = re.sub(r"([\u4e00-\u9fff]{2,10})缺少(记录|填写|评估|监测)", r"缺少\2\1", text)
+def finding_text_key(value: Any) -> str:
+    """问题文本的“无损格式归一”键：只处理全半角、大小写、空白与句读符号。
+
+    绝不删除任何有临床含义的字词（前/后、左/右、量/部位、药名、数值……），也不做同义词归并。
+    小数点与时间冒号仅在数字之间保留，避免 36.5 与 365、8:00 与 800 变成同一个键。
+    """
+    import unicodedata
+
+    text = unicodedata.normalize("NFKC", str(value or "")).lower()
+    text = re.sub(r"[\s，。；、！？“”‘’「」『』（）()【】\[\]{}《》\"'<>,;!?·]", "", text)
+    text = re.sub(r"(?<!\d)\.|\.(?!\d)", "", text)
+    text = re.sub(r"(?<!\d):|:(?!\d)", "", text)
     return text
+
+
+def coerce_finding_id(value: Any) -> int | None:
+    """把模型回填的历史问题编号（12 / "12" / "F12" / "#12"）解析成整数；无法解析返回 None。"""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, int):
+        return value if value > 0 else None
+    m = re.fullmatch(r"\s*[Ff#]?\s*(\d{1,9})\s*", str(value))
+    if m and int(m.group(1)) > 0:
+        return int(m.group(1))
+    return None
 
 
 # 模型证据常见的文书标签/页码前缀（如“[DC P1]”“[HL#101 P1]”“待产记录 P1：”）；
@@ -941,54 +948,6 @@ def _strip_match_evidence_prefix(value: Any) -> str:
                 raw = new
                 changed = True
     return raw
-
-
-_REASON_DATE_RE = re.compile(r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?")
-_REASON_TIME_RE = re.compile(r"\d{1,2}[:：]\d{2}")
-_REASON_GENERIC_WORDS_RE = re.compile(
-    r"(?:同条|该条|本条|该行|本行|此行|该处|此处|本页|该页|该时间点|该时段|原文|记录单|护理记录|文书|表格|表单|列中|栏中|显示|提示|存在|出现|发生|但|但是|却|且|并且|以及|后续|之后|以后|任何|相关|具体|相应|明显|仍然|仍|没有|未见|未能|尚未|未予|未再|未|无|漏|缺少|缺失|遗漏|漏项|漏记|不完整|不全|不足|为空|空白|记录|记载|填写|书写|异常|问题|情况|内容|信息|项目|指标|数值|数据|事件|原因|旧|新|模拟|要求|需要|应当|应该|应|不得|不能|须|需|的|了|与|及|和|或|后|前|中|内|上|下|时|为|是|有|被|将|把|对|在|于|以|等)"
-)
-_REASON_ACTION_WORDS_RE = re.compile(
-    r"(?:复查|复测|复评|重测|回访|随访|处理|处置|措施|干预|告知|汇报|通知|转归|效果|评价|评估|监测|观察|核对|核查|测量|登记|标注|注明|执行|勾选|签名|签字|签署)"
-)
-_ACTION_GROUPS = {
-    "复查": "recheck", "复测": "recheck", "复评": "recheck", "重测": "recheck", "回访": "recheck", "随访": "recheck",
-    "处理": "handle", "处置": "handle", "措施": "handle", "干预": "handle", "告知": "handle", "汇报": "handle", "通知": "handle",
-    "转归": "outcome", "效果": "outcome", "评价": "outcome", "评估": "assess",
-    "监测": "monitor", "观察": "monitor", "测量": "monitor",
-    "核对": "verify", "核查": "verify", "登记": "entry", "标注": "entry", "注明": "entry", "执行": "exec", "勾选": "check",
-    "签名": "sign", "签字": "sign", "签署": "sign",
-}
-
-
-def _reason_actions(text: Any) -> set[str]:
-    norm = _norm_finding_text(_canonical_finding_title(text))
-    return {_ACTION_GROUPS.get(m.group(0), m.group(0)) for m in _REASON_ACTION_WORDS_RE.finditer(norm)}
-
-
-def _reason_non_time_anchors(text: Any) -> set[str]:
-    cleaned = _REASON_TIME_RE.sub(" ", _REASON_DATE_RE.sub(" ", str(text or "")))
-    return set(re.findall(r"\d+(?:\.\d+)?", cleaned))
-
-
-def _reason_core_and_subject(text: Any) -> tuple[str, str]:
-    cleaned = _REASON_TIME_RE.sub("", _REASON_DATE_RE.sub("", str(text or "")))
-    norm = _norm_finding_text(_canonical_finding_title(cleaned))
-    core = _REASON_GENERIC_WORDS_RE.sub("", norm)
-    subject = _REASON_ACTION_WORDS_RE.sub("", core)
-    return core, subject
-
-
-def _short_coverage(a: str, b: str) -> float:
-    from difflib import SequenceMatcher
-
-    if not a or not b:
-        return 0.0
-    shorter, longer = sorted((a, b), key=len)
-    if shorter in longer:
-        return 1.0
-    matched = sum(block.size for block in SequenceMatcher(None, shorter, longer).get_matching_blocks())
-    return matched / len(shorter)
 
 
 class V8Store:
@@ -1756,156 +1715,70 @@ class V8Store:
         return times, dates
 
     @staticmethod
-    def _finding_reasons_compatible(existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
-        """判断两条同文书、同证据的问题原因是否指向同一具体问题，避免简短泛标题把不同问题混成一条。"""
-        old_raw = str(existing.get("reason") or "").strip()
-        new_raw = str(incoming.get("reason") or "").strip()
-        if not old_raw and not new_raw:
+    def _finding_page(finding: dict[str, Any]) -> int | None:
+        raw = finding.get("page_index") or finding.get("page")
+        try:
+            return int(raw) if raw else None
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _findings_identical(cls, existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
+        """两条问题是否“逐项完全相同”（跨次审核可确定继承人工结论的唯一代码路径）。
+
+        文书（或跨文书关联）、页码、类别、标题、证据、原因必须全部一致，仅允许无损的格式归一
+        （见 finding_text_key）。不做任何相似度、覆盖率、删词或同义词判断：只要有一项不同，就视为
+        不同问题，宁可多出一条待确认，也不让人工结论误吞另一个真实缺陷。
+        """
+        if cls._finding_doc_key(existing) != cls._finding_doc_key(incoming):
+            return False
+        if str(existing.get("category") or "") != str(incoming.get("category") or ""):
+            return False
+        old_page, new_page = cls._finding_page(existing), cls._finding_page(incoming)
+        if old_page and new_page and old_page != new_page:
+            return False
+        title = finding_text_key(existing.get("title"))
+        if not title or title != finding_text_key(incoming.get("title")):
+            return False
+        old_ev = finding_text_key(_strip_match_evidence_prefix(existing.get("evidence")))
+        new_ev = finding_text_key(_strip_match_evidence_prefix(incoming.get("evidence")))
+        if old_ev != new_ev:
+            return False
+        return finding_text_key(existing.get("reason")) == finding_text_key(incoming.get("reason"))
+
+    @classmethod
+    def _claim_conflicts(cls, existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
+        """模型声明“本条就是历史问题 F-x”时的硬冲突否决（只能否决，绝不能凭它新增匹配）。
+
+        仅检查不依赖语义猜测的客观事实：文书/页码/类别不同，或证据里的时间、日期、数值互不相交，
+        或频次类问题的时段不一致。否决的后果只是多出一条待确认问题，不会造成漏报。
+        """
+        if cls._finding_doc_key(existing) != cls._finding_doc_key(incoming):
+            return True
+        if str(existing.get("category") or "") != str(incoming.get("category") or ""):
+            return True
+        old_page, new_page = cls._finding_page(existing), cls._finding_page(incoming)
+        if old_page and new_page and old_page != new_page:
+            return True
+        old_ev = _strip_match_evidence_prefix(existing.get("evidence"))
+        new_ev = _strip_match_evidence_prefix(incoming.get("evidence"))
+        old_times, old_dates = cls._event_anchors(old_ev)
+        new_times, new_dates = cls._event_anchors(new_ev)
+        if old_times and new_times and not (old_times & new_times):
+            return True
+        if old_dates and new_dates and not (old_dates & new_dates):
+            return True
+        old_nums, new_nums = cls._numeric_anchors(old_ev), cls._numeric_anchors(new_ev)
+        # 更宽的引文必须包含更窄引文的全部数值；互不包含（哪怕共享日期/时间）就是不同事件或不同取值
+        if old_nums and new_nums and not (old_nums <= new_nums or new_nums <= old_nums):
             return True
         if any(is_frequency_finding(f.get("title"), f.get("reason")) for f in (existing, incoming)):
-            return _norm_finding_text(old_raw) == _norm_finding_text(new_raw)
-        if _norm_finding_text(old_raw) == _norm_finding_text(new_raw):
-            return True
-        old_times, old_dates = V8Store._event_anchors(old_raw)
-        new_times, new_dates = V8Store._event_anchors(new_raw)
-        if old_times and new_times and not (old_times & new_times):
-            return False
-        if old_dates and new_dates and not (old_dates & new_dates):
-            return False
-        old_nums = _reason_non_time_anchors(old_raw)
-        new_nums = _reason_non_time_anchors(new_raw)
-        if old_nums and new_nums and not (old_nums & new_nums):
-            return False
-        old_core, old_subj = _reason_core_and_subject(old_raw)
-        new_core, new_subj = _reason_core_and_subject(new_raw)
-        title_text = str(existing.get("title") or incoming.get("title") or "")
-        title_core, title_subj = _reason_core_and_subject(title_text)
-        title_actions = _reason_actions(title_text)
-        old_actions = _reason_actions(old_raw)
-        new_actions = _reason_actions(new_raw)
-        if not title_actions and old_actions and new_actions and not (old_actions & new_actions):
-            return False
-        # 标题本身已明确指明具体临床对象（如“胎心异常未复查”）时，允许同一问题的不同口语化/简短原因表述匹配，
-        # 仅在双方原因分别指向标题之外的不同具体对象（如泛标题“生命体征记录缺失”下分别指体温与血压）时判定为不同问题。
-        if len(title_subj) >= 2:
-            old_subj_words = re.sub(r"\d+", "", old_subj)
-            new_subj_words = re.sub(r"\d+", "", new_subj)
-            if len(old_subj_words) >= 2 and len(new_subj_words) >= 2:
-                old_matches_title = _short_coverage(old_subj_words, title_subj) >= 0.5
-                new_matches_title = _short_coverage(new_subj_words, title_subj) >= 0.5
-                if not old_matches_title and not new_matches_title and _short_coverage(old_subj_words, new_subj_words) < 0.65:
-                    return False
-                if old_matches_title != new_matches_title and _short_coverage(old_subj_words, new_subj_words) < 0.5:
-                    return False
-            return True
-        if not old_core and not new_core:
-            return True
-        if not old_core or not new_core:
-            non_empty = old_core or new_core
-            if title_core and _short_coverage(non_empty, title_core) >= 0.7:
+            # 频次问题的日期/时段常只写在原因里，时段不完全一致就是另一条问题
+            old_rt, old_rd = cls._event_anchors(existing.get("reason"))
+            new_rt, new_rd = cls._event_anchors(incoming.get("reason"))
+            if old_rt != new_rt or old_rd != new_rd:
                 return True
-            return False
-        if old_subj and new_subj and _short_coverage(old_subj, new_subj) < 0.65:
-            return False
-        if bool(old_subj) != bool(new_subj):
-            return False
-        return _short_coverage(old_core, new_core) >= 0.7
-
-    @staticmethod
-    def _finding_match_score(existing: dict[str, Any], incoming: dict[str, Any]) -> float:
-        """返回已有问题与本次模型问题的匹配分数；0 表示不是同一问题（需同时匹配文书、标题与证据锚点）。"""
-        from difflib import SequenceMatcher
-
-        old_title = _norm_finding_text(_canonical_finding_title(existing.get("title")))
-        new_title = _norm_finding_text(_canonical_finding_title(incoming.get("title")))
-        old_ev_raw = _strip_match_evidence_prefix(existing.get("evidence"))
-        new_ev_raw = _strip_match_evidence_prefix(incoming.get("evidence"))
-        old_evidence = _norm_finding_text(old_ev_raw)
-        new_evidence = _norm_finding_text(new_ev_raw)
-        same_doc = V8Store._finding_doc_key(existing) == V8Store._finding_doc_key(incoming)
-        same_category = str(existing.get("category") or "") == str(incoming.get("category") or "")
-        if not (same_doc and same_category and old_title and new_title):
-            return 0.0
-        old_page = existing.get("page_index") or existing.get("page")
-        new_page = incoming.get("page_index") or incoming.get("page")
-        if existing.get("document_id") and old_page and new_page and int(old_page) != int(new_page):
-            return 0.0
-        title_equal = old_title == new_title
-        evidence_equal = bool(new_evidence) and old_evidence == new_evidence
-        # 关键事件锚点（时间/数值）完全不同时，即使标题相同也不得视为同一条问题（防止新事件顶替旧问题）
-        old_anchors = V8Store._numeric_anchors(old_ev_raw)
-        new_anchors = V8Store._numeric_anchors(new_ev_raw)
-        if old_anchors and new_anchors and not (old_anchors & new_anchors):
-            return 0.0
-        old_times, old_dates = V8Store._event_anchors(old_ev_raw)
-        new_times, new_dates = V8Store._event_anchors(new_ev_raw)
-        if old_times and new_times and not (old_times & new_times):
-            return 0.0
-        if old_dates and new_dates and not (old_dates & new_dates):
-            return 0.0
-        if not V8Store._finding_reasons_compatible(existing, incoming):
-            return 0.0
-        if existing.get("status") in ("accepted", "dismissed"):
-            # 人工结论不能仅凭相似度继承。同一行可有多项问题，同一时间也可有不同数值。
-            same_reason = existing.get("reason") == incoming.get("reason")
-            same_reason_only = not old_evidence and not new_evidence and same_reason
-            if not title_equal:
-                return 0.0
-            anchors_equal = old_anchors == new_anchors
-            evidence_matches = (evidence_equal and anchors_equal) or same_reason_only
-            if not evidence_matches and old_evidence and new_evidence:
-                # 同一标题下，允许模型在证据外套用同一行其余列（如加日期/邻列数值）或截短引文：
-                # 要求较短引文是较长引文的逐字子串（>=8字），且较短引文的全部数字锚点均包含在较长引文中，且时间/日期锚点无冲突。
-                shorter, longer = sorted((old_evidence, new_evidence), key=len)
-                shorter_anchors = old_anchors if len(old_evidence) <= len(new_evidence) else new_anchors
-                longer_anchors = new_anchors if len(old_evidence) <= len(new_evidence) else old_anchors
-                times_ok = not (old_times and new_times) or old_times == new_times
-                dates_ok = not (old_dates and new_dates) or old_dates == new_dates
-                if len(shorter) >= 8 and shorter in longer and shorter_anchors <= longer_anchors and times_ok and dates_ok:
-                    evidence_matches = True
-            if not evidence_matches:
-                return 0.0
-        title_ratio = SequenceMatcher(None, old_title, new_title).ratio()
-        # 一行可同时涉及多个问题；相同引文不能单独继承人工结论。
-        if not title_equal and title_ratio < 0.72:
-            shared_terms = re.findall(r"[a-z]+/[a-z一-龥]+", str(existing.get("title") or "").lower()) if existing.get("category") == "术语规范" else []
-            if not any(term in str(incoming.get("title") or "").lower() for term in shared_terms):
-                return 0.0
-        if evidence_equal:
-            return 1.0
-        if old_evidence and new_evidence:
-            shorter, longer = sorted((old_evidence, new_evidence), key=len)
-            if len(shorter) >= 8 and shorter in longer:
-                if title_equal:
-                    return 0.95
-                evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio()
-                if evidence_ratio >= 0.35:
-                    return 0.92
-        if title_equal:
-            if old_evidence and new_evidence:
-                evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio()
-                return 0.8 + evidence_ratio * 0.2 if evidence_ratio >= 0.72 else 0.0
-            return 0.8 if same_category else 0.0
-        evidence_ratio = SequenceMatcher(None, old_evidence, new_evidence).ratio() if old_evidence and new_evidence else 0.0
-        if title_ratio >= 0.8:
-            if old_evidence and new_evidence and evidence_ratio < 0.5:
-                return title_ratio * 0.5
-            return title_ratio
-        if evidence_ratio >= 0.8:
-            return evidence_ratio
-        if title_ratio >= 0.72 and evidence_ratio >= 0.7:
-            return min(title_ratio, evidence_ratio)
-        return 0.0
-
-    @staticmethod
-    def _finding_evidence_ratio(existing: dict[str, Any], incoming: dict[str, Any]) -> float:
-        from difflib import SequenceMatcher
-
-        old_evidence = _norm_finding_text(_strip_match_evidence_prefix(existing.get("evidence")))
-        new_evidence = _norm_finding_text(_strip_match_evidence_prefix(incoming.get("evidence")))
-        if not old_evidence or not new_evidence:
-            return 0.0
-        return SequenceMatcher(None, old_evidence, new_evidence).ratio()
+        return False
 
     def merge_findings(
         self,
@@ -1916,14 +1789,21 @@ class V8Store:
         scope_document_id: int | None = None,
         expected_content_stamp: str | None = None,
         retract_predicate: Any = None,
+        claimable_ids: set[int] | None = None,
     ) -> dict[str, Any]:
-        """本次审核与已有问题对账合并：
+        """本次审核与已有问题对账合并。**保守原则：信息不足时绝不自动合并，也绝不自动继承人工结论。**
 
-        - 命中已有问题（匹配度 >= 0.72）则更新内容并保留人工状态；
-        - 命中已忽略(dismissed)的旧问题时按忽略规则抑制本次输出，绝不让新事件覆盖旧记录沿用 dismissed；
-        - 已确认(accepted)/已忽略(dismissed)的人工结论始终保留；
+        继承/抑制旧问题只有两条路径：
+        1. 严格相同：文书、页码、类别、标题、证据、原因逐项一致（仅无损格式归一，见 _findings_identical）；
+        2. 模型显式对账：模型在 matched_finding_id 中声明本条就是某条已确认/已忽略的历史问题，
+           且该编号确在本次提示给出的范围内，并通过客观冲突否决（见 _claim_conflicts）。
+        其余一律作为新的 pending 问题追加——文字相似度不再决定任何结果。
+
+        - 命中已忽略(dismissed)的旧问题：抑制本次输出，不改旧记录状态；
+        - 命中已确认(accepted)的旧问题：更新内容并保留人工状态；
+        - 命中 pending 的旧问题（仅严格相同）：原位更新；
         - 未命中的机器 pending 旧问题按本次审核范围清理（全量审核=全病例；聚焦审核=该文书）；
-        - 新问题追加为 pending。
+        - 已确认/已忽略的人工结论始终保留。
         传入 expected_content_stamp 时在同一把锁内先核对病例/文书内容未变化，
         并在写入前原子清理本次范围内已撤回的 pending 问题，避免审核中输入变化写错病例。
         """
@@ -1957,8 +1837,47 @@ class V8Store:
                         continue
                     kept_rows.append(row)
                 existing = kept_rows
+            human_statuses = ("accepted", "dismissed")
+            by_id = {int(r["id"]): r for r in existing}
+
+            def in_scope(row: dict[str, Any]) -> bool:
+                return scope_document_id is None or row.get("document_id") == scope_document_id
+
+            # 人工结论优先参与严格匹配，其次按 id 顺序
+            candidates = sorted(
+                (r for r in existing if in_scope(r)),
+                key=lambda r: (0 if str(r.get("status") or "pending") in human_statuses else 1, int(r["id"])),
+            )
             used: set[int] = set()
-            for f in findings:
+            assigned: dict[int, dict[str, Any]] = {}
+            # 第一轮：只认逐项完全相同
+            for idx, f in enumerate(findings):
+                for row in candidates:
+                    if int(row["id"]) in used:
+                        continue
+                    if self._findings_identical(row, f):
+                        used.add(int(row["id"]))
+                        assigned[idx] = row
+                        break
+            # 第二轮：模型显式对账（只对已确认/已忽略的历史问题，且一对一、可被客观冲突否决）
+            for idx, f in enumerate(findings):
+                if idx in assigned:
+                    continue
+                claim = coerce_finding_id(f.get("matched_finding_id"))
+                if claim is None or claim in used:
+                    continue
+                row = by_id.get(claim)
+                if row is None or not in_scope(row):
+                    continue
+                if str(row.get("status") or "pending") not in human_statuses:
+                    continue
+                if claimable_ids is not None and claim not in claimable_ids:
+                    continue
+                if self._claim_conflicts(row, f):
+                    continue
+                used.add(claim)
+                assigned[idx] = row
+            for idx, f in enumerate(findings):
                 severity = f.get("severity") or "低"
                 category = f.get("category") or "其他"
                 title = f.get("title") or ""
@@ -1971,26 +1890,10 @@ class V8Store:
                 rule_ref = f.get("rule_ref") or ""
                 verified = 1 if f.get("evidence_verified") else 0
                 related_json = json.dumps(f.get("related_docs") or [], ensure_ascii=False)
-                best_row: dict[str, Any] | None = None
-                best_score = 0.0
-                best_ev = 0.0
-                for row in existing:
-                    if scope_document_id is not None and row.get("document_id") != scope_document_id:
-                        continue
-                    if int(row["id"]) in used:
-                        continue
-                    score = self._finding_match_score(row, f)
-                    if score <= 0.0:
-                        continue
-                    ev = self._finding_evidence_ratio(row, f)
-                    if score > best_score + 1e-9 or (abs(score - best_score) <= 1e-9 and ev > best_ev):
-                        best_score = score
-                        best_row = row
-                        best_ev = ev
-                if best_row is not None and best_score >= 0.72:
-                    used.add(int(best_row["id"]))
+                best_row = assigned.get(idx)
+                if best_row is not None:
                     if best_row.get("status") == "dismissed":
-                        # 人工已忽略的同类问题：抑制本次相同输出，不修改旧记录状态
+                        # 人工已忽略的同一问题：抑制本次输出，不修改旧记录状态
                         suppressed += 1
                         continue
                     matched += 1

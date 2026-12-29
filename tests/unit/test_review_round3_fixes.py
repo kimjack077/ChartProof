@@ -241,7 +241,7 @@ def test_rewording_synonyms_preserve_accepted_dismissed_and_pending_status(tmp_p
         store.update_finding_status(rows[0]["id"], "accepted")
         store.update_finding_status(rows[1]["id"], "dismissed")
 
-        def incoming(title, evidence, reason):
+        def incoming(title, evidence, reason, **extra):
             return {
                 "title": title,
                 "category": "记录规范",
@@ -251,26 +251,31 @@ def test_rewording_synonyms_preserve_accepted_dismissed_and_pending_status(tmp_p
                 "page": 1,
                 "evidence": evidence,
                 "reason": reason,
+                **extra,
             }
 
+        # 新契约：同义改写（未签名→缺少签名）不再由代码删词/归并猜测，只有两条路径继承人工结论：
+        # ① 逐项完全相同（仅格式差异）；② 模型通过 matched_finding_id 显式认领。
         merged = store.merge_findings(
             case["id"],
             run_id,
             [
-                incoming("缺少签名", "记录本页末空白", "未签名"),
-                incoming("未记录", "护理评估栏为空", "无记录"),
+                incoming("缺少签名", "记录本页末空白", "未签名", matched_finding_id=rows[0]["id"]),
+                incoming("无记录", "护理评估栏为空", "无记录"),
                 incoming("缺少签名", "另一处记录末尾未见护士签字", "签名缺失"),
             ],
         )
-        assert merged["added"] == 0 and merged["suppressed"] == 1 and merged["matched"] == 2
+        assert merged["added"] == 1 and merged["suppressed"] == 1 and merged["matched"] == 1
         by_id = {row["id"]: row for row in store.list_findings(case["id"])}
         assert by_id[rows[0]["id"]]["status"] == "accepted"
         assert by_id[rows[0]["id"]]["title"] == "缺少签名"
         assert by_id[rows[1]["id"]]["status"] == "dismissed"
-        assert by_id[rows[2]["id"]]["status"] == "pending"
-        assert by_id[rows[2]["id"]]["title"] == "缺少签名"
-        # 不同对象词不能被错误归一成同一条（缺少签名 vs 缺少记录）
-        assert store._finding_match_score(incoming("缺少签名", "相同证据", "r"), incoming("缺少记录", "相同证据", "r")) == 0.0
+        # 未被认领、也不完全相同的 pending 旧问题按对账被清理，改写后的结果作为新的待确认问题追加
+        assert rows[2]["id"] not in by_id
+        new_pending = [row for row in by_id.values() if row["status"] == "pending"]
+        assert len(new_pending) == 1 and new_pending[0]["title"] == "缺少签名"
+        # 不同对象词对应的标题永远不相同（缺少签名 vs 缺少记录）
+        assert not store._findings_identical(incoming("缺少签名", "相同证据", "r"), incoming("缺少记录", "相同证据", "r"))
     finally:
         store.close()
 

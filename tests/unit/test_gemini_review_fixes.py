@@ -376,7 +376,8 @@ def test_timeline_header_extraction_supports_colonless_and_pipe_tables():
 # ------------------------------------------------------------------ I-7: 已忽略误报在引文包含同行邻列时仍能正确抑制
 
 
-def test_dismissed_finding_matches_broader_same_row_excerpt_without_weakening_safety():
+def test_dismissed_finding_requires_identical_text_not_a_broader_excerpt():
+    """新契约：引文包含同行邻列、原因改写等“相似”情形不再由代码猜测为同一问题（需模型显式认领，见 test_finding_identity）。"""
     old = {
         "document_id": 1,
         "page_index": 1,
@@ -394,11 +395,12 @@ def test_dismissed_finding_matches_broader_same_row_excerpt_without_weakening_sa
         "evidence": "|2026-12-20|08:00 胎心100|血压120/80|",
         "reason": "同条记录未见复查",
     }
-    assert V8Store._finding_match_score(old, broader) > 0.8
-    # 不同数值或不同事件时间仍必须返回 0.0
-    assert V8Store._finding_match_score(old, {**broader, "evidence": "|2026-12-20|08:00 胎心160|血压120/80|"}) == 0.0
-    assert V8Store._finding_match_score(old, {**broader, "evidence": "|2026-12-20|09:00 胎心100|血压120/80|"}) == 0.0
-    assert V8Store._finding_match_score(old, {**broader, "title": "胎动异常未复查"}) == 0.0
+    assert V8Store._findings_identical(old, {**old})
+    assert not V8Store._findings_identical(old, broader)
+    # 模型显式认领时，较宽引文仍可关联；但不同数值/不同事件时间会被客观冲突否决
+    assert not V8Store._claim_conflicts(old, broader)
+    assert V8Store._claim_conflicts(old, {**broader, "evidence": "|2026-12-20|08:00 胎心160|血压120/80|"})
+    assert V8Store._claim_conflicts(old, {**broader, "evidence": "|2026-12-20|09:00 胎心100|血压120/80|"})
 
 
 # ------------------------------------------------------------------ I-9B: RAG 零命中不再盲目塞入前 12 条

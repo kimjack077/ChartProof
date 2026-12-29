@@ -1548,11 +1548,13 @@ def test_v8_reaudit_merges_findings_and_preserves_old_documents(tmp_path):
         assert third["findings_count"] == 5 and third["new_findings_count"] == 0 and third["matched_findings_count"] == 5
         assert store.get_finding(accepted_id)["status"] == "accepted"
 
-        # 跨次合并兼容模型改写标题与引用摘要前缀；不同文书不误合并
-        old_row = {"title": "滴速单位书写不规范（d/分）", "evidence": "安宝8d/分静滴顺利", "document_id": dc_id, "category": "术语规范"}
-        new_row = {"title": "待产记录使用不规范缩写“d/分”", "evidence": "[2026-11-28 17:00 | DC P1] 安宝8d/分静滴顺利", "document_id": dc_id, "category": "术语规范"}
-        assert V8Store._finding_match_score(old_row, new_row) >= 0.9
-        assert V8Store._finding_match_score(old_row, {**new_row, "document_id": tz_id}) == 0.0
+        # 跨次合并只认逐项完全相同：改写标题/引用摘要前缀不再由代码猜测为同一问题（需模型显式认领，见 test_finding_identity）
+        old_row = {"title": "滴速单位书写不规范（d/分）", "evidence": "安宝8d/分静滴顺利", "reason": "应写滴/分", "page_index": 1, "document_id": dc_id, "category": "术语规范"}
+        same_row = {"title": "滴速单位书写不规范 d/分。", "evidence": "[2026-11-28 17:00 | DC P1] 安宝8d/分静滴顺利", "reason": "应写滴/分", "page": 1, "document_id": dc_id, "category": "术语规范"}
+        reworded = {**same_row, "title": "待产记录使用不规范缩写“d/分”"}
+        assert V8Store._findings_identical(old_row, {**same_row, "evidence": "安宝8d/分静滴顺利"})
+        assert not V8Store._findings_identical(old_row, reworded)
+        assert not V8Store._findings_identical(old_row, {**same_row, "evidence": "安宝8d/分静滴顺利", "document_id": tz_id})
     finally:
         store.close()
 

@@ -204,7 +204,7 @@ def test_merge_reconciles_unmatched_pending_and_suppresses_dismissed(tmp_path):
         merged2 = store.merge_findings(
             case["id"],
             run1,
-            [{"title": "胎心异常未复查", "category": "临床逻辑", "severity": "中", "document_id": doc, "document_title": "待产记录", "page": 1, "evidence": "[2026-12-20 10:00] 胎心100", "reason": "旧事件", "suggestion": "s"}],
+            [{"title": "胎心异常未复查", "category": "临床逻辑", "severity": "中", "document_id": doc, "document_title": "待产记录", "page": 1, "evidence": "[2026-12-20 10:00] 胎心100", "reason": "r", "suggestion": "s"}],
         )
         assert merged2["suppressed"] == 1 and merged2["added"] == 0
         # 被抑制的 dismissed 旧记录仍留在库中，必须计入 retained：2 条旧记录 - 1 条未命中的 pending = 1 条保留

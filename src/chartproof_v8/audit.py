@@ -14,7 +14,7 @@ from .config import V8Paths
 from .evidence import contains_quote, normalize_quote
 from .llm import LlmCancelled, LlmClient
 from .log import log_error, log_info, log_warning
-from .store import DOC_TYPE_NAMES, V8Store, guess_doc_type
+from .store import DOC_TYPE_NAMES, V8Store, coerce_finding_id, finding_text_key, guess_doc_type
 from .util import now_iso, safe_filename
 
 ALLOWED_CATEGORIES = ("跨文书矛盾", "记录缺失", "临床逻辑", "时间错误", "术语规范", "其他")
@@ -952,6 +952,7 @@ def _build_audit_prompt(
     scope_doc: dict[str, Any] | None = None,
     date_shifted: bool = False,
     masked: bool = True,
+    prior_findings: list[dict[str, Any]] | None = None,
 ) -> tuple[str, str]:
     focus = scope_doc is not None
     if focus:
@@ -1005,6 +1006,22 @@ def _build_audit_prompt(
         "不得报告“舒张压高于收缩压/脉压为负/数值异常/误录”；"
         "③本地确定性统计指标给出“多胎妊娠程序判定”时直接采信该结论，不得对上述两类情况输出问题；"
     )
+    reconcile_block = ""
+    reconcile_hint = ""
+    if prior_findings:
+        prior_lines = "\n".join(
+            f"F{p['id']} [{p['status_label']}] {p['location']} | 类别：{p['category']} | 标题：{p['title']} | 证据：{p['evidence']} | 原因：{p['reason']}"
+            for p in prior_findings
+        )
+        reconcile_hint = "（matched_finding_id 默认 null；仅当下方“历史人工结论对账”中某条与本条完全相同时才填其编号数字）"
+        reconcile_block = (
+            "\n\n### 历史人工结论对账（仅用于判断是否重复，不要复述这些问题）\n"
+            "下列问题已由质控人员人工处理（已确认/已忽略）。对本次输出的每一条问题：只有当它与下列某一条是**完全相同的具体问题**"
+            "（同一检查项、同一阶段/部位/时间点、同一原文位置）时，才在 matched_finding_id 中填写该条的编号数字（如 F12 填 12）；"
+            "只要检查项、前/后阶段、左/右、部位、数量/剂量/途径等属性、时间点或原文位置有任何一处不同，或你不确定，一律填 null"
+            "（宁可当作新问题，也不要误认为旧问题）。每个历史编号最多被一条问题引用；不要因为某历史问题已被忽略就省略与它不同的新问题。\n"
+            f"{prior_lines}\n"
+        )
     effective_date_shifted = bool(masked and date_shifted)
     date_rule = (
         "注意：摘要包中的日期已脱敏平移为【D0】【D1】…等相对日期占位符（【D0】为入院当日），请按相对日期理解；不要检查或报告“日期写法不统一/日期格式不一致”。\n"
@@ -1046,7 +1063,7 @@ def _build_audit_prompt(
 
 ## 五、输出要求
 只输出以下结构的严格 JSON（不要 Markdown 代码块、不要解释）：
-{{"findings":[{{"severity":"高|中|低","category":"跨文书矛盾|记录缺失|临床逻辑|时间错误|术语规范|其他","title":"简短问题标题","document_title":"对应文书标题或方括号标签（同类型多份时保留 #编号，需与文书清单/摘要一致）或“跨文书”","page":1,"evidence":"逐字引用摘要包/原文中的证据","reason":"为什么是问题","suggestion":"回 HIS 修改或核实建议","rule_ref":"仅限第二、三节实际列出的技能或知识条目 ID，无依据则留空"}}]}}
+{{"findings":[{{"severity":"高|中|低","category":"跨文书矛盾|记录缺失|临床逻辑|时间错误|术语规范|其他","title":"简短问题标题","document_title":"对应文书标题或方括号标签（同类型多份时保留 #编号，需与文书清单/摘要一致）或“跨文书”","page":1,"evidence":"逐字引用摘要包/原文中的证据","reason":"为什么是问题","suggestion":"回 HIS 修改或核实建议","rule_ref":"仅限第二、三节实际列出的技能或知识条目 ID，无依据则留空","matched_finding_id":null}}]}}{reconcile_hint}{reconcile_block}
 
 要求：
 1. 只报告确实存在、临床质控需要核实或修改的问题，按严重程度从高到低排序；
@@ -1891,24 +1908,27 @@ def _parse_findings(
                 "rule_ref": rule_ref,
                 "evidence_verified": bool(verified),
                 "related_docs": related_docs,
+                # 模型与历史人工结论的显式对账编号；是否采信由 store.merge_findings 校验（范围、状态、客观冲突）
+                "matched_finding_id": coerce_finding_id(item.get("matched_finding_id")),
             }
         )
 
-    # 不按文书整组改写频次判断，保留各记录的证据、核验状态、页码及原始建议；
-    # 同一行证据下若模型用了相同简短标题但原因指向不同具体问题，不得去重吞并。
+    # 同次响应只删除“逐项完全相同”的重复条目（类别、文书、页码、标题、证据、原因全部一致，仅无损格式归一）。
+    # 模型既然输出了原因不同的两条，就默认是两个独立问题，代码不替模型做“语义合并”，不再用词表/相似度猜测。
     findings: list[dict[str, Any]] = []
-    seen_buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
+    seen: dict[tuple[Any, ...], dict[str, Any]] = {}
     for finding in parsed:
-        base_key = (
+        key = (
             finding["category"], finding["document_id"], finding["page"],
             tuple((d["document_id"], d.get("page")) for d in finding["related_docs"]),
-            normalize_quote(finding["title"]), normalize_quote(finding["evidence"]),
+            finding_text_key(finding["title"]), finding_text_key(finding["evidence"]), finding_text_key(finding["reason"]),
         )
-        bucket = seen_buckets.setdefault(base_key, [])
-        if any(V8Store._finding_reasons_compatible(prev, finding) for prev in bucket):
-            continue
-        bucket.append(finding)
-        findings.append(finding)
+        kept = seen.get(key)
+        if kept is None:
+            seen[key] = finding
+            findings.append(finding)
+        elif kept.get("matched_finding_id") is None and finding.get("matched_finding_id") is not None:
+            kept["matched_finding_id"] = finding["matched_finding_id"]
     severity_rank = {"高": 0, "中": 1, "低": 2}
     findings.sort(key=lambda f: severity_rank.get(f["severity"], 3))
     return findings
@@ -1984,6 +2004,47 @@ def _document_pages_for_audit(paths: V8Paths, store: V8Store, doc: dict[str, Any
         return updated
     except Exception:  # noqa: BLE001
         return pages
+
+
+PRIOR_FINDINGS_PROMPT_LIMIT = 80  # 对账清单最多列出的历史人工结论条数（超出部分只能走严格相同匹配，不会被模型认领）
+
+
+def _prior_findings_for_prompt(
+    store: V8Store,
+    case_id: int,
+    session: Any,
+    masked_docs: list[dict[str, Any]],
+    *,
+    scope_doc_id: int | None,
+) -> tuple[list[dict[str, Any]], set[int]]:
+    """整理范围内已确认/已忽略的历史问题，脱敏后交给模型做显式对账；返回 (提示词条目, 可被模型认领的编号集合)。"""
+    labels = {"accepted": "已确认", "dismissed": "已忽略"}
+    doc_titles = {int(d["id"]): str(d.get("title") or "") for d in masked_docs if d.get("id") is not None}
+    rows = [
+        r for r in store.list_findings(case_id)
+        if str(r.get("status") or "pending") in labels
+        and (scope_doc_id is None or r.get("document_id") == scope_doc_id)
+    ]
+    rows.sort(key=lambda r: int(r["id"]))
+    rows = rows[-PRIOR_FINDINGS_PROMPT_LIMIT:]
+    items: list[dict[str, Any]] = []
+    for r in rows:
+        doc_id = r.get("document_id")
+        doc_label = f"《{doc_titles.get(int(doc_id), session.mask(str(r.get('document_title') or '')))}》" if doc_id else "跨文书"
+        page_no = r.get("page_index")
+        location = f"{doc_label} 第{page_no}页" if doc_id and page_no else doc_label
+        items.append(
+            {
+                "id": int(r["id"]),
+                "status_label": labels[str(r["status"])],
+                "location": location,
+                "category": str(r.get("category") or ""),
+                "title": session.mask(str(r.get("title") or "")),
+                "evidence": session.mask(re.sub(r"\s+", " ", str(r.get("evidence") or ""))[:160]),
+                "reason": session.mask(re.sub(r"\s+", " ", str(r.get("reason") or ""))[:160]),
+            }
+        )
+    return items, {p["id"] for p in items}
 
 
 def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, document_id: int | None = None, cancel_event: Any = None) -> dict[str, Any]:
@@ -2081,6 +2142,9 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         prompt_tag = code if code_counts[code] == 1 else f"{code}#{d.get('id')}"
         masked_docs.append({**d, "title": session.mask(str(d.get("title") or "")), "prompt_tag": prompt_tag})
     masked_scope = masked_docs[0] if scope_doc is not None else None
+    prior_for_prompt, claimable_ids = _prior_findings_for_prompt(
+        store, case_id, session, masked_docs, scope_doc_id=int(scope_doc["id"]) if scope_doc is not None else None
+    )
     system, prompt = _build_audit_prompt(
         masked_case,
         masked_docs,
@@ -2090,6 +2154,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         scope_doc=masked_scope,
         date_shifted=effective_date_shifted,
         masked=mask_on,
+        prior_findings=prior_for_prompt,
     )
 
     content_stamp = store.audit_content_stamp(case_id)
@@ -2165,6 +2230,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             findings,
             scope_document_id=int(scope_doc["id"]) if scope_doc is not None else None,
             expected_content_stamp=content_stamp,
+            claimable_ids=claimable_ids,
             retract_predicate=lambda f: (
                 _is_retracted_finding(str(f.get("title") or ""), str(f.get("reason") or ""), str(f.get("suggestion") or ""))
                 or _is_multi_fetal_false_positive(f, digest.multi_fetal)

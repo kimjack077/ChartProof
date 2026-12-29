@@ -168,8 +168,8 @@ def test_finding_match_strips_only_document_tag_prefixes_not_event_time_anchors(
     base = {"document_id": 1, "page": 1, "category": "临床逻辑", "title": "胎心异常未复查", "reason": "未复查", "status": "dismissed"}
     old = {**base, "evidence": "[DC P1] 08:00 胎心100"}
     new = {**base, "evidence": "08:00 胎心100"}
-    assert V8Store._finding_match_score(old, new) == 1.0
+    assert V8Store._findings_identical(old, new)
     # 方括号中的时间是事件锚点，不能被当作文书标签前缀剥离，否则会把不同时间的新事件误当旧问题
     old_ev = {**base, "evidence": "[2026-12-20 10:00] 胎心100"}
     new_ev = {**base, "evidence": "[2026-12-20 20:00] 胎心100"}
-    assert V8Store._finding_match_score(old_ev, new_ev) == 0.0
+    assert not V8Store._findings_identical(old_ev, new_ev)

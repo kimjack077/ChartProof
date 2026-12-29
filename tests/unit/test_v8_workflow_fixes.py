@@ -130,10 +130,10 @@ def test_manual_decision_cannot_move_between_issues_or_focused_documents(db):
     assert store.get_finding(old["id"])["document_id"] == a
     old = store.get_finding(old["id"])
     for different in ({"title": "胎动异常未复查"}, {"evidence": "08:00 胎心160"}, {"page": 2}, {"category": "记录缺失"}):
-        assert V8Store._finding_match_score(old, _finding(a, **different)) == 0
-    assert V8Store._finding_match_score(old, _finding(a)) == 1
+        assert not V8Store._findings_identical(old, _finding(a, **different))
+    assert V8Store._findings_identical(old, _finding(a))
     cross = {**old, "document_id": None, "related_docs": [{"document_id": b, "page": 2}]}
-    assert V8Store._finding_match_score(cross, {**cross, "related_docs": [{"document_id": b, "page": 3}]}) == 0
+    assert not V8Store._findings_identical(cross, {**cross, "related_docs": [{"document_id": b, "page": 3}]})
 
 
 def test_quote_must_be_found_in_one_record_with_exact_values():
@@ -220,7 +220,7 @@ def test_frequency_findings_are_not_rewritten_or_collapsed():
         (1, "时段甲", "核对胎心", True), (2, "时段乙", "核对血压", False), (1, "时段丙", "核对另一时段", True),
     ]
     assert not any(f["rule_ref"] for f in parsed)
-    assert V8Store._finding_match_score({**parsed[0], "status": "dismissed"}, parsed[2]) == 0
+    assert not V8Store._findings_identical({**parsed[0], "status": "dismissed"}, parsed[2])
 
 
 def test_large_input_sends_every_page_and_keeps_more_than_fifty_findings(db):

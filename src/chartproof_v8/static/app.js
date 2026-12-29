@@ -656,6 +656,8 @@
   }
   async function handleRoute() {
     const seq = ++routeSeq;
+    ++caseLoadSeq;
+    ++pageLoadSeq;
     const route = parseHash();
     const prevView = state.view;
     const prevCaseId = state.caseId;
@@ -726,9 +728,11 @@
     const options = opts || {};
     const loadSeq = ++caseLoadSeq;
     ++pageLoadSeq;
-    const routeGuard = options.routeSeq != null ? options.routeSeq : null;
+    const expectedRouteSeq = options.routeSeq != null ? options.routeSeq : routeSeq;
     const isStale = () => loadSeq !== caseLoadSeq
-      || (routeGuard !== null && (routeGuard !== routeSeq || state.view !== "case" || Number(state.caseId) !== Number(caseId)));
+      || expectedRouteSeq !== routeSeq
+      || state.view !== "case"
+      || Number(state.caseId) !== Number(caseId);
     const data = await api(`/api/cases/${caseId}`);
     if (isStale()) return false;
     const docs = data.documents || [];
@@ -1716,12 +1720,14 @@
       footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="dtSave">保存类别</button>`,
       onMount: (mask) => {
         mask.querySelector("#dtSave").addEventListener("click", async () => {
+          const targetCaseId = state.caseId;
+          const targetRouteSeq = routeSeq;
           try {
             await apiJson(`/api/documents/${doc.id}`, "PATCH", { doc_type: mask.querySelector("#dtSelect").value || null });
             closeModal();
             toast("文书类别已更新");
-            await loadCaseData(state.caseId);
-            renderCasePage();
+            const loaded = await loadCaseData(targetCaseId, { routeSeq: targetRouteSeq });
+            if (loaded) renderCasePage();
           } catch (err) { toast(err.message, "err"); }
         });
       },
@@ -1750,16 +1756,18 @@
       onMount: (mask) => {
         mask.querySelector("#mdSubmit").addEventListener("click", async () => {
           const target = parseInt(mask.querySelector("#mdTarget").value, 10);
+          const targetCaseId = state.caseId;
+          const targetRouteSeq = routeSeq;
           try {
             await apiJson(`/api/documents/${doc.id}`, "PATCH", { case_id: target });
             closeModal();
             toast("文书已移动到目标病例");
-            if (Number(state.selectedDocId) === Number(doc.id)) {
+            if (state.view === "case" && Number(state.caseId) === Number(targetCaseId) && Number(state.selectedDocId) === Number(doc.id)) {
               state.selectedDocId = null;
               state.highlightFindingId = null;
             }
-            await loadCaseData(state.caseId);
-            renderCasePage();
+            const loaded = await loadCaseData(targetCaseId, { routeSeq: targetRouteSeq });
+            if (loaded) renderCasePage();
           } catch (err) { toast(err.message, "err"); }
         });
       },
@@ -1875,6 +1883,8 @@
       footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="ciSave">保存</button>`,
       onMount: (mask) => {
         mask.querySelector("#ciSave").addEventListener("click", async () => {
+          const targetCaseId = c.id;
+          const targetRouteSeq = routeSeq;
           try {
             await apiJson(`/api/cases/${c.id}`, "PATCH", {
               patient_name: mask.querySelector("#ciName").value.trim(),
@@ -1885,8 +1895,8 @@
             });
             closeModal();
             toast("患者信息已保存");
-            await loadCaseData(state.caseId);
-            renderCasePage();
+            const loaded = await loadCaseData(targetCaseId, { routeSeq: targetRouteSeq });
+            if (loaded) renderCasePage();
           } catch (err) { toast(err.message, "err"); }
         });
       },
@@ -2087,8 +2097,8 @@
           state.pageIndex = 1;
           state.docFindingFilter = "all";
         }
-        await loadCaseData(caseId);
-        if (stillOnCase()) renderCasePage();
+        const loaded = await loadCaseData(caseId);
+        if (loaded && stillOnCase()) renderCasePage();
       }
 
       // 合并上传成功、失败、重复跳过提醒和其他患者文书去向到一个结果弹窗，避免互相覆盖
@@ -2192,8 +2202,8 @@
         toast(msg, "err");
         state.lastAuditBanner = `审核未执行：${msg}（没有任何文字页被纳入审核，请勿视为审核通过）`;
         if (stillOnCase()) {
-          await loadCaseData(caseId);
-          if (stillOnCase()) renderCasePage();
+          const loaded = await loadCaseData(caseId);
+          if (loaded && stillOnCase()) renderCasePage();
         }
         return;
       }
@@ -2213,8 +2223,8 @@
         state.docFindingFilter = doc ? doc.id : "all";
         if (doc) state.selectedDocId = doc.id;
         state.pageIndex = 1;
-        await loadCaseData(caseId);
-        if (stillOnCase()) renderCasePage();
+        const loaded = await loadCaseData(caseId);
+        if (loaded && stillOnCase()) renderCasePage();
       } else {
         try { await loadOverview(); } catch (e) { /* ignore */ }
       }
@@ -3797,12 +3807,17 @@
       else if (action === "delete-doc") {
         const ok = await confirmDialog("删除文书", "确定删除这份文书及其页面文本吗？该文书对应的审核问题也会一并清除。", "删除", true);
         if (ok) {
+          const targetCaseId = state.caseId;
+          const targetRouteSeq = routeSeq;
           const wasSelected = Number(state.selectedDocId) === Number(id);
           await api(`/api/documents/${id}`, { method: "DELETE" });
           toast("文书已删除");
-          if (wasSelected) { state.selectedDocId = null; state.highlightFindingId = null; }
-          await loadCaseData(state.caseId);
-          renderCasePage();
+          if (wasSelected && state.view === "case" && Number(state.caseId) === Number(targetCaseId)) {
+            state.selectedDocId = null;
+            state.highlightFindingId = null;
+          }
+          const loaded = await loadCaseData(targetCaseId, { routeSeq: targetRouteSeq });
+          if (loaded) renderCasePage();
         }
       } else if (action === "page-prev") await gotoPage(state.pageIndex - 1);
       else if (action === "page-next") await gotoPage(state.pageIndex + 1);

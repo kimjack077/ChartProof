@@ -79,7 +79,7 @@ def test_dismissed_finding_does_not_swallow_different_reason_on_same_row(tmp_pat
         assert by_reason["胎心处理记录缺失"]["status"] == "dismissed"
         assert by_reason["体温复测记录缺失"]["status"] == "pending"
 
-        # 再次返回同一旧问题（同义微调原因）仍会被正确抑制
+        # 仅格式不同的同一问题（标点/空白）仍会被正确抑制；改写原因则不再由代码猜测
         run3 = store.create_audit_run(case["id"])
         merged_same = store.merge_findings(
             case["id"],
@@ -93,39 +93,13 @@ def test_dismissed_finding_does_not_swallow_different_reason_on_same_row(tmp_pat
                     "document_title": "待产记录",
                     "page": 1,
                     "evidence": row_text,
-                    "reason": "同条记录未见胎心处理记录",
+                    "reason": "胎心处理记录缺失。",
                     "suggestion": "补充胎心处理记录",
                 }
             ],
         )
         assert merged_same["added"] == 0
         assert merged_same["suppressed"] == 1
-
-        # 泛类目标题（如“生命体征记录缺失”）下，原因指向不同具体指标时同样不得被旧 dismissed 吞并
-        old_vital = {
-            "document_id": doc_id,
-            "page_index": 1,
-            "category": "记录缺失",
-            "title": "生命体征记录缺失",
-            "evidence": row_text,
-            "reason": "体温复测记录缺失",
-            "status": "dismissed",
-        }
-        new_vital = {**old_vital, "status": "pending", "reason": "血压测量记录缺失"}
-        assert store._finding_match_score(old_vital, new_vital) == 0.0
-
-        # 具体标题（如“胎心异常未复查”）下，同一问题的不同自然语言原因表述仍应正常匹配抑制
-        old_fhr = {
-            "document_id": doc_id,
-            "page_index": 1,
-            "category": "临床逻辑",
-            "title": "胎心异常未复查",
-            "evidence": "[2026-12-20 10:00] 胎心100",
-            "reason": "10:00 胎心降至100次/分后未见复查",
-            "status": "dismissed",
-        }
-        new_fhr = {**old_fhr, "status": "pending", "reason": "胎心过缓未及时复测"}
-        assert store._finding_match_score(old_fhr, new_fhr) >= 0.9
     finally:
         store.close()
 
@@ -155,7 +129,7 @@ def test_parse_findings_preserves_distinct_reasons_with_same_short_title_and_row
                 "reason": "体温复测记录缺失",
                 "suggestion": "补充体温复测",
             },
-            # 真正重复的条目仍应去重
+            # 格式不同的完全重复条目仍应去重；“改写”不再由代码猜测
             {
                 "severity": "中",
                 "category": "记录缺失",
@@ -163,7 +137,7 @@ def test_parse_findings_preserves_distinct_reasons_with_same_short_title_and_row
                 "document_title": "待产记录",
                 "page": 1,
                 "evidence": row_text,
-                "reason": "同条记录未见体温复测记录",
+                "reason": "体温复测 记录缺失。",
                 "suggestion": "补充体温复测",
             },
         ]
@@ -285,7 +259,7 @@ const marker = "handleRoute();";
 const idx = src.lastIndexOf(marker);
 if (idx < 0) throw new Error("marker not found");
 const instrumented = src.slice(0, idx)
-  + "window.__testHooks = {{ state, loadCaseData, loadPageDetail, selectDocument, gotoPage, locateFinding, rcAssignGroupToNurse, rcIsCombinedRosterName, rcLearnableAliases }};"
+  + "window.__testHooks = {{ state, handleRoute, loadCaseData, loadPageDetail, selectDocument, gotoPage, locateFinding, rcAssignGroupToNurse, rcIsCombinedRosterName, rcLearnableAliases }};"
   + src.slice(idx + marker.length);
 
 const requests = [];
@@ -301,7 +275,7 @@ const elStub = () => ({{
   textContent: "",
   style: {{}},
   dataset: {{}},
-  classList: {{ toggle() {{}}, add() {{}}, remove() {{}} }},
+  classList: {{ toggle() {{}}, add() {{}}, remove() {{}}, contains() {{ return false; }} }},
   addEventListener() {{}},
   querySelector() {{ return null; }},
   querySelectorAll() {{ return []; }},
@@ -310,6 +284,7 @@ const elStub = () => ({{
 }});
 const mainEl = elStub();
 const docStub = {{
+  body: elStub(),
   getElementById(id) {{ return id === "main" ? mainEl : elStub(); }},
   querySelector() {{ return elStub(); }},
   querySelectorAll() {{ return []; }},
@@ -453,11 +428,74 @@ vm.runInNewContext(instrumented, sandbox);
   await singleAssign;
   const patchForSingle = requests.slice(reqCountBeforeSingle).filter((r) => r.method === "PATCH");
 
+  // --- 场景 D：病例甲的未传 routeSeq 的 loadCaseData 刷新在切回工作台或切到病例乙期间返回，不得覆盖当前页 ---
+  h.state.view = "case";
+  h.state.caseId = 1;
+  h.state.caseData = {{
+    case: {{ id: 1, patient_name: "甲" }},
+    documents: [{{ id: 10, title: "甲-文书1", page_count: 1 }}],
+    findings: [],
+  }};
+  h.state.selectedDocId = 10;
+  h.state.pageIndex = 1;
+  h.state.pageDetail = {{ document_id: 10, page_index: 1, text: "甲-文书1原文" }};
+
+  // 模拟保存患者信息后触发 loadCaseData(1)（不传 opts）
+  const staleSaveRefresh1 = h.loadCaseData(1);
+  // 刷新尚未返回时切回工作台（handleRoute 仍在等待 /api/overview）
+  sandbox.location.hash = "#/cases";
+  const routeToCases = h.handleRoute();
+  // 旧的病例甲请求先返回：必须判为过期返回 false，不得改写状态
+  deferreds["/api/cases/1"].shift().resolve({{
+    case: {{ id: 1, patient_name: "甲-保存后" }},
+    documents: [{{ id: 10, title: "甲-文书1", page_count: 1 }}],
+    findings: [],
+  }});
+  const staleResultOnWorkbench = await staleSaveRefresh1;
+  // 让工作台路由完成
+  deferreds["/api/overview"].shift().resolve({{ cases: 2 }});
+  await new Promise((r) => setImmediate(r));
+  deferreds["/api/cases"].shift().resolve({{ cases: [] }});
+  await routeToCases;
+  const viewAfterWorkbench = h.state.view;
+
+  // 再模拟从病例甲切到病例乙加载期间，病例甲旧刷新返回
+  h.state.view = "case";
+  h.state.caseId = 1;
+  const staleSaveRefresh2 = h.loadCaseData(1);
+  sandbox.location.hash = "#/case/2";
+  const routeToCaseB = h.handleRoute();
+  deferreds["/api/cases/1"].shift().resolve({{
+    case: {{ id: 1, patient_name: "甲-串台" }},
+    documents: [{{ id: 10, title: "甲-文书1", page_count: 1 }}],
+    findings: [],
+  }});
+  const staleResultOnCaseB = await staleSaveRefresh2;
+  deferreds["/api/overview"].shift().resolve({{ cases: 2 }});
+  await new Promise((r) => setImmediate(r));
+  deferreds["/api/cases/2"].pop().resolve({{
+    case: {{ id: 2, patient_name: "乙" }},
+    documents: [{{ id: 20, title: "乙-文书1", page_count: 1 }}],
+    findings: [],
+  }});
+  await new Promise((r) => setImmediate(r));
+  deferreds["/api/documents/20/pages/1"].pop().resolve({{ document_id: 20, page_index: 1, text: "乙-文书1原文" }});
+  await routeToCaseB;
+  const caseBAfterRace = {{
+    caseId: h.state.caseId,
+    patientName: h.state.caseData && h.state.caseData.case && h.state.caseData.case.patient_name,
+    pageText: h.state.pageDetail && h.state.pageDetail.text,
+  }};
+
   console.log(JSON.stringify({{
     afterCrossCase,
     afterSameCase,
     patchForCombinedCount: patchForCombined.length,
     patchForSingleAliases: patchForSingle[0] && patchForSingle[0].body && patchForSingle[0].body.add_aliases,
+    staleResultOnWorkbench,
+    viewAfterWorkbench,
+    staleResultOnCaseB,
+    caseBAfterRace,
   }}));
 }})().catch((err) => {{
   console.error(err);
@@ -469,3 +507,7 @@ vm.runInNewContext(instrumented, sandbox);
     assert res["afterSameCase"] == {"selectedDocId": 22, "pageText": "乙-文书3原文"}
     assert res["patchForCombinedCount"] == 0
     assert res["patchForSingleAliases"] == ["张散"]
+    assert res["staleResultOnWorkbench"] is False
+    assert res["viewAfterWorkbench"] == "cases"
+    assert res["staleResultOnCaseB"] is False
+    assert res["caseBAfterRace"] == {"caseId": 2, "patientName": "乙", "pageText": "乙-文书1原文"}
