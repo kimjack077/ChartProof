@@ -283,19 +283,25 @@ def _extract_identity(pages: list[dict[str, Any]]) -> dict[str, str]:
 
 
 _NEWBORN_NAME_SUFFIX_RE = re.compile(r"(?:之子|之女)$")
+_NUMERIC_HYPHEN_BRANCH_RE = re.compile(r"^(\d{5,})-\d{1,2}$")
 
 
 def _main_inpatient_no(value: Any) -> str:
-    """剥离病案号尾部的下划线分支（如 1008833_1、1008833_2、1008833_12），得到完整初始建档主号。
+    """剥离病案号尾部的分支副号，得到完整初始建档主号。
 
-    不处理连字符，避免误伤 ZY2026-001 这类本身含连字符的住院号。
+    支持下划线分支（如 1008833_1、1008833_2、1008833_12）以及纯数字主号的连字符分支
+    （如 1009857-1、1009857-2）；不处理 ZY2026-001 这类含字母的主号，避免误伤本身含连字符的住院号。
     """
     text = str(value or "").strip()
+    m = _NUMERIC_HYPHEN_BRANCH_RE.match(text)
+    if m:
+        return m.group(1)
     return re.sub(r"(?:_\d+)+$", "", text)
 
 
 def _has_branch_suffix(value: Any) -> bool:
-    return bool(re.search(r"(?:_\d+)+$", str(value or "").strip()))
+    text = str(value or "").strip()
+    return bool(re.search(r"(?:_\d+)+$", text) or _NUMERIC_HYPHEN_BRANCH_RE.match(text))
 
 
 def _normalize_patient_name(value: Any) -> str:
@@ -990,6 +996,16 @@ def _build_audit_prompt(
         if any(str(d.get("doc_type") or "").upper() == "TW" for d in docs)
         else ""
     )
+    multi_fetal_rule = (
+        "多胎妊娠（双胎/三胎等）程序判定口径："
+        "①同一病例存在多份出生记录且病案号主号相同、仅尾部副号不同（如 _1/_2/_3 或 -1/-2/-3，例：1009857_1 与 1009857_2）时，"
+        "属于双胎/多胎新生儿各自的病案号副号，同母多胎新生儿姓名均为“某某之子/之女”亦属正常，"
+        "不得报告“病案号不一致/矛盾/副号填写错误”或“重复记录”；"
+        "②待产/产程/催产记录胎心（次/分）列同一格记录两个数值（如 142/153、153/160）时，"
+        "为双胎/多胎各胎儿胎心率分别记录，两个数值谁高谁低均属正常，不得当作血压/收缩压/舒张压/脉压，"
+        "不得报告“舒张压高于收缩压/脉压为负/数值异常/误录”；"
+        "③本地确定性统计指标给出“多胎妊娠程序判定”时直接采信该结论，不得对上述两类情况输出问题；"
+    )
     date_rule = (
         "注意：摘要包中的日期已脱敏平移为【D0】【D1】…等相对日期占位符（【D0】为入院当日），请按相对日期理解；不要检查或报告“日期写法不统一/日期格式不一致”。\n"
         if date_shifted
@@ -1038,7 +1054,7 @@ def _build_audit_prompt(
 {dedupe_no}. 同一问题只输出一条：同一缺失项、同一异常事件或同一句话的不同表述必须合并（例如“无疼痛评分”与“缺复评记录”合并为一条），保留信息最全的表述，禁止换一种说法重复列出；
 {freq_no}. 报告“记录频次不足/间隔不连续/长时间空档”前，必须逐日逐时段核对原文中的记录时间点，并在 reason 中写明缺失的具体日期或时段；不同指标、记录行、时段或责任人不得合并；未逐条核实不得凭印象报告（例如原文每日实际记录多次体温时，不得称“仅1-2次/日”）；
 {delivery_no}. 核对产程时限时按 24 小时制仔细计算：若第一、第二、第三产程时长之和等于总产程，且各产程时长与宫缩规律、宫口开全、胎儿娩出、胎盘娩出时间点相符，不得报告“产程时限不自洽”；破膜晚于宫口开全属于常见正常过程，不得判为时间颠倒或矛盾；核对出血量/出入量等合计时须逐项相加（“未测量”项不参与求和），相加结果与合计一致时不得报告“合计与逐次之和不符”；
-{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON，不要因数量省略已核实问题；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告（正常过程白名单：临产/破膜/规律宫缩早于入院登记属于常见就诊过程，不得判为时间倒置；同一记录行合并书写产后结局概要，或记录行末患者已分娩，不得判为时间矛盾或要求后续复查；患者转床换床、短时多次调泵属于正常时序推进，不得仅凭此判矛盾）；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；生命体征每 4 小时记录频次仅适用于危重/病重患者，非危重患者不得套用病重频次标准；入院表头/首页诊断中的孕周为入院时点，病程记录中的孕周为动态值，两者相差≤1周不判矛盾，≥2周或方向相反才提示；确定临产时间以安全核查表“确定临产”阶段为准，不要用分娩记录的“宫缩规律时间”反推；产程记录异常事件处理后下一行已记录 NST 反应型、胎心恢复或效果好转时，不得判为无复查/无处理闭环（例如 22:15 NST 反应欠佳→22:24 静推二联→22:40 NST 反应型属于已闭环）；催产/待产/产程记录中异常胎心后，只要后续任一时间行再次记录了胎心（含恢复正常的数值）即视为已复查，不得判“无复查”；末次异常胎心距分娩<10分钟时，也不判“无复查”；{tw_rule}
+{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON，不要因数量省略已核实问题；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告（正常过程白名单：临产/破膜/规律宫缩早于入院登记属于常见就诊过程，不得判为时间倒置；同一记录行合并书写产后结局概要，或记录行末患者已分娩，不得判为时间矛盾或要求后续复查；患者转床换床、短时多次调泵属于正常时序推进，不得仅凭此判矛盾）；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；生命体征每 4 小时记录频次仅适用于危重/病重患者，非危重患者不得套用病重频次标准；入院表头/首页诊断中的孕周为入院时点，病程记录中的孕周为动态值，两者相差≤1周不判矛盾，≥2周或方向相反才提示；确定临产时间以安全核查表“确定临产”阶段为准，不要用分娩记录的“宫缩规律时间”反推；产程记录异常事件处理后下一行已记录 NST 反应型、胎心恢复或效果好转时，不得判为无复查/无处理闭环（例如 22:15 NST 反应欠佳→22:24 静推二联→22:40 NST 反应型属于已闭环）；催产/待产/产程记录中异常胎心后，只要后续任一时间行再次记录了胎心（含恢复正常的数值）即视为已复查，不得判“无复查”；末次异常胎心距分娩<10分钟时，也不判“无复查”；{tw_rule}{multi_fetal_rule}
 {confirmed_no}. findings 只允许输出经核实**确实成立**的问题；如果核实后不成立、予以撤回或无需修改，必须直接从 findings 数组中删除，严禁输出“此条不成立/予以撤回/无需修改”这类对象；
 {no_finding_no}. 没有发现问题时输出 {{"findings":[]}}。"""
     return system, prompt
@@ -1332,6 +1348,59 @@ def _is_retracted_finding(title: str, reason: str, suggestion: str) -> bool:
     return False
 
 
+_BP_ANOMALY_TEXT_RE = re.compile(r"脉压|舒张压|收缩压|血压")
+_FETAL_HEART_TEXT_RE = re.compile(r"胎心|胎心率|FHR", re.IGNORECASE)
+_INPATIENT_LABEL_RE = re.compile(r"病案号|住院号")
+_MISMATCH_TEXT_RE = re.compile(r"不一致|不相同|不同|矛盾|不符|不相符|对不上|差异|错误|异常|误录|填错")
+_INPATIENT_VALUE_RE = re.compile(r"(?:病案号|住院号)\s*(?:为|是)?\s*[:：|｜]?\s*([A-Za-z0-9][A-Za-z0-9_\-]{2,29})")
+_PAIR_VALUE_RE = re.compile(r"(?<!\d)(\d{2,3})\s*[/／]\s*(\d{2,3})(?!\d)")
+
+
+def _finding_pair_values(text: str) -> set[str]:
+    out: set[str] = set()
+    for a, b in _PAIR_VALUE_RE.findall(str(text or "")):
+        out.add(f"{int(a)}/{int(b)}")
+    return out
+
+
+def _is_multi_fetal_false_positive(finding: dict[str, Any], multi_fetal: dict[str, Any] | None) -> bool:
+    """双胎/多胎场景下的程序化误报拦截：
+
+    1) 胎心列双值记录（如 142/153）被当成血压/脉压差异常；
+    2) 同一主号下多份出生记录仅副号（_1/_2 或 -1/-2）不同，被当成病案号不一致。
+    """
+    ctx = multi_fetal or {}
+    if not ctx:
+        return False
+    title = str(finding.get("title") or "")
+    reason = str(finding.get("reason") or "")
+    evidence = str(finding.get("evidence") or "")
+    suggestion = str(finding.get("suggestion") or "")
+    text = f"{title} {reason}"
+    combined = f"{text} {evidence} {suggestion}"
+    # 1) 胎心双值被误判为血压/脉压异常
+    fhr_values = {str(v).strip() for v in (ctx.get("twin_fetal_heart_values") or []) if str(v or "").strip()}
+    reversed_values = {
+        "/".join(reversed(v.split("/"))) for v in fhr_values if "/" in v
+    }
+    fhr_values |= reversed_values
+    if fhr_values and _BP_ANOMALY_TEXT_RE.search(text) and _FETAL_HEART_TEXT_RE.search(text):
+        if _finding_pair_values(combined) & fhr_values:
+            return True
+    # 2) 出生记录病案号副号不同被误判为病案号不一致
+    birth_numbers = {str(n).strip() for n in (ctx.get("birth_record_numbers") or []) if str(n or "").strip()}
+    birth_bases = {str(b).strip() for b in (ctx.get("birth_record_bases") or []) if str(b or "").strip()}
+    if birth_numbers and birth_bases and _INPATIENT_LABEL_RE.search(combined) and _MISMATCH_TEXT_RE.search(text):
+        labelled = [m for m in _INPATIENT_VALUE_RE.findall(combined) if m]
+        labelled_bases = {_main_inpatient_no(m) for m in labelled}
+        if labelled_bases and not (labelled_bases - birth_bases):
+            return True
+        if not labelled_bases and any(n in combined for n in birth_numbers):
+            if "出生记录" in combined or "副号" in combined or "XSE" in combined.upper():
+                return True
+    return False
+
+
 _RULE_ID_SEARCH_RE = re.compile(
     r"(?:QS-\d+|KB-[A-Z0-9][A-Z0-9_-]*|STD-[A-Z0-9][A-Z0-9_-]*|skill-[A-Za-z0-9][A-Za-z0-9_-]*|R-[A-Za-z]+-\d+)",
     re.IGNORECASE,
@@ -1591,6 +1660,7 @@ def _parse_findings(
     session: Any,
     scope_doc: dict[str, Any] | None = None,
     valid_rule_refs: set[str] | None = None,
+    multi_fetal: dict[str, Any] | None = None,
 ) -> list[dict[str, Any]]:
     data = _json_from_answer(answer)
     raw = data.get("findings") if isinstance(data, dict) else None
@@ -1669,6 +1739,12 @@ def _parse_findings(
         rule_ref = _filter_rule_ref(session.restore(rule_ref), valid_rule_refs)
         if _is_retracted_finding(title, reason, suggestion):
             # 模型已核实“此条不成立/予以撤回/无需修改”，不能仍写入问题清单
+            continue
+        if _is_multi_fetal_false_positive(
+            {"title": title, "reason": reason, "evidence": evidence, "suggestion": suggestion},
+            multi_fetal,
+        ):
+            # 双胎/多胎程序判定已确认属于正常编号/双值胎心记录，不写入问题清单
             continue
         missing_text = _missing_claim_evidence_text(evidence, work_docs)
         if (
@@ -1924,7 +2000,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             | {str(s["name"]) for s in skills if s.get("name")}
         )
         try:
-            findings = _parse_findings(answer["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs)
+            findings = _parse_findings(answer["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs, multi_fetal=digest.multi_fetal)
         except ValueError:
             retry_prompt = prompt + "\n\n注意：上一次输出格式不完整，每条必须有非空标题及证据或原因。本次只允许输出一个 JSON 对象，以 {\"findings\": 开头，不要代码块或解释。"
             retry = client.complete(
@@ -1936,7 +2012,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
                 max_tokens=int(settings.get("max_tokens") or 131072),
                 cancel_event=cancel_event,
             )
-            findings = _parse_findings(retry["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs)
+            findings = _parse_findings(retry["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs, multi_fetal=digest.multi_fetal)
             answer = retry
         merged = store.merge_findings(
             case_id,
@@ -1944,7 +2020,10 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             findings,
             scope_document_id=int(scope_doc["id"]) if scope_doc is not None else None,
             expected_content_stamp=content_stamp,
-            retract_predicate=lambda f: _is_retracted_finding(str(f.get("title") or ""), str(f.get("reason") or ""), str(f.get("suggestion") or "")),
+            retract_predicate=lambda f: (
+                _is_retracted_finding(str(f.get("title") or ""), str(f.get("reason") or ""), str(f.get("suggestion") or ""))
+                or _is_multi_fetal_false_positive(f, digest.multi_fetal)
+            ),
         )
         purged = int(merged.get("purged_retracted") or 0)
         stored = merged["findings"]

@@ -26,6 +26,18 @@ def _edge_is_word(ch: str) -> bool:
     return ch == "_" or (ch.isascii() and ch.isalnum())
 
 
+_NUMERIC_HYPHEN_BRANCH_RE = re.compile(r"^(\d{5,})-\d{1,2}$")
+
+
+def _inpatient_branch_base(value: str) -> str:
+    """住院号/病案号主号：剥离尾部 _1/_2/_12 副号，以及纯数字主号的 -1/-2 副号。"""
+    text = str(value or "").strip()
+    m = _NUMERIC_HYPHEN_BRANCH_RE.match(text)
+    if m:
+        return m.group(1)
+    return re.sub(r"(?:_\d+)+$", "", text)
+
+
 def _bounded_replace(text: str, raw: str, token: str) -> str:
     """按 ASCII 字母/数字边界替换，避免住院号/床号/日期作为更长数字或编号的一部分被截断替换。"""
     if not raw or raw not in text:
@@ -265,10 +277,17 @@ class Deidentifier:
                 if field_name == "patient_name" and len(compact_val) >= 2:
                     spaced = re.compile(r"\s*".join(re.escape(ch) for ch in compact_val))
                     session._spaced_patterns.append((spaced, token))
-                # 新生儿/分支衍生住院号如 1008213_1、1008213_2、1008213_12
+                # 新生儿/分支衍生住院号如 1008213_1、1008213_2、1008213_12（以及纯数字主号的 -1/-2）：
+                # 即使登记的住院号本身带副号 _1，也要把同主号主号与其他副号（_2/-2）一并脱敏，避免泄漏。
                 if "住院号" in label:
+                    branch_base = _inpatient_branch_base(val) or val
+                    if branch_base != val:
+                        # 登记的住院号带副号时，单独出现的主号也要遮蔽；占位符还原为主号本身
+                        session.forward.setdefault(branch_base, token)
+                        session.reverse[token] = branch_base
+                    hyphen_alt = r"|-\d{1,2}" if branch_base.isdigit() and len(branch_base) >= 5 else ""
                     derived_pat = re.compile(
-                        rf"(?<![0-9A-Za-z_]){re.escape(val)}((?:_\d+)+)(?![0-9A-Za-z_])"
+                        rf"(?<![0-9A-Za-z_]){re.escape(branch_base)}((?:_\d+)+{hyphen_alt})(?![0-9A-Za-z_])"
                     )
                     session._derived_inpatient_patterns.append((derived_pat, label))
                 category = "患者姓名" if "姓名" in label else "患者住院号"

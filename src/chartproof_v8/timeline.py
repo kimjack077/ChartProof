@@ -42,9 +42,18 @@ _BP_RE = re.compile(r"(?<!\d)(\d{2,3})/(\d{2,3})(?!\d)")
 _BP_LABEL_RE = re.compile(r"血压|收缩压|舒张压|脉压|生命体征|(?<![A-Za-z])BP(?![A-Za-z])", re.IGNORECASE)
 _BP_CONTEXT_RE = re.compile(r"血压|收缩压|舒张压|脉压|生命体征|mmHg|(?<![A-Za-z])BP(?![A-Za-z])", re.IGNORECASE)
 _BP_PAGE_CONTEXT_RE = re.compile(r"血压|收缩压|舒张压|脉压|mmHg|(?<![A-Za-z])BP(?![A-Za-z])", re.IGNORECASE)
+# 与血压同行的其他生理指标标签：数值前最近出现的是胎心/脉搏等标签时，不能把后面的“血压”标签套到前一个数值上
+_NON_BP_LABEL_RE = re.compile(r"胎心(?:率)?|FHR|宫缩|脉搏|心率|呼吸|体温|血糖|胎动", re.IGNORECASE)
 _FETAL_RANGE_RE = re.compile(r"(?<!\d)(?:1[6-9]\d|2\d\d)\s*[-~～]\s*\d+|(?<!\d)10\d\s*[-~～]\s*1[4-5]\d(?!\d)")
 _FETAL_BEFORE_RE = re.compile(r"(?:胎心(?:率|基线|监护)?|FHR)\s*[:：]?\s*$", re.IGNORECASE)
 _FETAL_UNIT_AFTER_RE = re.compile(r"^\s*(?:次/分|次/min|bpm)\b", re.IGNORECASE)
+# 多胎妊娠程序判定：出生记录病案号副号（_1/_2/_3 或纯数字主号的 -1/-2/-3）
+_BRANCH_SUFFIX_UNDERSCORE_RE = re.compile(r"^(?P<base>.+?)(?P<suffix>(?:_\d+)+)$")
+_BRANCH_SUFFIX_HYPHEN_RE = re.compile(r"^(?P<base>\d{5,})(?P<suffix>-\d{1,2})$")
+_MULTI_GESTATION_DIAG_RE = re.compile(r"双胎|双胞胎|多胎|多胞胎|三胎|四胎")
+# 双胎/多胎胎心列同一格记录两个胎心率：142/153、153/160
+_TWIN_FHR_CELL_RE = re.compile(r"^\s*(\d{2,3})\s*[/／]\s*(\d{2,3})\s*(?:次/分|次/min|bpm)?\s*$", re.IGNORECASE)
+_TWIN_FHR_TEXT_RE = re.compile(r"(?:胎心(?:率)?|FHR)\s*[:：=]?\s*(\d{2,3})\s*[/／]\s*(\d{2,3})(?!\d)", re.IGNORECASE)
 _KEY_EVENT_SNIPPET_RE = re.compile(
     r"跌倒|坠床|压疮|压力性损伤|非计划拔管|VTE|窒息|大出血|产后出血|抢救|输血|过敏|病危|病重|转科|转入|出院|死亡|Apgar|胎儿娩出|胎盘娩出|破膜|减速|NST"
 )
@@ -61,6 +70,7 @@ _METRIC_LABELS = {
     "typo_counts": "不规范用词统计",
     "gpal_by_doc": "各文书GPAL",
     "gpal_conflict": "GPAL是否跨文书冲突",
+    "multiple_gestation": "多胎妊娠程序判定（双胎/三胎/多胎）",
     "narrow_pulse_pressure_bp": "窄脉压差血压记录(脉压<20mmHg)",
     "duplicate_timestamps_count": "重复时间戳数量",
     "duplicate_timestamps": "重复时间戳明细",
@@ -86,6 +96,7 @@ class CaseDigest:
     doc_page_texts: dict[tuple[str, int], str] = field(default_factory=dict)
     detected_events: list[str] = field(default_factory=list)
     markdown_tables: list[tuple[str, str, int, str]] = field(default_factory=list)  # (doc_code, title, page_no, markdown)
+    multi_fetal: dict[str, Any] = field(default_factory=dict)
 
     def _table_prompt_lines(self, max_chars: int) -> list[str]:
         entries = self.markdown_tables
@@ -883,6 +894,17 @@ def _bp_context_ok(page_text: str, start: int, end: int) -> bool:
     # 同一行内必须由明确的血压/生命体征标签直接引出该数值；标签与数值之间不能夹着
     # 另一个斜线数值（如“血压 120/80 配比 110/98”中的第二个数值不是血压），
     # 也不能把前一个数值的单位“mmHg”误当成下一个数值的标签。
+    last_bp_end = -1
+    for label_match in _BP_LABEL_RE.finditer(before):
+        if local_start - label_match.end() <= 24:
+            last_bp_end = max(last_bp_end, label_match.end())
+    last_non_bp_end = -1
+    for label_match in _NON_BP_LABEL_RE.finditer(before):
+        if local_start - label_match.end() <= 24:
+            last_non_bp_end = max(last_non_bp_end, label_match.end())
+    # “胎心 142/153 血压 110/98”中 142/153 之前最近的是胎心标签，不能被后面的血压标签误抓
+    if last_non_bp_end > last_bp_end:
+        return False
     last_label = None
     for label_match in _BP_LABEL_RE.finditer(before):
         if local_start - label_match.end() <= 24:
@@ -916,6 +938,65 @@ def _bp_context_ok(page_text: str, start: int, end: int) -> bool:
     return 0 <= col < len(cells) and bool(_BP_LABEL_RE.search(cells[col]))
 
 
+def _split_branch_no(value: Any) -> tuple[str, str]:
+    """拆分病案号/住院号主号与副号后缀：1009857_1 → (1009857, _1)，1009857-2 → (1009857, -2)。"""
+    text = str(value or "").strip()
+    if not text:
+        return "", ""
+    m = _BRANCH_SUFFIX_UNDERSCORE_RE.match(text)
+    if m and m.group("base").strip("_-"):
+        return m.group("base"), m.group("suffix")
+    m = _BRANCH_SUFFIX_HYPHEN_RE.match(text)
+    if m:
+        return m.group("base"), m.group("suffix")
+    return text, ""
+
+
+def _branch_index(suffix: str) -> str:
+    nums = re.findall(r"\d+", str(suffix or ""))
+    return nums[-1] if nums else str(suffix or "")
+
+
+def _multi_birth_label(count: int) -> str:
+    return {2: "双胎", 3: "三胎"}.get(count, f"多胎（{count}胎）")
+
+
+def _valid_twin_fhr_pair(a: Any, b: Any) -> str | None:
+    try:
+        va, vb = int(a), int(b)
+    except (TypeError, ValueError):
+        return None
+    if 60 <= va <= 240 and 60 <= vb <= 240:
+        return f"{va}/{vb}"
+    return None
+
+
+def _twin_fhr_pairs(page_text: str) -> list[str]:
+    """识别胎心列/胎心标签后的双值记录（双胎/多胎两个胎儿胎心率，如 142/153）。"""
+    text = str(page_text or "")
+    pairs: list[str] = []
+    for headers, rows in _markdown_tables(text):
+        fhr_cols = [i for i, h in enumerate(headers) if "胎心" in h]
+        if not fhr_cols:
+            continue
+        for row in rows:
+            for idx in fhr_cols:
+                cell = row[idx].strip() if idx < len(row) else ""
+                m = _TWIN_FHR_CELL_RE.match(cell)
+                if m:
+                    pair = _valid_twin_fhr_pair(m.group(1), m.group(2))
+                    if pair:
+                        pairs.append(pair)
+    for line in text.splitlines():
+        if line.lstrip().startswith("|"):
+            continue  # 表格行已按列名处理，避免重复计数
+        for m in _TWIN_FHR_TEXT_RE.finditer(line):
+            pair = _valid_twin_fhr_pair(m.group(1), m.group(2))
+            if pair:
+                pairs.append(pair)
+    return pairs
+
+
 def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) -> CaseDigest:
     """将同一患者的全部文书拼装为 CaseDigest（表头对比 + 时间线 + 确定性指标）。"""
     header_rows: list[str] = []
@@ -931,6 +1012,10 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
     narrow_bp_events: list[str] = []
     dup_ts_rows: list[str] = []
     key_outcome_parts: list[str] = []
+    birth_record_entries: list[tuple[str, str]] = []
+    twin_fhr_values: list[str] = []
+    twin_fhr_pages: list[str] = []
+    multi_diag_mentions: list[str] = []
     analgesia_count = 0
     pain_score_count = 0
     gpal_values_by_doc: dict[str, str] = {}
@@ -966,6 +1051,13 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
         )
         if "GPAL" in h:
             gpal_values_by_doc[doc_label] = h["GPAL"]
+        if str(doc.doc_code or "").upper() == "XSE" or "出生记录" in str(doc.title or ""):
+            birth_no = str(h.get("病案号") or "").strip()
+            if birth_no:
+                birth_record_entries.append((line_code, birth_no))
+        diag_hit = _MULTI_GESTATION_DIAG_RE.search(str(h.get("诊断") or ""))
+        if diag_hit:
+            multi_diag_mentions.append(f"{line_code} 诊断含“{diag_hit.group(0)}”")
 
         # 分娩记录关键时间锚点注入时间线
         for label in ("宫缩规律时间", "破膜时间", "宫口开全时间", "胎儿娩出时间", "胎盘娩出时间"):
@@ -1005,6 +1097,12 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
                 if cnt:
                     typo_counts[f"{doc.doc_code}:{bad}"] += cnt
 
+            # 双胎/多胎胎心列双值记录（如 胎心 142/153）
+            page_twin_fhr = _twin_fhr_pairs(page_text)
+            if page_twin_fhr:
+                twin_fhr_values.extend(page_twin_fhr)
+                twin_fhr_pages.append(f"{line_code} P{page_no}")
+
             # 血压脉压差异常（< 20 mmHg）；要求同一行/表格同列存在血压语境，避免误抓普通比值/配比
             for bp_match in _BP_RE.finditer(page_text):
                 sbp, dbp = int(bp_match.group(1)), int(bp_match.group(2))
@@ -1042,6 +1140,65 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
         if _has_abnormal_fetal_range(full_text):
             detected_events.add("胎心异常")
 
+    # 双胎/多胎（双胞胎/三胎等）程序判定：多份出生记录病案号副号不同、胎心列双值、诊断提及
+    birth_groups: dict[str, list[tuple[str, str, str]]] = {}
+    for code, number in birth_record_entries:
+        base, suffix = _split_branch_no(number)
+        if suffix:
+            birth_groups.setdefault(base, []).append((code, number, suffix))
+    multi_evidence: list[str] = []
+    multi_type = ""
+    birth_record_numbers: list[str] = []
+    birth_record_bases: list[str] = []
+    birth_fetus_count = 0
+    for base, items in birth_groups.items():
+        indexes = {_branch_index(suffix) for _code, _number, suffix in items}
+        if len(indexes) < 2:
+            continue
+        ordered_indexes = sorted(indexes, key=lambda x: (int(x) if x.isdigit() else 999, x))
+        count = len(ordered_indexes)
+        label = _multi_birth_label(count)
+        detail = "、".join(f"{code} 病案号 {number}" for code, number, _suffix in items)
+        suffix_display = "/".join(sorted({suffix for _c, _n, suffix in items}, key=_branch_index))
+        multi_evidence.append(
+            f"出生记录病案号副号：{detail}（主号 {base} 相同，副号 {suffix_display} 不同）→ {label}"
+        )
+        birth_record_numbers.extend(number for _code, number, _suffix in items)
+        birth_record_bases.append(base)
+        if count > birth_fetus_count:
+            birth_fetus_count = count
+            multi_type = label
+    if len(twin_fhr_values) >= 2:
+        unique_fhr = list(dict.fromkeys(twin_fhr_values))
+        locations = "、".join(dict.fromkeys(twin_fhr_pages[:6]))
+        multi_evidence.append(
+            f"胎心列双值：{locations} 的胎心列共 {len(twin_fhr_values)} 行记录两个数值（如 {'、'.join(unique_fhr[:4])}），"
+            "为双胎/多胎两个胎儿的胎心率分别记录，两值高低顺序均属正常"
+        )
+        if not multi_type:
+            multi_type = "双胎/多胎"
+    if multi_diag_mentions:
+        multi_evidence.append("诊断提及：" + "、".join(dict.fromkeys(multi_diag_mentions)))
+        if not multi_type:
+            first_mention = multi_diag_mentions[0]
+            m = re.search(r"含“(.+?)”", first_mention)
+            multi_type = m.group(1) if m else "双胎/多胎"
+    multi_detected = bool(multi_evidence)
+    if multi_detected:
+        detected_events.add("多胎妊娠")
+    multi_fetal_info = {
+        "detected": multi_detected,
+        "type": multi_type,
+        "evidence": multi_evidence,
+        "birth_record_numbers": sorted(set(birth_record_numbers)),
+        "birth_record_bases": sorted(set(birth_record_bases)),
+        "birth_fetus_count": birth_fetus_count,
+        "twin_fetal_heart_values": list(dict.fromkeys(twin_fhr_values)),
+        "twin_fetal_heart_pages": list(dict.fromkeys(twin_fhr_pages)),
+        "twin_fetal_heart_count": len(twin_fhr_values),
+        "diagnosis_mentions": list(dict.fromkeys(multi_diag_mentions)),
+    }
+
     # 按时间排序并去重
     all_events.sort(key=lambda item: item[0])
     seen_lines: set[str] = set()
@@ -1057,6 +1214,8 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
     metrics["gpal_conflict"] = len(set(gpal_values_by_doc.values())) > 1
     if key_outcome_parts:
         metrics["key_outcomes"] = "；".join(key_outcome_parts[:6])
+    if multi_detected:
+        metrics["multiple_gestation"] = f"{multi_type}。依据：" + "；".join(multi_evidence)
     if narrow_bp_events:
         metrics["narrow_pulse_pressure_bp"] = narrow_bp_events[:10]
     if dup_ts_rows:
@@ -1076,6 +1235,7 @@ def build_case_digest(docs: list[DocPacket], admission_date: str | None = None) 
         doc_page_texts=doc_page_texts,
         detected_events=sorted(detected_events),
         markdown_tables=markdown_tables,
+        multi_fetal=multi_fetal_info,
     )
 
 
