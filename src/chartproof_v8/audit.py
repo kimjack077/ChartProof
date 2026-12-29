@@ -11,7 +11,7 @@ from pathlib import Path
 from typing import Any
 
 from .config import V8Paths
-from .evidence import contains_quote, is_frequency_finding, normalize_quote
+from .evidence import contains_quote, normalize_quote
 from .llm import LlmCancelled, LlmClient
 from .log import log_error, log_info, log_warning
 from .store import DOC_TYPE_NAMES, V8Store, guess_doc_type
@@ -19,7 +19,7 @@ from .util import now_iso, safe_filename
 
 ALLOWED_CATEGORIES = ("跨文书矛盾", "记录缺失", "临床逻辑", "时间错误", "术语规范", "其他")
 ALLOWED_SEVERITIES = ("高", "中", "低")
-MARKDOWN_FORMAT_MARK = "解析增强版v2"  # 解析格式标记：缺少该标记的旧文书在下次审核时按新版解析重建 Markdown
+MARKDOWN_FORMAT_MARK = "解析增强版v3"  # 解析格式标记：缺少该标记的旧文书在下次审核时按新版解析重建 Markdown
 
 
 # ------------------------------------------------------------------ PDF 导入与预览
@@ -1894,19 +1894,21 @@ def _parse_findings(
             }
         )
 
-    # 不按文书整组改写频次判断，保留各记录的证据、核验状态、页码及原始建议。
+    # 不按文书整组改写频次判断，保留各记录的证据、核验状态、页码及原始建议；
+    # 同一行证据下若模型用了相同简短标题但原因指向不同具体问题，不得去重吞并。
     findings: list[dict[str, Any]] = []
-    seen: set[tuple[Any, ...]] = set()
+    seen_buckets: dict[tuple[Any, ...], list[dict[str, Any]]] = {}
     for finding in parsed:
-        key = (
+        base_key = (
             finding["category"], finding["document_id"], finding["page"],
             tuple((d["document_id"], d.get("page")) for d in finding["related_docs"]),
             normalize_quote(finding["title"]), normalize_quote(finding["evidence"]),
-            finding["reason"] if is_frequency_finding(finding["title"], finding["reason"]) else "",
         )
-        if key not in seen:
-            seen.add(key)
-            findings.append(finding)
+        bucket = seen_buckets.setdefault(base_key, [])
+        if any(V8Store._finding_reasons_compatible(prev, finding) for prev in bucket):
+            continue
+        bucket.append(finding)
+        findings.append(finding)
     severity_rank = {"高": 0, "中": 1, "低": 2}
     findings.sort(key=lambda f: severity_rank.get(f["severity"], 3))
     return findings

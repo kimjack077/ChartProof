@@ -665,6 +665,12 @@ def table_rows_to_markdown(rows: Sequence[Sequence[Any]]) -> str:
             header_end = i
     header_rows = raw_rows[header_start:header_end + 1]
 
+    # 记录各列在原始表头行中是否有自身文字（用于区分真实表头列与合并单元格右填出来的空尾列）
+    raw_has_header = [
+        any(str(hrow[j] if j < len(hrow) and hrow[j] is not None else "").strip() for hrow in header_rows)
+        for j in range(width)
+    ]
+
     # 第一行表头把跨列合并单元格的文字向右填充，再与后续子表头逐列合并
     first_row = header_rows[0]
     first_filled = [str(first_row[j] if j < len(first_row) and first_row[j] is not None else "").strip() for j in range(width)]
@@ -710,33 +716,26 @@ def table_rows_to_markdown(rows: Sequence[Sequence[Any]]) -> str:
         return ""
 
     last_col = 0
-    for r in [headers, *data_rows]:
-        for j in range(width - 1, -1, -1):
-            if str(r[j] if j < len(r) else "").strip():
-                last_col = max(last_col, j)
-                break
+    for j in range(width - 1, -1, -1):
+        if raw_has_header[j] or any(str(row[j] if j < len(row) else "").strip() for row in data_rows):
+            last_col = j
+            break
     width = last_col + 1
     if width < 2:
         return ""
-    headers = [h or f"列{j + 1}" for j, h in enumerate(headers[:width])]
-    # 整页全空的列不逐行输出空占位，改为在表格上方注明全空列名（保留“该列全空”信息）
-    keep_cols = [j for j in range(width) if any(str(row[j] if j < len(row) else "").strip() for row in data_rows)]
-    dropped_cols = [j for j in range(width) if j not in keep_cols]
-    if len(keep_cols) < 2:  # 有效列太少时不压缩，避免把表格退化成单列
+    # 保留所有具有真实表头或包含数据的列（整列漏填的真实字段不得删除，否则模型无法区分“表单无此列”与“整列漏填”）；
+    # 仅剔除既无原始表头文字又无任何数据的纯网格空白列。
+    keep_cols = [
+        j for j in range(width)
+        if raw_has_header[j] or any(str(row[j] if j < len(row) else "").strip() for row in data_rows)
+    ]
+    if len(keep_cols) < 2:
         keep_cols = list(range(width))
-        dropped_cols = []
-    empty_labels: list[str] = []
-    kept_labels = {headers[j] for j in keep_cols}
-    for j in dropped_cols:
-        label = headers[j] or f"列{j + 1}"
-        if label not in kept_labels and label not in empty_labels:
-            empty_labels.append(label)
-    headers = [headers[j] for j in keep_cols]
+    headers = [headers[j] or f"列{j + 1}" for j in keep_cols]
     data_rows = [[row[j] if j < len(row) else "" for j in keep_cols] for row in data_rows]
     width = len(keep_cols)
     lines = list(caption_lines)
-    # 注意：整页全空的列直接不输出，不能把解析器合成的“全空列”提示句写进原文文本层，
-    # 否则会被证据核验当成真实原文命中，也会把“本页未发生此类事件”误判成记录缺失。
+    # 注意：不得把解析器合成的“本页全空列”提示句写进原文文本层，真实空列通过保留原表头与空单元格忠实呈现。
     # 紧凑管道表格（单元格两侧不加空格），可显著减少 13~14 列稀疏 HIS 表格的字符量
     lines.append("|" + "|".join(headers) + "|")
     lines.append("|" + "|".join("---" for _ in range(width)) + "|")

@@ -943,6 +943,54 @@ def _strip_match_evidence_prefix(value: Any) -> str:
     return raw
 
 
+_REASON_DATE_RE = re.compile(r"\d{4}[-/.年]\d{1,2}[-/.月]\d{1,2}日?")
+_REASON_TIME_RE = re.compile(r"\d{1,2}[:：]\d{2}")
+_REASON_GENERIC_WORDS_RE = re.compile(
+    r"(?:同条|该条|本条|该行|本行|此行|该处|此处|本页|该页|该时间点|该时段|原文|记录单|护理记录|文书|表格|表单|列中|栏中|显示|提示|存在|出现|发生|但|但是|却|且|并且|以及|后续|之后|以后|任何|相关|具体|相应|明显|仍然|仍|没有|未见|未能|尚未|未予|未再|未|无|漏|缺少|缺失|遗漏|漏项|漏记|不完整|不全|不足|为空|空白|记录|记载|填写|书写|异常|问题|情况|内容|信息|项目|指标|数值|数据|事件|原因|旧|新|模拟|要求|需要|应当|应该|应|不得|不能|须|需|的|了|与|及|和|或|后|前|中|内|上|下|时|为|是|有|被|将|把|对|在|于|以|等)"
+)
+_REASON_ACTION_WORDS_RE = re.compile(
+    r"(?:复查|复测|复评|重测|回访|随访|处理|处置|措施|干预|告知|汇报|通知|转归|效果|评价|评估|监测|观察|核对|核查|测量|登记|标注|注明|执行|勾选|签名|签字|签署)"
+)
+_ACTION_GROUPS = {
+    "复查": "recheck", "复测": "recheck", "复评": "recheck", "重测": "recheck", "回访": "recheck", "随访": "recheck",
+    "处理": "handle", "处置": "handle", "措施": "handle", "干预": "handle", "告知": "handle", "汇报": "handle", "通知": "handle",
+    "转归": "outcome", "效果": "outcome", "评价": "outcome", "评估": "assess",
+    "监测": "monitor", "观察": "monitor", "测量": "monitor",
+    "核对": "verify", "核查": "verify", "登记": "entry", "标注": "entry", "注明": "entry", "执行": "exec", "勾选": "check",
+    "签名": "sign", "签字": "sign", "签署": "sign",
+}
+
+
+def _reason_actions(text: Any) -> set[str]:
+    norm = _norm_finding_text(_canonical_finding_title(text))
+    return {_ACTION_GROUPS.get(m.group(0), m.group(0)) for m in _REASON_ACTION_WORDS_RE.finditer(norm)}
+
+
+def _reason_non_time_anchors(text: Any) -> set[str]:
+    cleaned = _REASON_TIME_RE.sub(" ", _REASON_DATE_RE.sub(" ", str(text or "")))
+    return set(re.findall(r"\d+(?:\.\d+)?", cleaned))
+
+
+def _reason_core_and_subject(text: Any) -> tuple[str, str]:
+    cleaned = _REASON_TIME_RE.sub("", _REASON_DATE_RE.sub("", str(text or "")))
+    norm = _norm_finding_text(_canonical_finding_title(cleaned))
+    core = _REASON_GENERIC_WORDS_RE.sub("", norm)
+    subject = _REASON_ACTION_WORDS_RE.sub("", core)
+    return core, subject
+
+
+def _short_coverage(a: str, b: str) -> float:
+    from difflib import SequenceMatcher
+
+    if not a or not b:
+        return 0.0
+    shorter, longer = sorted((a, b), key=len)
+    if shorter in longer:
+        return 1.0
+    matched = sum(block.size for block in SequenceMatcher(None, shorter, longer).get_matching_blocks())
+    return matched / len(shorter)
+
+
 class V8Store:
     def __init__(self, paths: V8Paths):
         self.paths = paths
@@ -1708,6 +1756,62 @@ class V8Store:
         return times, dates
 
     @staticmethod
+    def _finding_reasons_compatible(existing: dict[str, Any], incoming: dict[str, Any]) -> bool:
+        """判断两条同文书、同证据的问题原因是否指向同一具体问题，避免简短泛标题把不同问题混成一条。"""
+        old_raw = str(existing.get("reason") or "").strip()
+        new_raw = str(incoming.get("reason") or "").strip()
+        if not old_raw and not new_raw:
+            return True
+        if any(is_frequency_finding(f.get("title"), f.get("reason")) for f in (existing, incoming)):
+            return _norm_finding_text(old_raw) == _norm_finding_text(new_raw)
+        if _norm_finding_text(old_raw) == _norm_finding_text(new_raw):
+            return True
+        old_times, old_dates = V8Store._event_anchors(old_raw)
+        new_times, new_dates = V8Store._event_anchors(new_raw)
+        if old_times and new_times and not (old_times & new_times):
+            return False
+        if old_dates and new_dates and not (old_dates & new_dates):
+            return False
+        old_nums = _reason_non_time_anchors(old_raw)
+        new_nums = _reason_non_time_anchors(new_raw)
+        if old_nums and new_nums and not (old_nums & new_nums):
+            return False
+        old_core, old_subj = _reason_core_and_subject(old_raw)
+        new_core, new_subj = _reason_core_and_subject(new_raw)
+        title_text = str(existing.get("title") or incoming.get("title") or "")
+        title_core, title_subj = _reason_core_and_subject(title_text)
+        title_actions = _reason_actions(title_text)
+        old_actions = _reason_actions(old_raw)
+        new_actions = _reason_actions(new_raw)
+        if not title_actions and old_actions and new_actions and not (old_actions & new_actions):
+            return False
+        # 标题本身已明确指明具体临床对象（如“胎心异常未复查”）时，允许同一问题的不同口语化/简短原因表述匹配，
+        # 仅在双方原因分别指向标题之外的不同具体对象（如泛标题“生命体征记录缺失”下分别指体温与血压）时判定为不同问题。
+        if len(title_subj) >= 2:
+            old_subj_words = re.sub(r"\d+", "", old_subj)
+            new_subj_words = re.sub(r"\d+", "", new_subj)
+            if len(old_subj_words) >= 2 and len(new_subj_words) >= 2:
+                old_matches_title = _short_coverage(old_subj_words, title_subj) >= 0.5
+                new_matches_title = _short_coverage(new_subj_words, title_subj) >= 0.5
+                if not old_matches_title and not new_matches_title and _short_coverage(old_subj_words, new_subj_words) < 0.65:
+                    return False
+                if old_matches_title != new_matches_title and _short_coverage(old_subj_words, new_subj_words) < 0.5:
+                    return False
+            return True
+        if not old_core and not new_core:
+            return True
+        if not old_core or not new_core:
+            non_empty = old_core or new_core
+            if title_core and _short_coverage(non_empty, title_core) >= 0.7:
+                return True
+            return False
+        if old_subj and new_subj and _short_coverage(old_subj, new_subj) < 0.65:
+            return False
+        if bool(old_subj) != bool(new_subj):
+            return False
+        return _short_coverage(old_core, new_core) >= 0.7
+
+    @staticmethod
     def _finding_match_score(existing: dict[str, Any], incoming: dict[str, Any]) -> float:
         """返回已有问题与本次模型问题的匹配分数；0 表示不是同一问题（需同时匹配文书、标题与证据锚点）。"""
         from difflib import SequenceMatcher
@@ -1739,11 +1843,11 @@ class V8Store:
             return 0.0
         if old_dates and new_dates and not (old_dates & new_dates):
             return 0.0
+        if not V8Store._finding_reasons_compatible(existing, incoming):
+            return 0.0
         if existing.get("status") in ("accepted", "dismissed"):
             # 人工结论不能仅凭相似度继承。同一行可有多项问题，同一时间也可有不同数值。
             same_reason = existing.get("reason") == incoming.get("reason")
-            if not same_reason and any(is_frequency_finding(f.get("title"), f.get("reason")) for f in (existing, incoming)):
-                return 0.0  # 频次问题的日期和时段可能只写在原因中
             same_reason_only = not old_evidence and not new_evidence and same_reason
             if not title_equal:
                 return 0.0
@@ -2015,6 +2119,26 @@ class V8Store:
                     (json.dumps(kept, ensure_ascii=False), now_iso(), nurse["id"]),
                 )
 
+    @classmethod
+    def _is_combined_roster_alias(cls, alias: str, nurses: list[dict[str, Any]]) -> bool:
+        """判断别名是否由名单中两位不同护士姓名拼接而成（双人签名绝不能学成单人全局别名）。"""
+        raw = str(alias or "").strip()
+        key = cls._norm_nurse_key(raw)
+        if not key:
+            return False
+        name_keys = {cls._norm_nurse_key(n.get("name")) for n in nurses if cls._norm_nurse_key(n.get("name"))}
+        if key in name_keys:
+            return False
+        parts = [cls._norm_nurse_key(p) for p in re.split(r"[\s、,/／+＋&＆]+", raw) if cls._norm_nurse_key(p)]
+        if len(parts) == 2 and parts[0] != parts[1] and parts[0] in name_keys and parts[1] in name_keys:
+            return True
+        if 4 <= len(key) <= 8:
+            for cut in range(2, len(key) - 1):
+                left, right = key[:cut], key[cut:]
+                if left != right and left in name_keys and right in name_keys:
+                    return True
+        return False
+
     def create_nurse(self, name: str, aliases: list[str] | None = None) -> dict[str, Any]:
         display = str(name or "").strip()
         key = self._norm_nurse_key(display)
@@ -2022,10 +2146,17 @@ class V8Store:
             raise ValueError("护士姓名不能为空")
         if len(display) > 20:
             raise ValueError("护士姓名过长（最多 20 个字符）")
-        for existing in self.list_nurses():
+        existing_nurses = self.list_nurses()
+        for existing in existing_nurses:
             if self._norm_nurse_key(existing["name"]) == key:
                 raise ValueError(f"护士“{existing['name']}”已在名单中")
-        alias_list = self._clean_alias_list(aliases or [], exclude=[display])
+        roster_with_new = [*existing_nurses, {"name": display}]
+        other_names = {self._norm_nurse_key(n["name"]) for n in existing_nurses}
+        alias_list = [
+            a for a in self._clean_alias_list(aliases or [], exclude=[display])
+            if self._norm_nurse_key(a) not in other_names
+            and not self._is_combined_roster_alias(a, roster_with_new)
+        ]
         now = now_iso()
         with self._lock:
             # 一个 OCR 写法只对应一位护士：新护士确认该写法后，从其他护士别名中移除
@@ -2103,14 +2234,20 @@ class V8Store:
                 # 改名后旧姓名保留为别名，确保历史 OCR 写法仍能匹配到该护士
                 alias_list.append(old_name)
         new_key = self._norm_nurse_key(new_name)
-        other_names = {self._norm_nurse_key(n["name"]) for n in self.list_nurses() if n["id"] != int(nurse_id)}
-        alias_list = [a for a in self._clean_alias_list(alias_list) if self._norm_nurse_key(a) not in (other_names | {new_key})]
+        all_nurses = self.list_nurses()
+        roster_after = [{**n, "name": new_name} if n["id"] == int(nurse_id) else n for n in all_nurses]
+        other_names = {self._norm_nurse_key(n["name"]) for n in all_nurses if n["id"] != int(nurse_id)}
+        alias_list = [
+            a for a in self._clean_alias_list(alias_list)
+            if self._norm_nurse_key(a) not in (other_names | {new_key})
+            and not self._is_combined_roster_alias(a, roster_after)
+        ]
         remove_keys = {self._norm_nurse_key(a) for a in (remove_aliases or []) if self._norm_nurse_key(a)}
         alias_list = [a for a in alias_list if self._norm_nurse_key(a) not in remove_keys]
         seen = {self._norm_nurse_key(a) for a in alias_list}
         for alias in self._clean_alias_list(add_aliases or [], exclude=[new_name]):
             key = self._norm_nurse_key(alias)
-            if key in other_names or key in seen:
+            if key in other_names or key in seen or self._is_combined_roster_alias(alias, roster_after):
                 continue
             seen.add(key)
             alias_list.append(alias)

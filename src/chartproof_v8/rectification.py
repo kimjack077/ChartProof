@@ -1208,16 +1208,51 @@ def _roster_nurse_for(raw_name: str, nurses: list[dict[str, Any]]) -> dict[str, 
     return None
 
 
+def _resolve_combined_roster_splits(ocr: str, nurses: list[dict[str, Any]]) -> list[tuple[dict[str, Any], dict[str, Any], str, str]]:
+    """识别可拆分为名单中两位不同护士的连写/分隔双人签名。"""
+    key = _norm_text(ocr)
+    if not key:
+        return []
+    resolved: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
+    seen_pairs: set[tuple[str, str]] = set()
+    sep_parts = [p.strip() for p in re.split(r"[\s、,/／+＋&＆]+", ocr) if p.strip()]
+    candidate_splits: list[tuple[str, str]] = []
+    if len(sep_parts) == 2:
+        candidate_splits.append((sep_parts[0], sep_parts[1]))
+    elif len(key) == 5 and _is_name_text(ocr, allow_combined=True):
+        candidate_splits.extend((left, right) for left, right, _ratio in _combined_name_cuts(ocr))
+    elif 4 <= len(key) <= 8:
+        for cut in range(2, len(key) - 1):
+            left, right = key[:cut], key[cut:]
+            if _is_name_text(left) and _is_name_text(right):
+                candidate_splits.append((left, right))
+    for left, right in candidate_splits:
+        left_nurse = _roster_nurse_for(left, nurses)
+        right_nurse = _roster_nurse_for(right, nurses)
+        if not left_nurse or not right_nurse:
+            continue
+        left_key = _norm_text(left_nurse.get("name"))
+        right_key = _norm_text(right_nurse.get("name"))
+        if not left_key or not right_key or left_key == right_key:
+            continue
+        pair_key = (left_key, right_key)
+        if pair_key in seen_pairs:
+            continue
+        seen_pairs.add(pair_key)
+        resolved.append((left_nurse, right_nurse, left, right))
+    return resolved
+
+
 def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[str, Any]:
     """把 OCR 识别出的签名姓名与护士名单比对。
 
-    匹配优先级：名单姓名精确匹配 > 已确认别名匹配 > 连写双签名核对两种拆法 > 唯一相近姓名（1 字之差）自动模糊匹配；
+    匹配优先级：名单姓名精确匹配 > 连写/分隔双签名人工确认（即使历史误存为单人别名也不得自动归人） > 已确认别名匹配 > 唯一相近姓名（1 字之差）自动模糊匹配；
     连写双签名必须两边都能命中名单且拆法唯一才给出两位候选人供人工确认，不能直接精确导出；
     若存在多个相近姓名则返回 ambiguous 由护士长选择；无相近姓名返回 unmatched。
     返回字段：status / signer（最终责任人姓名）/ nurse_id / ocr_name / candidates / match_note。
     """
     ocr = str(raw_name or "").strip() or UNKNOWN_SIGNER
-    base = {"status": MATCH_UNKNOWN, "signer": ocr, "nurse_id": None, "ocr_name": ocr, "candidates": [], "match_note": ""}
+    base = {"status": MATCH_UNKNOWN, "signer": ocr, "nurse_id": None, "ocr_name": ocr, "candidates": [], "match_note": "", "combined_signer": False}
     if ocr == PENDING_SIGNER:
         return {**base, "status": MATCH_UNLOCATED, "signer": PENDING_SIGNER}
     if ocr == UNKNOWN_SIGNER:
@@ -1229,6 +1264,42 @@ def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[
         name = str(nurse.get("name") or "").strip()
         if name and _norm_text(name) == key:
             return {**base, "status": MATCH_EXACT, "signer": name, "nurse_id": int(nurse.get("id") or 0) or None}
+    combined_resolved = _resolve_combined_roster_splits(ocr, nurses)
+    if len(combined_resolved) == 1:
+        left_nurse, right_nurse, _left, _right = combined_resolved[0]
+        names = [str(left_nurse.get("name") or ""), str(right_nurse.get("name") or "")]
+        candidates = [
+            {"id": int(n.get("id") or 0), "name": str(n.get("name") or ""), "distance": 0, "score": 1.0}
+            for n in (left_nurse, right_nurse)
+        ]
+        return {
+            **base,
+            "status": MATCH_AMBIGUOUS,
+            "combined_signer": True,
+            "candidates": candidates,
+            "match_note": f"OCR 识别为“{ocr}”，疑似连写双签名（{'、'.join(names)}），请确认本条问题实际责任人",
+        }
+    if len(combined_resolved) > 1:
+        seen_ids: set[tuple[str, str]] = set()
+        candidates = []
+        split_labels = []
+        for left_nurse, right_nurse, left, right in combined_resolved:
+            split_labels.append(f"{left}+{right}")
+            for nurse in (left_nurse, right_nurse):
+                marker = (str(nurse.get("id") or ""), str(nurse.get("name") or ""))
+                if marker in seen_ids:
+                    continue
+                seen_ids.add(marker)
+                candidates.append(
+                    {"id": int(nurse.get("id") or 0), "name": str(nurse.get("name") or ""), "distance": 0, "score": 1.0}
+                )
+        return {
+            **base,
+            "status": MATCH_AMBIGUOUS,
+            "combined_signer": True,
+            "candidates": candidates,
+            "match_note": f"OCR 识别为“{ocr}”，存在多种名单拆分可能（{'、'.join(split_labels)}），请确认对应护士",
+        }
     for nurse in nurses:
         name = str(nurse.get("name") or "").strip()
         if not name:
@@ -1242,48 +1313,10 @@ def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[
                 "match_note": f"OCR 识别为“{ocr}”，已按确认过的对应关系匹配到名单“{name}”",
             }
     if len(key) == 5 and _is_name_text(ocr, allow_combined=True):
-        resolved: list[tuple[dict[str, Any], dict[str, Any], str, str]] = []
-        for left, right, _ratio in _combined_name_cuts(ocr):
-            left_nurse = _roster_nurse_for(left, nurses)
-            right_nurse = _roster_nurse_for(right, nurses)
-            if left_nurse and right_nurse and _norm_text(left_nurse.get("name")) != _norm_text(right_nurse.get("name")):
-                resolved.append((left_nurse, right_nurse, left, right))
-        if len(resolved) == 1:
-            left_nurse, right_nurse, _left, _right = resolved[0]
-            names = [str(left_nurse.get("name") or ""), str(right_nurse.get("name") or "")]
-            candidates = [
-                {"id": int(n.get("id") or 0), "name": str(n.get("name") or ""), "distance": 0, "score": 1.0}
-                for n in (left_nurse, right_nurse)
-            ]
-            return {
-                **base,
-                "status": MATCH_AMBIGUOUS,
-                "candidates": candidates,
-                "match_note": f"OCR 识别为“{ocr}”，疑似连写双签名（{'、'.join(names)}），请确认本条问题实际责任人",
-            }
-        if len(resolved) > 1:
-            seen_ids: set[tuple[str, str]] = set()
-            candidates = []
-            split_labels = []
-            for left_nurse, right_nurse, left, right in resolved:
-                split_labels.append(f"{left}+{right}")
-                for nurse in (left_nurse, right_nurse):
-                    marker = (str(nurse.get("id") or ""), str(nurse.get("name") or ""))
-                    if marker in seen_ids:
-                        continue
-                    seen_ids.add(marker)
-                    candidates.append(
-                        {"id": int(nurse.get("id") or 0), "name": str(nurse.get("name") or ""), "distance": 0, "score": 1.0}
-                    )
-            return {
-                **base,
-                "status": MATCH_AMBIGUOUS,
-                "candidates": candidates,
-                "match_note": f"OCR 识别为“{ocr}”，存在多种名单拆分可能（{'、'.join(split_labels)}），请确认对应护士",
-            }
         return {
             **base,
             "status": MATCH_UNMATCHED,
+            "combined_signer": True,
             "match_note": f"OCR 识别为“{ocr}”，未能可靠拆分为名单中的两位签名护士，请人工确认责任人",
         }
     scored: list[dict[str, Any]] = []
@@ -1493,6 +1526,7 @@ def build_rectification_preview(
                     "roster_id": match.get("nurse_id"),
                     "match_types": set(),
                     "ocr_names": set(),
+                    "combined_signer": False,
                     "candidates": list(match.get("candidates") or []),
                     "match_notes": [],
                     "findings": [],
@@ -1517,6 +1551,8 @@ def build_rectification_preview(
             bucket["sources"].add(str(signer_info.get("source") or "unknown"))
             if raw_name not in (UNKNOWN_SIGNER, PENDING_SIGNER):
                 bucket["ocr_names"].add(raw_name)
+            if match.get("combined_signer"):
+                bucket["combined_signer"] = True
             if match_status in (MATCH_EXACT, MATCH_ALIAS, MATCH_FUZZY):
                 bucket["match_types"].add(match_status)
             note = str(match.get("match_note") or "").strip()
@@ -1553,6 +1589,7 @@ def build_rectification_preview(
                 "roster_id": bucket["roster_id"],
                 "match_types": sorted(bucket["match_types"]),
                 "ocr_names": sorted(bucket["ocr_names"]),
+                "combined_signer": bool(bucket.get("combined_signer")),
                 "candidates": bucket["candidates"] if roster_status in (MATCH_AMBIGUOUS, MATCH_UNMATCHED) else [],
                 "match_note": match_note,
                 "finding_count": len(findings),

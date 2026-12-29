@@ -74,6 +74,7 @@
   let aiLiveTimer = null;
   let routeSeq = 0;
   let caseLoadSeq = 0;
+  let pageLoadSeq = 0;
   let modalCloseCallback = null;
   let confirmCloseCallback = null;
   const toastQueue = [];
@@ -724,6 +725,7 @@
   async function loadCaseData(caseId, opts) {
     const options = opts || {};
     const loadSeq = ++caseLoadSeq;
+    ++pageLoadSeq;
     const routeGuard = options.routeSeq != null ? options.routeSeq : null;
     const isStale = () => loadSeq !== caseLoadSeq
       || (routeGuard !== null && (routeGuard !== routeSeq || state.view !== "case" || Number(state.caseId) !== Number(caseId)));
@@ -777,9 +779,22 @@
     return true;
   }
   async function loadPageDetail(docId, pageIndex) {
-    state.pageDetail = await api(`/api/documents/${docId}/pages/${pageIndex}`);
+    const loadSeq = ++pageLoadSeq;
+    const expectedRouteSeq = routeSeq;
+    const expectedCaseSeq = caseLoadSeq;
+    const expectedCaseId = state.caseId;
+    const isStale = () => loadSeq !== pageLoadSeq
+      || expectedRouteSeq !== routeSeq
+      || expectedCaseSeq !== caseLoadSeq
+      || state.view !== "case"
+      || Number(state.caseId) !== Number(expectedCaseId)
+      || !((state.caseData && state.caseData.documents) || []).some((d) => Number(d.id) === Number(docId));
+    const detail = await api(`/api/documents/${docId}/pages/${pageIndex}`);
+    if (isStale()) return false;
+    state.pageDetail = detail;
     state.selectedDocId = docId;
     state.pageIndex = pageIndex;
+    return true;
   }
   async function loadFeedback() {
     const q = state.feedbackFilter ? `?status=${encodeURIComponent(state.feedbackFilter)}` : "";
@@ -1769,9 +1784,10 @@
     const doc = docs.find((d) => d.id === docId);
     const page = pageIndex || 1;
     if (!doc) return;
+    const loaded = await loadPageDetail(docId, page);
+    if (!loaded) return;
     state.highlightFindingId = null;
     state.docFindingFilter = doc.id;
-    await loadPageDetail(docId, page);
     updatePreviewPanel(false);
     updateFindingsList(true);
   }
@@ -1784,8 +1800,9 @@
     const max = doc.page_count || 1;
     const target = Math.max(1, Math.min(max, pageIndex));
     if (target === state.pageIndex) return;
+    const loaded = await loadPageDetail(state.selectedDocId, target);
+    if (!loaded) return;
     state.highlightFindingId = null;
-    await loadPageDetail(state.selectedDocId, target);
     updatePreviewPanel(false);
     updateFindingsList(false);
   }
@@ -1793,7 +1810,6 @@
   async function locateFinding(findingId) {
     const f = ((state.caseData && state.caseData.findings) || []).find((x) => x.id === findingId);
     if (!f) return;
-    state.highlightFindingId = f.id;
     let viewChanged = false;
     let targetDocId = f.document_id;
     let targetPage = f.page_index;
@@ -1808,10 +1824,16 @@
     }
     if (targetDocId && targetPage) {
       viewChanged = Number(targetDocId) !== Number(state.selectedDocId) || Number(targetPage) !== Number(state.pageIndex);
-      if (viewChanged) await loadPageDetail(targetDocId, targetPage);
+      if (viewChanged) {
+        const loaded = await loadPageDetail(targetDocId, targetPage);
+        if (!loaded) return;
+      } else {
+        ++pageLoadSeq;
+      }
     } else if (isCrossFinding(f)) {
       toast("该跨文书问题未定位到具体文书页码，请对照证据人工核对");
     }
+    state.highlightFindingId = f.id;
     updatePreviewPanel(!viewChanged);
     document.querySelectorAll("#findingsList .item-card").forEach((el) => {
       el.classList.toggle("active", Number(el.dataset.id) === Number(f.id));
@@ -3168,11 +3190,12 @@
     const status = g.roster_status || (g.unknown ? "unknown" : "unmatched");
     const needsAction = status !== "matched";
     const candidates = Array.isArray(g.candidates) ? g.candidates : [];
+    const combinedGroup = Boolean(g.combined_signer) || (g.ocr_names || []).some((n) => rcIsCombinedRosterName(n, nurses));
     const candidateBtns = candidates.length
-      ? `<div class="rc-candidates"><span class="muted xs">${status === "ambiguous" ? "可能是：" : "对应到："}</span>${candidates.map((c) => `<button class="btn btn-xs rc-candidate-btn" data-action="rc-assign-nurse" data-idx="${idx}" data-nurse-id="${c.id}" title="对应到名单中的${esc(c.name)}，并记住该 OCR 写法">${esc(c.name)}</button>`).join("")}</div>`
+      ? `<div class="rc-candidates"><span class="muted xs">${status === "ambiguous" ? "可能是：" : "对应到："}</span>${candidates.map((c) => `<button class="btn btn-xs rc-candidate-btn" data-action="rc-assign-nurse" data-idx="${idx}" data-nurse-id="${c.id}" title="${combinedGroup ? `仅把本组责任人指定为${esc(c.name)}（双人签名不记为单人别名）` : `对应到名单中的${esc(c.name)}，并记住该 OCR 写法`}">${esc(c.name)}</button>`).join("")}</div>`
       : "";
     const selectOptions = nurses.length
-      ? `<select class="select rc-merge-select" data-change="rc-assign-select" data-idx="${idx}" title="${needsAction ? "把本组问题对应到名单中的护士" : "调整本组责任人（会记住该 OCR 写法）"}">
+      ? `<select class="select rc-merge-select" data-change="rc-assign-select" data-idx="${idx}" title="${needsAction ? (combinedGroup ? "仅指定本组责任人（双人签名不记为单人别名）" : "把本组问题对应到名单中的护士") : (combinedGroup ? "调整本组责任人" : "调整本组责任人（会记住该 OCR 写法）")}">
           <option value="">${needsAction ? "对应到名单护士…" : "调整责任人…"}</option>
           ${nurses.map((n) => `<option value="${n.id}" ${Number(g.roster_id) === Number(n.id) ? "disabled" : ""}>${esc(n.name)}${Number(g.roster_id) === Number(n.id) ? "（当前）" : ""}</option>`).join("")}
         </select>`
@@ -3405,13 +3428,43 @@
     const card = document.getElementById("rcResultCard");
     if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
   }
+  function rcIsCombinedRosterName(rawName, nurses) {
+    const raw = String(rawName || "").trim();
+    const key = raw.replace(/\s+/g, "");
+    if (!key) return false;
+    const nurseNames = new Set((nurses || []).map((n) => String((n && n.name) || "").replace(/\s+/g, "")).filter(Boolean));
+    if (nurseNames.has(key)) return false;
+    const parts = raw.split(/[\s、,/／+＋&＆]+/).map((p) => p.replace(/\s+/g, "")).filter(Boolean);
+    if (parts.length === 2 && parts[0] !== parts[1] && nurseNames.has(parts[0]) && nurseNames.has(parts[1])) return true;
+    if (key.length >= 4 && key.length <= 8) {
+      for (let cut = 2; cut <= key.length - 2; cut += 1) {
+        const left = key.slice(0, cut);
+        const right = key.slice(cut);
+        if (left !== right && nurseNames.has(left) && nurseNames.has(right)) return true;
+      }
+    }
+    return false;
+  }
+  function rcLearnableAliases(group, targetName) {
+    if (!group || group.combined_signer) return [];
+    const nurses = state.rcNurses || [];
+    const allNurseNames = new Set(nurses.map((n) => String((n && n.name) || "").replace(/\s+/g, "")));
+    const targetKey = String(targetName || "").replace(/\s+/g, "");
+    return (group.ocr_names || []).filter((n) => {
+      if (!n || n === RC_UNKNOWN_SIGNER || n === RC_PENDING_SIGNER) return false;
+      const key = String(n).replace(/\s+/g, "");
+      if (!key || key === targetKey || allNurseNames.has(key)) return false;
+      if (rcIsCombinedRosterName(n, nurses)) return false;
+      return true;
+    });
+  }
   async function rcAssignGroupToNurse(idx, nurseId) {
     const preview = state.rcPreview;
     const group = preview && Array.isArray(preview.groups) ? preview.groups[idx] : null;
     const nurse = (state.rcNurses || []).find((n) => Number(n.id) === Number(nurseId));
     if (!group || !nurse) { toast("护士或分组不存在，请重新生成预览", "err"); return; }
-    const allNurseNames = new Set((state.rcNurses || []).map((n) => n.name.replace(/\s+/g, "")));
-    const rawNames = (group.ocr_names || []).filter((n) => n && n !== RC_UNKNOWN_SIGNER && n !== RC_PENDING_SIGNER && n !== nurse.name && !allNurseNames.has(n.replace(/\s+/g, "")));
+    const isCombined = Boolean(group.combined_signer) || (group.ocr_names || []).some((n) => rcIsCombinedRosterName(n, state.rcNurses));
+    const rawNames = isCombined ? [] : rcLearnableAliases(group, nurse.name);
     if (rawNames.length) {
       try {
         const res = await apiJson(`/api/nurses/${nurse.id}`, "PATCH", { add_aliases: rawNames });
@@ -3429,9 +3482,9 @@
     group.candidates = [];
     group.match_note = rawNames.length
       ? `OCR 识别为“${rawNames.join("、")}”，已由护士长对应到名单“${nurse.name}”，下次识别将自动匹配`
-      : `已指定责任人为“${nurse.name}”`;
+      : (isCombined ? `已仅对本组指定责任人为“${nurse.name}”（双人签名不会记为单人别名）` : `已指定责任人为“${nurse.name}”`);
     rcNormalizePreview();
-    toast(rawNames.length ? `已对应到“${nurse.name}”，并记住该 OCR 写法` : `已对应到“${nurse.name}”`);
+    toast(rawNames.length ? `已对应到“${nurse.name}”，并记住该 OCR 写法` : (isCombined ? `已指定责任人为“${nurse.name}”（双人签名不记为单人别名）` : `已对应到“${nurse.name}”`));
     renderRectification();
   }
   async function rcAssignFindingToNurse(idx, findingId, nurseId) {
@@ -3464,7 +3517,7 @@
     const group = preview && Array.isArray(preview.groups) ? preview.groups[idx] : null;
     if (!group) { toast("分组不存在，请重新生成预览", "err"); return; }
     const suggested = group.signer && group.signer !== RC_UNKNOWN_SIGNER && group.signer !== RC_PENDING_SIGNER ? group.signer : "";
-    const ocrNames = (group.ocr_names || []).filter((n) => n && n !== RC_UNKNOWN_SIGNER && n !== RC_PENDING_SIGNER);
+    const ocrNames = rcLearnableAliases(group, "");
     openModal({
       title: "新建护士并对应本组",
       body: `<div class="modal-note">将把该护士加入“护士名单”，并把本组 ${Number(group.finding_count) || (group.findings || []).length} 条问题对应到该护士${ocrNames.length ? `；若姓名与 OCR 识别结果不同，将自动记住 OCR 写法“${esc(ocrNames.join("、"))}”，下次自动匹配` : ""}。</div>
@@ -3476,7 +3529,7 @@
         mask.querySelector("#rcNewNurseSubmit").addEventListener("click", async () => {
           const name = String((input && input.value) || "").trim();
           if (!name) { toast("请输入护士姓名", "err"); return; }
-          const aliases = ocrNames.filter((n) => n !== name);
+          const aliases = rcLearnableAliases(group, name);
           try {
             const res = await apiJson("/api/nurses", "POST", { name, aliases });
             state.rcNurses = res.nurses || [];
@@ -3730,7 +3783,12 @@
         const docs = (state.caseData && state.caseData.documents) || [];
         if (docId && docs.some((d) => Number(d.id) === docId)) {
           const viewChanged = Number(docId) !== Number(state.selectedDocId) || pg !== Number(state.pageIndex);
-          if (viewChanged) await loadPageDetail(docId, pg);
+          if (viewChanged) {
+            const loaded = await loadPageDetail(docId, pg);
+            if (!loaded) return;
+          } else {
+            ++pageLoadSeq;
+          }
           updatePreviewPanel(!viewChanged);
         } else {
           toast("该证据文书已不存在或已删除", "err");
