@@ -1070,6 +1070,7 @@ class V8Store:
         self.conn = sqlite3.connect(str(paths.db_path), check_same_thread=False)
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
+        self._migrate_legacy_audit_stamps()
         self.skills = MarkdownCollection(paths.skills_dir, paths.versions_dir / "skills", "skill")
         self.knowledge = MarkdownCollection(paths.knowledge_dir, paths.versions_dir / "knowledge", "knowledge")
         _write_skill_files(paths, self.skills)
@@ -1330,10 +1331,56 @@ class V8Store:
         return stamp
 
     def audit_input_stamp(self, case: dict[str, Any], docs: list[dict[str, Any]]) -> str:
-        """绑定本次送审的病例信息、文书集合、启用的技能/知识/模型配置，不能用秒级时间推断全量完成。"""
-        base = self._legacy_audit_input_stamp(case, docs)
-        rules = self.audit_rules_stamp()
-        return "v2:" + hashlib.sha256(json.dumps([base, rules]).encode("utf-8")).hexdigest()
+        """绑定本次送审的病例信息与文书集合（不含规则/模型配置），仅在病例或文书变更时触发“变更待审”。"""
+        return self._legacy_audit_input_stamp(case, docs)
+
+    def _migrate_legacy_audit_stamps(self) -> int:
+        """一次性迁移历史全量审核指纹：
+        1. 旧版 v2: 指纹混入了知识库/技能/模型配置，规则更新或升级后会导致未变动的已全审病例误标“变更待审”；
+        2. 更早版本的全量审核记录未写入 input_stamp，导致未变动的已全审病例一直显示“部分审核”。
+        仅对“已成功全量审核、纳入全部页面、当前文书总页数一致且审核后病例与文书均无新增/修改”的记录回填当前病例+文书指纹。
+        """
+        with self._lock:
+            ver_row = self.conn.execute("PRAGMA user_version").fetchone()
+            version = int(ver_row[0] or 0) if ver_row else 0
+            if version >= 1:
+                return 0
+            migrated = 0
+            cases = self._rows("SELECT * FROM case_group")
+            for case in cases:
+                cid = int(case["id"])
+                full = self._one(
+                    "SELECT id, input_stamp, pages_included, pages_total, created_at, finished_at FROM audit_run "
+                    "WHERE case_id = ? AND status = 'ok' AND document_id IS NULL ORDER BY id DESC LIMIT 1",
+                    (cid,),
+                )
+                if not full:
+                    continue
+                stored_stamp = str(full.get("input_stamp") or "")
+                if stored_stamp and not stored_stamp.startswith("v2:"):
+                    continue
+                docs = self.list_documents(cid)
+                if not docs:
+                    continue
+                pages_total = int(full.get("pages_total") or 0)
+                pages_included = int(full.get("pages_included") or 0)
+                if pages_total <= 0 or pages_total != pages_included:
+                    continue
+                if sum(int(d.get("page_count") or 0) for d in docs) != pages_total:
+                    continue
+                run_time = str(full.get("finished_at") or full.get("created_at") or "")
+                if not run_time:
+                    continue
+                if str(case.get("updated_at") or "") > run_time:
+                    continue
+                if any(str(d.get("created_at") or "") > run_time for d in docs):
+                    continue
+                new_stamp = self.audit_input_stamp(case, docs)
+                self.conn.execute("UPDATE audit_run SET input_stamp = ? WHERE id = ?", (new_stamp, int(full["id"])))
+                migrated += 1
+            self.conn.execute("PRAGMA user_version = 1")
+            self.conn.commit()
+            return migrated
 
     def audit_content_stamp(self, case_id: int) -> str:
         """当前病例与全部文书（含页文本）的内容指纹，用于防止审核期间移动/删除文书后写回旧结果。"""
@@ -1376,11 +1423,7 @@ class V8Store:
         if docs and full and full["input_stamp"]:
             current = self._one("SELECT * FROM case_group WHERE id = ?", (case_id,)) or {}
             stored_stamp = str(full["input_stamp"] or "")
-            compatible = stored_stamp == self.audit_input_stamp(current, docs)
-            if not compatible and not stored_stamp.startswith("v2:"):
-                # 兼容升级前不含规则/模型指纹的历史审核记录，避免升级后所有旧病例误显示“变更待审”
-                compatible = stored_stamp == self._legacy_audit_input_stamp(current, docs)
-            if not compatible:
+            if stored_stamp != self.audit_input_stamp(current, docs):
                 coverage = "changed"
             elif full["pages_total"] and full["pages_total"] == full["pages_included"]:
                 coverage = "full"
@@ -1579,6 +1622,8 @@ class V8Store:
             doc = self._one("SELECT id, case_id, title FROM document WHERE id = ?", (document_id,))
             sets = ", ".join(f"{k} = ?" for k in allowed)
             self.conn.execute(f"UPDATE document SET {sets} WHERE id = ?", tuple(allowed.values()) + (document_id,))
+            if doc is not None:
+                self.conn.execute("UPDATE case_group SET updated_at = ? WHERE id = ?", (now_iso(), int(doc["case_id"])))
             if doc is not None and "title" in allowed:
                 new_title = str(allowed["title"])
                 # 问题/关联位置中的旧文书名同步更新，避免整改位置与打印页眉继续使用旧名
@@ -1692,6 +1737,8 @@ class V8Store:
                         row_title = _norm_finding_text(row["document_title"])
                         if not remaining_docs or (row_title and row_title == deleted_title and deleted_title not in remaining_titles):
                             self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
+            if doc is not None:
+                self.conn.execute("UPDATE case_group SET updated_at = ? WHERE id = ?", (now_iso(), int(doc["case_id"])))
             self.conn.commit()
             stored_path = str(doc["stored_path"] or "") if doc is not None else ""
         self._remove_document_files(document_id, stored_path)

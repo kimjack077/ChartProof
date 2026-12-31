@@ -270,7 +270,7 @@
     });
     return opts.join("");
   }
-  // 卡片颜色规则：红=存在待确认的高风险问题；绿=已全部确认（或无问题）无需处理；
+  // 卡片颜色规则：红=存在待确认的高风险问题；绿=已全审且问题均已确认/忽略（或无问题）无需处理；
   // 橙=仍有待确认问题但暂无高风险；灰=未审核/未覆盖全部文书且无待确认问题。
   function caseRisk(c) {
     const total = Number(c.findings_total || 0);
@@ -303,7 +303,7 @@
     let extra = "";
     if (risk.coverage && risk.coverage !== "full") {
       const coverageLabel = risk.coverage === "changed" ? "变更待审" : risk.coverage === "none" ? "未审核" : "部分审核";
-      extra = `<span class="case-coverage">${coverageLabel}</span>`;
+      if (coverageLabel !== risk.label) extra = `<span class="case-coverage">${coverageLabel}</span>`;
     }
     const symbol = { high: "high", low: "alert", done: "check", unreviewed: "clock" }[risk.key];
     return `<span class="risk-tag" title="${esc(risk.desc)}">${symbol ? icon(symbol, 13) : ""}${esc(risk.label)}${risk.count ? ` ${risk.count} 条` : ""}</span>${extra}`;
@@ -970,7 +970,7 @@
             <div class="case-legend" aria-label="病例卡片颜色说明">
               <span class="case-legend-chip legend-high" title="存在待确认的高严重度问题"><i></i>高风险待确认</span>
               <span class="case-legend-chip legend-low" title="仍有待确认的非高风险问题"><i></i>有待确认问题</span>
-              <span class="case-legend-chip legend-done" title="所有问题均已确认或忽略，或未发现问题"><i></i>已全部确认</span>
+              <span class="case-legend-chip legend-done" title="所有问题均已确认或忽略，或未发现问题"><i></i>已确认/忽略</span>
               <span class="case-legend-chip legend-unreviewed" title="未审核、部分审核或变更待审"><i></i>未审核或待全审</span>
             </div>
           </div>

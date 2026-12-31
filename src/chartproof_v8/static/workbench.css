@@ -120,7 +120,7 @@
 .case-grid { grid-template-columns: repeat(auto-fill, minmax(min(100%, 246px), 1fr)); }
 .case-list { gap: 8px; grid-template-columns: minmax(0, 1fr); }
 
-/* 病例卡片按处理状态着色：红=高风险待确认，橙=仍有待确认问题，绿=已全部确认，灰=未审核/待全审。
+/* 病例卡片按处理状态着色：红=高风险待确认，橙=仍有待确认问题，绿=已全审且已确认/忽略或无问题，灰=未审核/待全审。
    左侧色条、边框、浅色底和状态标签同时着色，扫一眼就能分出哪些卡片还需要处理。 */
 .case-entry {
   --risk: #9aa8b8; --risk-ink: #4d6076; --risk-border: #dbe3ec; --risk-bg-1: #f8fafc; --risk-bg-2: #fdfefe; --risk-soft: #f1f4f8; --risk-glow: rgb(71 84 103 / .08);

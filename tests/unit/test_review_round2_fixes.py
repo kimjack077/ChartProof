@@ -119,7 +119,7 @@ def test_duplicate_timestamps_counted_from_parsed_records_and_key_events_snippet
     assert "duplicate_timestamps_count" not in inline_only.metrics
 
 
-def test_audit_stamp_tracks_knowledge_changes_and_keeps_legacy_records_compatible(tmp_path):
+def test_audit_stamp_ignores_rule_changes_and_migrates_legacy_stamps(tmp_path):
     paths, store = _store(tmp_path)
     try:
         cid = store.create_case({"patient_name": "规则指纹样例"})["id"]
@@ -138,30 +138,84 @@ def test_audit_stamp_tracks_knowledge_changes_and_keeps_legacy_records_compatibl
         store.finish_audit_run(run_id, status="ok", pages_total=1, pages_included=1, total_tokens=10)
         assert store.case_stats(cid)["audit_coverage"] == "full"
 
+        # 知识库/技能规则更新不应把已全审病例打回“变更待审”
         entry = store.knowledge.list()[0]
         store.knowledge.save(entry["id"], body=(entry.get("body") or "") + "\n- 新增审核规则")
+        assert store.case_stats(cid)["audit_coverage"] == "full"
+
+        # 病例关键信息或文书变动仍应触发“变更待审”
+        store.update_document(doc_id, {"doc_type": "HL"})
         assert store.case_stats(cid)["audit_coverage"] == "changed"
 
-        # 升级前写入的旧指纹（不含规则/模型配置）继续视为与当前输入匹配，不误报“变更待审”
-        legacy_cid = store.create_case({"patient_name": "历史审核样例"})["id"]
-        legacy_doc = store.add_document(
-            legacy_cid,
+        # 模拟旧库：包含 (1) 旧版 v2: 规则指纹未变动病例、(2) 早期空指纹未变动病例、(3) 早期空指纹但后续补传文书病例
+        v2_cid = store.create_case({"patient_name": "旧v2全审样例"})["id"]
+        store.add_document(
+            v2_cid,
             title="待产记录",
             doc_type="DC",
-            original_name="待产记录.pdf",
-            stored_path="originals/待产记录.pdf",
+            original_name="v2.pdf",
+            stored_path="originals/v2.pdf",
+            page_count=2,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "p1", "blocks": []}, {"page_index": 2, "text": "p2", "blocks": []}],
+        )
+        v2_run = store.create_audit_run(v2_cid, input_stamp="v2:deadbeef_old_rules_hash")
+        store.finish_audit_run(v2_run, status="ok", pages_total=2, pages_included=2, total_tokens=10)
+
+        empty_cid = store.create_case({"patient_name": "早期无指纹全审样例"})["id"]
+        store.add_document(
+            empty_cid,
+            title="待产记录",
+            doc_type="DC",
+            original_name="empty.pdf",
+            stored_path="originals/empty.pdf",
             page_count=1,
             parse_note="",
-            pages=[{"page_index": 1, "text": "08:00 胎心140", "blocks": []}],
+            pages=[{"page_index": 1, "text": "p1", "blocks": []}],
         )
-        legacy_docs = store.list_documents(legacy_cid)
-        legacy_stamp = V8Store._legacy_audit_input_stamp(legacy_doc and (store.get_case(legacy_cid) or {}), legacy_docs)
-        legacy_run = store.create_audit_run(legacy_cid, input_stamp=legacy_stamp)
-        store.finish_audit_run(legacy_run, status="ok", pages_total=1, pages_included=1, total_tokens=10)
-        assert doc_id and legacy_doc
-        assert store.case_stats(legacy_cid)["audit_coverage"] == "full"
+        empty_run = store.create_audit_run(empty_cid, input_stamp="")
+        store.finish_audit_run(empty_run, status="ok", pages_total=1, pages_included=1, total_tokens=10)
+
+        partial_cid = store.create_case({"patient_name": "后续补传文书样例"})["id"]
+        store.add_document(
+            partial_cid,
+            title="待产记录1",
+            doc_type="DC",
+            original_name="p1.pdf",
+            stored_path="originals/p1.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "p1", "blocks": []}],
+        )
+        partial_run = store.create_audit_run(partial_cid, input_stamp="")
+        store.finish_audit_run(partial_run, status="ok", pages_total=1, pages_included=1, total_tokens=10)
+        store.add_document(
+            partial_cid,
+            title="待产记录2",
+            doc_type="DC",
+            original_name="p2.pdf",
+            stored_path="originals/p2.pdf",
+            page_count=1,
+            parse_note="",
+            pages=[{"page_index": 1, "text": "p2", "blocks": []}],
+        )
+
+        # 重置 user_version=0 模拟从旧版升级重启
+        store.conn.execute("PRAGMA user_version = 0")
+        store.conn.commit()
     finally:
         store.close()
+
+    migrated_store = V8Store(paths)
+    try:
+        assert migrated_store.case_stats(v2_cid)["audit_coverage"] == "full"
+        assert migrated_store.case_stats(empty_cid)["audit_coverage"] == "full"
+        assert migrated_store.case_stats(partial_cid)["audit_coverage"] == "partial"
+        # 迁移完成后修改病例信息应立即变为 changed
+        migrated_store.update_case(v2_cid, {"department": "变更科室"})
+        assert migrated_store.case_stats(v2_cid)["audit_coverage"] == "changed"
+    finally:
+        migrated_store.close()
 
 
 def test_finding_match_strips_only_document_tag_prefixes_not_event_time_anchors():

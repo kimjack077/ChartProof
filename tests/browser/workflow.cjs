@@ -36,7 +36,7 @@ async function checkWorkbench(page) {
   assert.match(await page.locator('.metric-pending').innerText(), /涉及 2 个病例/);
   assert.match(await page.locator('.metric-high').innerText(), /2 条/);
   assert.equal(await page.locator('.pcase').count(), 24);
-  assert.match(await page.locator('.case-legend').innerText(), /高风险待确认[\s\S]*有待确认问题[\s\S]*已全部确认[\s\S]*未审核或待全审/);
+  assert.match(await page.locator('.case-legend').innerText(), /高风险待确认[\s\S]*有待确认问题[\s\S]*已确认\/忽略[\s\S]*未审核或待全审/);
   const highCard = await riskVisuals(page, '优先复核');
   const lowCard = await riskVisuals(page, '已全审');
   const grayCard = await riskVisuals(page, '后来变更');
