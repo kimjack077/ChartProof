@@ -496,25 +496,58 @@ def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: in
     return ""
 
 
+def _extract_cell_date_part(cell_value: str) -> str:
+    """从日期/日期时间单元格中提取日期片段（不含时分），未含日期返回空串。"""
+    raw = (cell_value or "").strip()
+    if not raw:
+        return ""
+    m_ts = _TS_FULL_RE.search(raw)
+    if m_ts:
+        yd = _valid_date(int(m_ts.group(1)), int(m_ts.group(2)), int(m_ts.group(3)))
+        if yd:
+            return f"{yd[0]:04d}-{yd[1]:02d}-{yd[2]:02d}"
+    fm = _FULL_DATE_ANY_RE.search(re.sub(r"\s+", "", raw))
+    if fm:
+        yd = _valid_date(int(fm.group(1)), int(fm.group(2)), int(fm.group(3)))
+        if yd:
+            return f"{yd[0]:04d}-{yd[1]:02d}-{yd[2]:02d}"
+    m_cn = _TS_CN_MD_RE.search(raw) or re.search(r"(?<!\d)(\d{1,2})\s*月\s*(\d{1,2})\s*日?", raw)
+    if m_cn and _valid_date(2000, int(m_cn.group(1)), int(m_cn.group(2))):
+        return f"{int(m_cn.group(1))}月{int(m_cn.group(2))}日"
+    m_md = _TS_MD_RE.search(raw) or re.search(r"(?<!\d)(\d{1,2})[-/.](\d{1,2})(?!\d)", raw)
+    if m_md and _valid_date(2000, int(m_md.group(1)), int(m_md.group(2))):
+        return f"{int(m_md.group(1)):02d}-{int(m_md.group(2)):02d}"
+    return ""
+
+
 def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], default_year: int | None = None, previous: tuple[int, int, int] | None = None) -> list[str]:
     """把 Markdown 表格的每行还原为“时间戳 + 列名=值”，避免只有数值而丢失列名。"""
     date_idx = next((i for i, h in enumerate(headers) if "日期" in h), None)
     time_idx = next((i for i, h in enumerate(headers) if "时间" in h and "日期" not in h), None)
     skip_idx = {i for i in (date_idx, time_idx) if i is not None}
     base_year = int(default_year) if default_year else _default_year()
-    # 合并日期单元格在 Markdown 文本中表现为后续行日期列为空：向下继承同组日期，
-    # 否则同组 08/09/10 点记录只会留下每个日期组的第一行。
+    # 合并日期单元格在 Markdown 文本中表现为后续行日期列为空，或在合并“日期时间”列中仅写了时分（如 09:00）：
+    # 向下继承同组日期，避免覆盖上一行日期导致同日后续时间行被丢弃。
     effective_rows = [list(row) for row in rows]
     if date_idx is not None:
         last_date = ""
+        last_date_part = ""
         for row in effective_rows:
             cell_value = row[date_idx].strip() if date_idx < len(row) else ""
             if cell_value:
-                last_date = cell_value
+                date_part = _extract_cell_date_part(cell_value)
+                if date_part:
+                    last_date = cell_value
+                    last_date_part = date_part
+                elif last_date_part and re.search(r"\d{1,2}[:：]\d{2}", cell_value):
+                    while len(row) <= date_idx:
+                        row.append("")
+                    row[date_idx] = f"{last_date_part} {cell_value}"
+                    last_date = row[date_idx]
             elif last_date:
                 while len(row) <= date_idx:
                     row.append("")
-                row[date_idx] = last_date
+                row[date_idx] = last_date_part if (time_idx is not None and last_date_part) else last_date
     full_marks: list[tuple[int, tuple[int, int, int]]] = []
     yearless_items: list[tuple[int, int, int]] = []
     if date_idx is not None:

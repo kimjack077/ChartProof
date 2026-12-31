@@ -35,10 +35,20 @@ CATEGORY_TO_DOC_TYPES: dict[str, list[str]] = {
     "医嘱执行": ["YZ"],
     "护理记录单": ["HL", "BZ", "DC", "CC", "FM"],
     "危重护理记录单": ["BZ"],
+    "生命体征记录单": ["TZ"],
+    "血糖记录单": ["XT"],
+    "分娩安全核查记录": ["HC"],
     "手术安全核查记录": ["HC"],
-    "手术清点记录": ["HC"],
-    "其他": ["TZ", "XT", "DC", "CC", "FM", "XSE", "CY", "BZ", "TW", "HC"],
-    "总原则": ["TW", "YZ", "HL", "BZ", "HC", "TZ", "XT", "DC", "CC", "FM", "XSE", "CY"],
+    "催产引产记录": ["CY"],
+    "分娩记录": ["FM"],
+    "待产记录": ["DC"],
+    "产程记录": ["CC"],
+    "出生记录": ["XSE"],
+    "手术清点记录": ["*"],
+    "其他": ["*"],
+    "总原则": ["*"],
+    "PDA管理": ["*"],
+    "信息系统功能": ["*"],
 }
 
 
@@ -90,6 +100,11 @@ class KbChunk:
         return f"[{self.chunk_id} | {self.source_name} / {loc} | 适用文书：{scope}] {self.text}"
 
 
+def _chunk_index_text(chunk: KbChunk) -> str:
+    """构造条款统一检索文本：包含标题(source_name)、分类、正文与标签。"""
+    return f"{chunk.source_name} {chunk.category} {chunk.text} {' '.join(chunk.tags)}"
+
+
 class KbRagService:
     """本地护理规范/评价标准知识库与检索器（纯内存 + 可选 SQLite 持久化）。"""
 
@@ -125,7 +140,7 @@ class KbRagService:
             self._fts_conn.executemany(
                 "INSERT INTO kb_token_fts (chunk_id, tokens) VALUES (?, ?)",
                 [
-                    (c.chunk_id, " ".join(sorted(set(_tokenize_zh(f"{c.category} {c.text} {' '.join(c.tags)}")))))
+                    (c.chunk_id, " ".join(sorted(set(_tokenize_zh(_chunk_index_text(c))))))
                     for c in self._chunks
                 ],
             )
@@ -199,7 +214,7 @@ class KbRagService:
         by_id = {c.chunk_id: c for c in self._chunks}
         for c in chunks:
             if not c.tags:
-                c.tags = detect_event_tags(c.text)
+                c.tags = detect_event_tags(f"{c.source_name} {c.category} {c.text}")
             by_id[c.chunk_id] = c
             if self.conn is not None:
                 self.conn.execute(
@@ -322,23 +337,24 @@ class KbRagService:
     def chunks(self) -> list[KbChunk]:
         return list(self._chunks)
 
-    def retrieve(
+    def retrieve_scored(
         self,
         *,
         query_text: str = "",
         doc_types: list[str] | None = None,
         event_tags: list[str] | None = None,
-        top_k: int = 8,
-    ) -> list[KbChunk]:
-        """综合文书类型 + 事件标签 + FTS5 全文检索 + 关键词重合度检索 Top-K 条款。"""
+        fts_limit: int = 40,
+    ) -> list[tuple[float, KbChunk, bool]]:
+        """综合文书类型 + 事件标签/自定义标签 + FTS5 全文检索 + 关键词重合度打分，返回 (score, chunk, has_signal) 降序列表。"""
         if not self._chunks:
             return []
         raw_doc_types = [str(d).strip().upper() for d in (doc_types or []) if str(d).strip()]
         doc_set = {d for d in raw_doc_types if d != "*"}
         unrestricted = not raw_doc_types or "*" in raw_doc_types
         tag_set = set(event_tags or []) | set(detect_event_tags(query_text))
+        q_lower = (query_text or "").lower()
         q_tokens = set(_tokenize_zh(query_text))
-        chunk_tokens = {c.chunk_id: set(_tokenize_zh(f"{c.category} {c.text} {' '.join(c.tags)}")) for c in self._chunks}
+        chunk_tokens = {c.chunk_id: set(_tokenize_zh(_chunk_index_text(c))) for c in self._chunks}
         df: dict[str, int] = {}
         for tokens in chunk_tokens.values():
             for tok in tokens:
@@ -376,14 +392,14 @@ class KbRagService:
                 try:
                     fts_rows = self._fts_conn.execute(
                         "SELECT chunk_id, bm25(kb_token_fts) AS rank FROM kb_token_fts WHERE kb_token_fts MATCH ? ORDER BY rank LIMIT ?",
-                        (fts_query, max(top_k * 3, 30)),
+                        (fts_query, max(fts_limit, 30)),
                     ).fetchall()
                     for pos, row in enumerate(fts_rows):
                         fts_scores[str(row[0])] = max(0.5, 3.0 - pos * 0.12)
                 except Exception:  # noqa: BLE001
                     fts_scores = {}
 
-        scored: list[tuple[float, KbChunk]] = []
+        scored: list[tuple[float, KbChunk, bool]] = []
         for chunk in self._chunks:
             score = 0.0
             # 文书类型命中：专科条款加分，不属于当前文书类型的专科条款降权（不再只给 0 分），通配条款低权重
@@ -396,23 +412,49 @@ class KbRagService:
                     score += 1.0
                 elif specific_types:
                     score -= 2.5
-            # 事件标签命中（高权重）
-            overlap_tags = tag_set & set(chunk.tags)
-            if overlap_tags:
-                score += 3.5 * len(overlap_tags)
+            # 事件标签 + 用户自定义标签命中（递减上限，避免多标签条款无限叠加压过精准条款）
+            chunk_tags = {str(t).strip() for t in (chunk.tags or []) if str(t).strip()}
+            overlap_tags = tag_set & chunk_tags
+            custom_tag_hits = {
+                t for t in chunk_tags
+                if t not in overlap_tags and len(t) >= 2 and q_lower and t.lower() in q_lower
+            }
+            all_overlap_tags = overlap_tags | custom_tag_hits
+            if all_overlap_tags:
+                score += min(7.0, 3.5 + 1.75 * (len(all_overlap_tags) - 1))
             # FTS5 全文检索加分
-            if chunk.chunk_id in fts_scores:
+            fts_hit = chunk.chunk_id in fts_scores
+            if fts_hit:
                 score += fts_scores[chunk.chunk_id]
             # 关键词重合度
+            overlap_tok = 0
             if q_tokens:
                 overlap_tok = len(q_tokens & chunk_tokens.get(chunk.chunk_id, set()))
                 if overlap_tok:
                     score += min(6.0, overlap_tok * 0.45)
+            has_signal = bool(all_overlap_tags or fts_hit or overlap_tok)
             if score > 0:
-                scored.append((score, chunk))
+                scored.append((score, chunk, has_signal))
 
         scored.sort(key=lambda item: (-item[0], item[1].chunk_id))
-        return [c for _, c in scored[:top_k]]
+        return scored
+
+    def retrieve(
+        self,
+        *,
+        query_text: str = "",
+        doc_types: list[str] | None = None,
+        event_tags: list[str] | None = None,
+        top_k: int = 8,
+    ) -> list[KbChunk]:
+        """综合文书类型 + 事件标签 + FTS5 全文检索 + 关键词重合度检索 Top-K 条款。"""
+        scored = self.retrieve_scored(
+            query_text=query_text,
+            doc_types=doc_types,
+            event_tags=event_tags,
+            fts_limit=max(top_k * 3, 30),
+        )
+        return [c for _, c, _ in scored[:top_k]]
 
 
 __all__ = ["KbChunk", "KbRagService", "detect_event_tags"]

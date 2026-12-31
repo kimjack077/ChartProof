@@ -333,10 +333,11 @@ def test_kb_seed_only_enables_mapped_and_strips_dev_notes(tmp_path):
         entries = store.knowledge.list()
         enabled = [e for e in entries if e["enabled"]]
         assert len(entries) == 103
-        assert len(enabled) == 27
-        # 系统补充的 8 条 mapped 规则覆盖此前启用数为 0 的五类文书
+        # v3 对齐后默认启用 24 条 mapped 规则（停用 7 条与纯文本技能冲突的条款，补齐 HL 3 条 + YZ 1 条）
+        assert len(enabled) == 24
+        # 覆盖全部 12 类文书（含 CY/FM/DC/CC/XSE 与 HL）
         enabled_types = {t for e in enabled for t in (e.get("doc_types") or [])}
-        assert {"CY", "FM", "DC", "CC", "XSE"} <= enabled_types
+        assert {"TW", "YZ", "HL", "BZ", "TZ", "XT", "HC", "CY", "FM", "DC", "CC", "XSE"} <= enabled_types
         qs96 = store.knowledge.get("QS-96")
         assert qs96 and qs96["enabled"] is True and "CY" in (qs96.get("doc_types") or [])
         qs02 = store.knowledge.get("QS-02")

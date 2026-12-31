@@ -410,8 +410,13 @@ def test_build_preview_splits_unknown_and_unlocated_groups_and_blocks_export(tmp
             rectification.export_rectification(paths, store, "pdf", [{"name": rectification.UNKNOWN_SIGNER, "finding_ids": [findings_a[0]["id"]]}])
         assert rectification.match_signer_to_roster(rectification.PENDING_SIGNER, [])["status"] == rectification.MATCH_UNLOCATED
 
-        # 人工指定护士后可以正常导出
+        # 未持久化指定责任人前，即使传入有效名单护士也不能直接导出
         group = _assign(nurse, pending["findings"])
+        with pytest.raises(ValueError, match="责任人归属已变化或尚未确认"):
+            rectification.export_rectification(paths, store, "pdf", [group])
+
+        # 人工指定护士并持久化后可以正常导出
+        group = _assign(nurse, pending["findings"], store=store)
         pdf, _ct, filename = rectification.export_rectification(paths, store, "pdf", [group])
         assert pdf.startswith(b"%PDF") and "张甲" in filename
     finally:
@@ -579,9 +584,12 @@ def test_build_preview_ambiguous_and_unmatched_roster_groups(tmp_path, monkeypat
         store.close()
 
 
-def _assign(nurse, rows):
+def _assign(nurse, rows, store: V8Store | None = None):
+    finding_ids = [f["id"] for f in rows]
+    if store is not None and finding_ids and nurse.get("id"):
+        store.assign_findings_nurse(finding_ids, nurse["id"])
     return {
-        "name": nurse["name"], "roster_id": nurse["id"], "finding_ids": [f["id"] for f in rows],
+        "name": nurse["name"], "roster_id": nurse["id"], "finding_ids": finding_ids,
         "stamps": {str(f["id"]): f["stamp"] for f in rows},
     }
 
@@ -621,7 +629,7 @@ def test_export_rectification_single_signer_per_pdf_and_combined(tmp_path):
         zhang, li = store.create_nurse("张三"), store.create_nurse("李四")
         rows_a = _accepted_preview_rows(paths, store, findings_a)
         rows_b = _accepted_preview_rows(paths, store, findings_b)
-        groups = [_assign(zhang, rows_a), _assign(li, rows_b)]
+        groups = [_assign(zhang, rows_a, store=store), _assign(li, rows_b, store=store)]
         data, content_type, filename = rectification.export_rectification(paths, store, "zip", groups)
         assert content_type == "application/zip" and filename.startswith("整改通知单_") and filename.endswith(".zip")
         zf = zipfile.ZipFile(__import__("io").BytesIO(data))
@@ -689,7 +697,7 @@ def test_export_rectification_multipage_keeps_single_signer_on_every_page(tmp_pa
             paths,
             store,
             "pdf",
-            [_assign(store.create_nurse("张三"), _accepted_preview_rows(paths, store, findings))],
+            [_assign(store.create_nurse("张三"), _accepted_preview_rows(paths, store, findings), store=store)],
         )
         pages = _pdf_pages_text(data)
         assert len(pages) >= 2
@@ -767,6 +775,11 @@ def test_rectification_api_routes(tmp_path):
         nurse = json.loads(body)["created"][0]
         group = _assign(nurse, payload["groups"][0]["findings"])
         request = {"mode": "pdf", "groups": [group], "statuses": payload["statuses"]}
+        # 尚未持久化指定责任人时，不能把未识别问题随意指给任意护士导出
+        status, _headers, body = call_raw("/api/rectification/pdf", request)
+        assert status == 400 and "责任人归属" in json.loads(body)["error"]
+        status, _headers, body = call_raw("/api/rectification/assign", {"finding_ids": [fid], "nurse_id": nurse["id"]})
+        assert status == 200 and json.loads(body)["ok"]
         status, headers, body = call_raw("/api/rectification/pdf", request)
         assert status == 200 and body.startswith(b"%PDF")
         assert headers.get("Content-Type", "").startswith("application/pdf")
@@ -1153,3 +1166,313 @@ def test_store_migrates_legacy_finding_table_without_status_updated_at(tmp_path)
         assert rectification._finding_status_time(legacy) == legacy["created_at"]
     finally:
         reopened.close()
+
+
+def test_manual_signer_assignment_persists_across_previews_renames_deletes_and_reaudit(tmp_path, monkeypatch):
+    """手动指定责任人（整组或逐条）持久化到 finding.assigned_nurse_id，切页/重新预览/改名/重审均沿用，删护士或清除后回退自动识别。"""
+    import sqlite3
+
+    paths = _new_paths(tmp_path)
+    store = V8Store(paths)
+    try:
+        zhang = store.create_nurse("张甲")
+        li = store.create_nurse("李乙")
+        blocks = [
+            {"text": "胎心140", "bbox": [0.10, 0.12, 0.30, 0.14]},
+            {"text": "脉搏90", "bbox": [0.10, 0.50, 0.30, 0.52]},
+        ]
+        case_a, doc_a, findings_a = _seed_case(
+            store,
+            patient="持久患者甲",
+            blocks=blocks,
+            findings=[
+                {"severity": "高", "category": "记录规范", "title": "未识别问题一", "evidence": "胎心140"},
+                {"severity": "中", "category": "记录规范", "title": "未识别问题二", "evidence": "脉搏90"},
+            ],
+        )
+        case_b, doc_b, findings_b = _seed_case(
+            store,
+            patient="持久患者乙",
+            blocks=[{"text": "血压120", "bbox": [0.10, 0.12, 0.30, 0.14]}],
+            findings=[{"severity": "中", "category": "记录规范", "title": "已识别问题", "evidence": "血压120"}],
+        )
+        for f in findings_a + findings_b:
+            store.update_finding_status(f["id"], "accepted")
+
+        def fake_get_page_signers(_paths, _store, document_id, page_index, *, refresh=False, memory=None):
+            if int(document_id) == int(doc_b):
+                return _row_signers([("张甲", 100.0)])
+            return {"row_signers": [], "bottom_signers": [], "page_width": 600.0, "page_height": 800.0}
+
+        monkeypatch.setattr(rectification, "get_page_signers", fake_get_page_signers)
+
+        # 初次预览：case_a 的两条问题均未识别签名
+        p0 = rectification.build_rectification_preview(paths, store, [case_a["id"], case_b["id"]])
+        assert p0["summary"]["unknown_findings"] == 2
+        unknown_group = next(g for g in p0["groups"] if g["unknown"])
+        stamp_before = {f["id"]: f["stamp"] for f in unknown_group["findings"]}
+
+        # 整组指定给张甲，再把第二条单独改派给李乙
+        f1_id, f2_id = findings_a[0]["id"], findings_a[1]["id"]
+        store.assign_findings_nurse([f1_id, f2_id], zhang["id"])
+        store.assign_findings_nurse([f2_id], li["id"])
+        assert store.get_finding(f1_id)["assigned_nurse_id"] == zhang["id"]
+        assert store.get_finding(f2_id)["assigned_nurse_id"] == li["id"]
+
+        # 指纹不含人工责任人：指定后用旧预览 stamp 立即导出仍可通过校验
+        export_group = {
+            "name": zhang["name"],
+            "roster_id": zhang["id"],
+            "finding_ids": [f1_id],
+            "stamps": {str(f1_id): stamp_before[f1_id]},
+        }
+        pdf_bytes, _ct, _fname = rectification.export_rectification(paths, store, "pdf", [export_group])
+        assert pdf_bytes.startswith(b"%PDF")
+
+        # 模拟离开页面后再次生成预览：不再恢复“未识别签名”，且与 OCR 匹配到同一护士的问题自动合并
+        p1 = rectification.build_rectification_preview(paths, store, [case_a["id"], case_b["id"]])
+        assert p1["summary"]["unknown_findings"] == 0
+        assert p1["summary"]["unlocated_findings"] == 0
+        assert p1["summary"]["unmatched_findings"] == 0
+        groups = {g["signer"]: g for g in p1["groups"]}
+        assert set(groups) == {"张甲", "李乙"}
+        # 张甲组包含 1 条 OCR 识别 + 1 条人工指定，OCR 置信度不被人工项拉低
+        zg = groups["张甲"]
+        assert zg["roster_status"] == "matched" and zg["roster_id"] == zhang["id"]
+        assert zg["finding_count"] == 2
+        assert set(zg["match_types"]) == {"exact", "manual"}
+        assert set(zg["sources"]) == {"row", "manual"}
+        assert zg["confidence"] == 0.93
+        assert "人工指定" in zg["match_note"]
+        # 李乙组仅有 1 条人工指定问题
+        lg = groups["李乙"]
+        assert lg["roster_status"] == "matched" and lg["roster_id"] == li["id"]
+        assert lg["finding_count"] == 1
+        assert lg["match_types"] == ["manual"]
+        assert lg["sources"] == ["manual"]
+        assert lg["confidence"] == 0.0
+        assert lg["findings"][0]["id"] == f2_id and lg["findings"][0]["assigned_nurse_id"] == li["id"]
+
+        # 重审 merge_findings 保留人工指定责任人
+        new_run = store.create_audit_run(case_a["id"])
+        store.merge_findings(
+            case_a["id"],
+            new_run,
+            [{"document_id": doc_a, "page": 1, "severity": "高", "category": "记录规范", "title": "未识别问题一", "evidence": "胎心140"}],
+        )
+        assert store.get_finding(f1_id)["assigned_nurse_id"] == zhang["id"]
+        assert store.get_finding(f2_id)["assigned_nurse_id"] == li["id"]
+
+        # 护士改名后，下次预览自动显示新姓名
+        store.update_nurse(li["id"], name="李乙乙")
+        p2 = rectification.build_rectification_preview(paths, store, [case_a["id"]])
+        assert {g["signer"] for g in p2["groups"]} == {"张甲", "李乙乙"}
+
+        # 清除手动指定后恢复自动识别（变回未识别签名）
+        store.assign_findings_nurse([f2_id], None)
+        assert store.get_finding(f2_id)["assigned_nurse_id"] is None
+        p3 = rectification.build_rectification_preview(paths, store, [case_a["id"]])
+        assert p3["summary"]["unknown_findings"] == 1
+
+        # 删除已指定护士后，自动清理其 assigned_nurse_id，不留悬空引用
+        assert store.delete_nurse(zhang["id"]) is True
+        assert store.get_finding(f1_id)["assigned_nurse_id"] is None
+        p4 = rectification.build_rectification_preview(paths, store, [case_a["id"]])
+        assert p4["summary"]["unknown_findings"] == 2
+    finally:
+        store.close()
+
+    # 兼容旧库自动迁移：缺少 assigned_nurse_id 列时自动补齐
+    conn = sqlite3.connect(str(paths.db_path))
+    try:
+        conn.execute("ALTER TABLE finding DROP COLUMN assigned_nurse_id")
+        conn.commit()
+    finally:
+        conn.close()
+    reopened = V8Store(paths)
+    try:
+        cols = {row["name"] for row in reopened.conn.execute("PRAGMA table_info(finding)").fetchall()}
+        assert "assigned_nurse_id" in cols
+        assert reopened.get_finding(f1_id)["assigned_nurse_id"] is None
+    finally:
+        reopened.close()
+
+
+def test_rectification_assign_api_route(tmp_path):
+    """POST /api/rectification/assign 与 PATCH /api/findings/{id} 持久保存、学习别名及参数校验。"""
+    paths = _new_paths(tmp_path)
+    app = V8App(paths)
+    server = create_server(app, "127.0.0.1", 0)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def call_json(path, payload=None, method="POST"):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, json.loads(resp.read())
+        except urllib.error.HTTPError as exc:
+            return exc.code, json.loads(exc.read())
+
+    try:
+        st, added = call_json("/api/nurses", {"names": ["宋铜铜", "黄蓉"]})
+        assert st == 200
+        song, huang = added["created"][0], added["created"][1]
+        case, _doc_id, findings = _seed_case(
+            app.store,
+            patient="接口指定患者",
+            findings=[
+                {"severity": "高", "category": "记录规范", "title": "问题甲", "evidence": "证据甲"},
+                {"severity": "中", "category": "记录规范", "title": "问题乙", "evidence": "证据乙"},
+            ],
+        )
+        for f in findings:
+            app.store.update_finding_status(f["id"], "accepted")
+        f1, f2 = findings[0]["id"], findings[1]["id"]
+
+        # 整组指定并同步记录别名
+        st, res = call_json(
+            "/api/rectification/assign",
+            {"finding_ids": [f1, f2], "nurse_id": song["id"], "add_aliases": ["守铜铜"]},
+        )
+        assert st == 200 and res["ok"] and res["finding_ids"] == [f1, f2]
+        assert "守铜铜" in res["nurse"]["aliases"]
+
+        # 再次请求预览：已直接归到宋铜铜，不再出现“未识别签名”
+        st, prev = call_json("/api/rectification/preview", {"case_ids": [case["id"]], "statuses": ["accepted"]})
+        assert st == 200 and prev["summary"]["unknown_findings"] == 0
+        assert len(prev["groups"]) == 1 and prev["groups"][0]["signer"] == "宋铜铜"
+
+        # 逐条改派问题乙给黄蓉
+        st, res2 = call_json("/api/rectification/assign", {"finding_ids": [f2], "nurse_id": huang["id"]})
+        assert st == 200 and res2["ok"]
+        st, prev2 = call_json("/api/rectification/preview", {"case_ids": [case["id"]], "statuses": ["accepted"]})
+        assert {g["signer"] for g in prev2["groups"]} == {"宋铜铜", "黄蓉"}
+
+        # 通过 PATCH /api/findings/{id} 单独清除问题乙的手动指定，不改变问题状态
+        st, patched = call_json(f"/api/findings/{f2}", {"assigned_nurse_id": None}, method="PATCH")
+        assert st == 200 and patched["finding"]["status"] == "accepted" and patched["finding"]["assigned_nurse_id"] is None
+
+        # 异常参数校验
+        st, _err = call_json("/api/rectification/assign", {"finding_ids": [], "nurse_id": song["id"]})
+        assert st == 400
+        st, _err = call_json("/api/rectification/assign", {"finding_ids": [999999], "nurse_id": song["id"]})
+        assert st == 400
+        st, _err = call_json("/api/rectification/assign", {"finding_ids": [f1], "nurse_id": 999999})
+        assert st == 404
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        app.close()
+
+
+def test_export_rectification_validates_current_or_persisted_nurse_attribution(tmp_path, monkeypatch):
+    """导出接口 /api/rectification/pdf 必须校验每条问题当前持久化/自动识别责任人，防止越权指派或旧标签页按旧分组导出。"""
+    paths = _new_paths(tmp_path)
+    app = V8App(paths)
+    server = create_server(app, "127.0.0.1", 0)
+    port = int(server.server_address[1])
+    thread = threading.Thread(target=server.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{port}"
+
+    def call_raw(path, payload=None, method="POST"):
+        data = json.dumps(payload).encode("utf-8") if payload is not None else None
+        headers = {"Content-Type": "application/json"} if payload is not None else {}
+        req = urllib.request.Request(base + path, data=data, headers=headers, method=method)
+        try:
+            with urllib.request.urlopen(req, timeout=30) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+
+    try:
+        zhang = app.store.create_nurse("张甲")
+        li = app.store.create_nurse("李乙")
+        wang = app.store.create_nurse("王丙")
+        case, doc_id, findings = _seed_case(
+            app.store,
+            patient="校验患者",
+            blocks=[
+                {"text": "胎心140", "bbox": [0.10, 0.12, 0.30, 0.14]},
+                {"text": "脉搏90", "bbox": [0.10, 0.50, 0.30, 0.52]},
+            ],
+            findings=[
+                {"severity": "高", "category": "记录规范", "title": "自动识别问题", "evidence": "胎心140"},
+                {"severity": "中", "category": "记录规范", "title": "未识别问题", "evidence": "脉搏90"},
+            ],
+        )
+        for f in findings:
+            app.store.update_finding_status(f["id"], "accepted")
+        f_auto, f_unknown = findings[0]["id"], findings[1]["id"]
+
+        def fake_resolve(_paths, _store, finding, *, page_memory=None):
+            if int(finding["id"]) == int(f_auto):
+                return {"name": "张甲", "score": 0.96, "source": "row", "role": "row"}
+            return {"name": rectification.UNKNOWN_SIGNER, "score": 0.0, "source": "unknown", "role": ""}
+
+        monkeypatch.setattr(rectification, "resolve_finding_signer", fake_resolve)
+
+        # 两个标签页同时获取初始预览：f_auto 自动归属张甲，f_unknown 为未识别签名
+        st, raw = call_raw("/api/rectification/preview", {"case_ids": [case["id"]], "statuses": ["accepted"]})
+        assert st == 200
+        preview = json.loads(raw)
+        by_id = {f["id"]: f for g in preview["groups"] for f in g["findings"]}
+        auto_row, unknown_row = by_id[f_auto], by_id[f_unknown]
+
+        # 1) 自动识别归属张甲：按张甲导出成功，但任意改投给李乙被拒绝 (400)
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [_assign(zhang, [auto_row])], "statuses": ["accepted"]})
+        assert st == 200 and body.startswith(b"%PDF")
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [_assign(li, [auto_row])], "statuses": ["accepted"]})
+        assert st == 400 and "责任人归属" in json.loads(body)["error"]
+
+        # 2) 未识别问题未指定前，不能直接提交给任意名单护士导出 (400)
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [_assign(wang, [unknown_row])], "statuses": ["accepted"]})
+        assert st == 400 and "责任人归属" in json.loads(body)["error"]
+
+        # 3) 双标签页场景：标签页 A 指定 f_unknown 给李乙，标签页 B 又改派给王丙
+        st, _ = call_raw("/api/rectification/assign", {"finding_ids": [f_unknown], "nurse_id": li["id"]})
+        assert st == 200
+        stale_tab_a_req = {"mode": "pdf", "groups": [_assign(li, [unknown_row])], "statuses": ["accepted"]}
+        st, _ = call_raw("/api/rectification/assign", {"finding_ids": [f_unknown], "nurse_id": wang["id"]})
+        assert st == 200
+        # 旧标签页 A 按旧归属（李乙）导出被拦截 (400)
+        st, body = call_raw("/api/rectification/pdf", stale_tab_a_req)
+        assert st == 400 and "责任人归属" in json.loads(body)["error"]
+        # 新标签页 B 按最新持久化归属（王丙）导出成功 (200)
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [_assign(wang, [unknown_row])], "statuses": ["accepted"]})
+        assert st == 200 and body.startswith(b"%PDF")
+
+        # 4) 自动识别问题被人工改派给李乙后，旧标签页按自动识别归属（张甲）导出也被拦截 (400)
+        st, _ = call_raw("/api/rectification/assign", {"finding_ids": [f_auto], "nurse_id": li["id"]})
+        assert st == 200
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [_assign(zhang, [auto_row])], "statuses": ["accepted"]})
+        assert st == 400 and "责任人归属" in json.loads(body)["error"]
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [_assign(li, [auto_row])], "statuses": ["accepted"]})
+        assert st == 200 and body.startswith(b"%PDF")
+
+        # 5) 清除人工指定后，旧人工归属（李乙 / 王丙）导出被拦截，f_auto 恢复允许按张甲导出
+        st, _ = call_raw("/api/rectification/assign", {"finding_ids": [f_auto, f_unknown], "nurse_id": None})
+        assert st == 200
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [_assign(li, [auto_row])], "statuses": ["accepted"]})
+        assert st == 400 and "责任人归属" in json.loads(body)["error"]
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [_assign(wang, [unknown_row])], "statuses": ["accepted"]})
+        assert st == 400 and "责任人归属" in json.loads(body)["error"]
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [_assign(zhang, [auto_row])], "statuses": ["accepted"]})
+        assert st == 200 and body.startswith(b"%PDF")
+
+        # 6) 非法 roster_id / finding_ids 返回 400 而非 500
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [{"name": "张甲", "roster_id": "bad", "finding_ids": [f_auto], "stamps": {}}]})
+        assert st == 400
+        st, body = call_raw("/api/rectification/pdf", {"mode": "pdf", "groups": [{"name": "张甲", "roster_id": zhang["id"], "finding_ids": "bad", "stamps": {}}]})
+        assert st == 400
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        app.close()

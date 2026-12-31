@@ -31,6 +31,7 @@ from .util import now_iso
 UNKNOWN_SIGNER = "未识别签名"
 PENDING_SIGNER = "待确认责任人"
 SOURCE_UNLOCATED = "unlocated"
+SOURCE_MANUAL = "manual"
 ALLOWED_STATUSES = ("accepted", "pending", "dismissed")
 DEFAULT_STATUSES = ("accepted",)
 SIGNATURE_CACHE_VERSION = 4
@@ -87,6 +88,7 @@ _BOTTOM_ROLE_PRIORITY = {"记录者签名": 0, "接生者": 1, "操作者/清点
 MATCH_EXACT = "exact"
 MATCH_ALIAS = "alias"
 MATCH_FUZZY = "fuzzy"
+MATCH_MANUAL = "manual"
 MATCH_AMBIGUOUS = "ambiguous"
 MATCH_UNMATCHED = "unmatched"
 MATCH_UNKNOWN = "unknown"
@@ -1246,7 +1248,8 @@ def _resolve_combined_roster_splits(ocr: str, nurses: list[dict[str, Any]]) -> l
 def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[str, Any]:
     """把 OCR 识别出的签名姓名与护士名单比对。
 
-    匹配优先级：名单姓名精确匹配 > 连写/分隔双签名人工确认（即使历史误存为单人别名也不得自动归人） > 已确认别名匹配 > 唯一相近姓名（1 字之差）自动模糊匹配；
+    匹配优先级：名单姓名精确匹配 > 连写/分隔双签名人工确认（即使历史误存为单人别名也不得自动归人） > 已确认别名匹配 > 3 字及以上唯一相近姓名（1 字之差）自动模糊匹配；
+    2 字短姓名 1 字之差（相似度仅 0.5，易误配为不同护士如“李敏/张伟”→“张敏”）不自动归人，返回 ambiguous 供护士长确认；
     连写双签名必须两边都能命中名单且拆法唯一才给出两位候选人供人工确认，不能直接精确导出；
     若存在多个相近姓名则返回 ambiguous 由护士长选择；无相近姓名返回 unmatched。
     返回字段：status / signer（最终责任人姓名）/ nurse_id / ocr_name / candidates / match_note。
@@ -1343,6 +1346,13 @@ def match_signer_to_roster(raw_name: str, nurses: list[dict[str, Any]]) -> dict[
     scored.sort(key=lambda c: (c["distance"], -c["score"], c["id"]))
     if len(scored) == 1:
         cand = scored[0]
+        if min(len(key), len(_norm_text(cand["name"]))) < 3:
+            return {
+                **base,
+                "status": MATCH_AMBIGUOUS,
+                "candidates": scored,
+                "match_note": f"OCR 识别为“{ocr}”，与名单“{cand['name']}”为短姓名 1 字之差，需人工确认对应护士",
+            }
         return {
             **base,
             "status": MATCH_FUZZY,
@@ -1443,6 +1453,8 @@ def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str,
     latest = store.last_audit_run(case_id) or {}
     snapshot = json.dumps([finding.get("run_id"), latest.get("id"), latest.get("status"), dto], sort_keys=True, ensure_ascii=False)
     dto["stamp"] = hashlib.sha256(snapshot.encode()).hexdigest()
+    assigned_id = finding.get("assigned_nurse_id")
+    dto["assigned_nurse_id"] = int(assigned_id) if assigned_id is not None else None
     if signer_info is not None:
         dto["signer"] = str(signer_info.get("name") or UNKNOWN_SIGNER)
         dto["signer_score"] = float(signer_info.get("score") or 0.0)
@@ -1464,6 +1476,39 @@ def _normalize_statuses(statuses: Any) -> list[str]:
     return out or list(DEFAULT_STATUSES)
 
 
+def _resolve_finding_match(
+    paths: V8Paths,
+    store: V8Store,
+    finding: dict[str, Any],
+    nurses: list[dict[str, Any]],
+    nurses_by_id: dict[int, dict[str, Any]],
+    *,
+    page_memory: dict[tuple[int, int], dict[str, Any]] | None = None,
+) -> tuple[dict[str, Any], str, dict[str, Any], str]:
+    """解析单条问题当前的责任人归属（持久化手动指定优先，否则按自动识别 + 护士名单匹配）。"""
+    assigned_id = finding.get("assigned_nurse_id")
+    assigned_nurse = nurses_by_id.get(int(assigned_id)) if assigned_id is not None else None
+    if assigned_nurse is not None:
+        final_name = str(assigned_nurse.get("name") or "").strip() or UNKNOWN_SIGNER
+        signer_info = {"name": final_name, "score": 0.0, "source": SOURCE_MANUAL, "role": "manual"}
+        raw_name = ""
+        match = {
+            "status": MATCH_MANUAL,
+            "signer": final_name,
+            "nurse_id": int(assigned_nurse["id"]),
+            "ocr_name": "",
+            "candidates": [],
+            "match_note": "",
+            "combined_signer": False,
+        }
+        return signer_info, raw_name, match, final_name
+    signer_info = resolve_finding_signer(paths, store, finding, page_memory=page_memory)
+    raw_name = str(signer_info.get("name") or UNKNOWN_SIGNER).strip() or UNKNOWN_SIGNER
+    match = match_signer_to_roster(raw_name, nurses)
+    final_name = str(match.get("signer") or raw_name).strip() or UNKNOWN_SIGNER
+    return signer_info, raw_name, match, final_name
+
+
 def build_rectification_preview(
     paths: V8Paths,
     store: V8Store,
@@ -1483,6 +1528,7 @@ def build_rectification_preview(
         raise ValueError("请选择至少一个病例")
     selected_statuses = _normalize_statuses(statuses)
     nurses = store.list_nurses()
+    nurses_by_id = {int(n["id"]): n for n in nurses if n.get("id")}
     page_memory: dict[tuple[int, int], dict[str, Any]] = {}
     buckets: dict[str, dict[str, Any]] = {}
     ocr_errors: set[str] = set()
@@ -1490,10 +1536,14 @@ def build_rectification_preview(
         for finding in store.list_findings(case_id):
             if str(finding.get("status") or "pending") not in selected_statuses:
                 continue
-            signer_info = resolve_finding_signer(paths, store, finding, page_memory=page_memory)
-            raw_name = str(signer_info.get("name") or UNKNOWN_SIGNER).strip() or UNKNOWN_SIGNER
-            match = match_signer_to_roster(raw_name, nurses)
-            final_name = str(match.get("signer") or raw_name).strip() or UNKNOWN_SIGNER
+            signer_info, raw_name, match, final_name = _resolve_finding_match(
+                paths,
+                store,
+                finding,
+                nurses,
+                nurses_by_id,
+                page_memory=page_memory,
+            )
             dto = _finding_dto(store, finding, {**signer_info, "name": final_name})
             dto["ocr_signer"] = raw_name
             match_status = str(match["status"])
@@ -1549,11 +1599,11 @@ def build_rectification_preview(
                 buckets[key] = bucket
             bucket["findings"].append(dto)
             bucket["sources"].add(str(signer_info.get("source") or "unknown"))
-            if raw_name not in (UNKNOWN_SIGNER, PENDING_SIGNER):
+            if raw_name and raw_name not in (UNKNOWN_SIGNER, PENDING_SIGNER):
                 bucket["ocr_names"].add(raw_name)
             if match.get("combined_signer"):
                 bucket["combined_signer"] = True
-            if match_status in (MATCH_EXACT, MATCH_ALIAS, MATCH_FUZZY):
+            if match_status in (MATCH_EXACT, MATCH_ALIAS, MATCH_FUZZY, MATCH_MANUAL):
                 bucket["match_types"].add(match_status)
             note = str(match.get("match_note") or "").strip()
             if note and note not in bucket["match_notes"]:
@@ -1573,8 +1623,20 @@ def build_rectification_preview(
         # 与导入后的病例列表排序保持一致（最新导入的病例在前），同一病例内按严重度/文书/页码/问题 ID；确认时间不影响顺序
         findings.sort(key=lambda f: -f["case_id"])
         cases = {f["case_id"] for f in findings}
-        scores = [float(f.get("signer_score") or 0.0) for f in findings if f.get("signer_source") not in ("unknown", "unlocated", "row_fallback", "bottom_fallback")]
-        notes = bucket["match_notes"]
+        scores = [
+            float(f.get("signer_score") or 0.0)
+            for f in findings
+            if f.get("signer_source") not in ("unknown", "unlocated", SOURCE_MANUAL, "row_fallback", "bottom_fallback")
+        ]
+        notes = list(bucket["match_notes"])
+        if bucket["match_types"] == {MATCH_MANUAL}:
+            manual_note = f"已由护士长指定责任人为“{bucket['signer']}”"
+            if manual_note not in notes:
+                notes.append(manual_note)
+        elif MATCH_MANUAL in bucket["match_types"]:
+            manual_note = "含人工指定责任人的问题"
+            if manual_note not in notes:
+                notes.append(manual_note)
         if len(notes) <= 2:
             match_note = "；".join(notes)
         else:
@@ -1796,23 +1858,40 @@ def _render_group_pdf(signer_name: str, findings: list[dict[str, Any]], generate
     return buf.getvalue()
 
 
-def _load_export_groups(store: V8Store, groups: Any, statuses: Any = None) -> list[dict[str, Any]]:
+def _load_export_groups(
+    paths: V8Paths,
+    store: V8Store,
+    groups: Any,
+    statuses: Any = None,
+) -> list[dict[str, Any]]:
     if not isinstance(groups, list) or not groups:
         raise ValueError("请先生成整改文档预览并确认责任人分组")
     selected = _normalize_statuses(statuses)
+    nurses = store.list_nurses()
+    nurses_by_id = {int(n["id"]): n for n in nurses if n.get("id")}
+    page_memory: dict[tuple[int, int], dict[str, Any]] = {}
     merged: dict[int, dict[str, Any]] = {}
     assigned: dict[int, int] = {}
     for raw in groups:
         if not isinstance(raw, dict):
             raise ValueError("责任人分组不完整，请重新生成预览")
         name = str(raw.get("name") or raw.get("signer") or "").strip()
-        nurse_id = int(raw.get("roster_id") or 0)
-        nurse = store.get_nurse(nurse_id)
+        try:
+            nurse_id = int(raw.get("roster_id") or 0)
+        except (TypeError, ValueError) as exc:
+            raise ValueError(f"分组“{name}”尚未确认责任人或名单已变更，请重新指定名单护士后再导出") from exc
+        nurse = nurses_by_id.get(nurse_id)
         if not nurse or name != nurse["name"] or name in (UNKNOWN_SIGNER, PENDING_SIGNER):
             raise ValueError(f"分组“{name}”尚未确认责任人或名单已变更，请重新指定名单护士后再导出")
         stamps = raw.get("stamps") or {}
-        for raw_id in raw.get("finding_ids") or []:
-            fid = int(raw_id)
+        finding_ids = raw.get("finding_ids") or []
+        if not isinstance(finding_ids, list):
+            raise ValueError("责任人分组的问题列表格式无效，请重新生成预览")
+        for raw_id in finding_ids:
+            try:
+                fid = int(raw_id)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("责任人分组中包含无效问题编号，请重新生成预览") from exc
             if fid in assigned:
                 if assigned[fid] != nurse_id:
                     raise ValueError(f"问题 #{fid} 被重复分配，请重新确认责任人")
@@ -1823,6 +1902,17 @@ def _load_export_groups(store: V8Store, groups: Any, statuses: Any = None) -> li
             dto = _finding_dto(store, row)
             if dto["status"] not in selected or not isinstance(stamps, dict) or stamps.get(str(fid)) != dto["stamp"]:
                 raise ValueError(f"问题 #{fid} 的状态、内容或审核批次已变化，请重新生成预览并核对责任人")
+            _signer_info, _raw_name, match, _final_name = _resolve_finding_match(
+                paths,
+                store,
+                row,
+                nurses,
+                nurses_by_id,
+                page_memory=page_memory,
+            )
+            expected_nurse_id = match.get("nurse_id")
+            if expected_nurse_id is None or int(expected_nurse_id) != nurse_id:
+                raise ValueError(f"问题 #{fid} 的责任人归属已变化或尚未确认，请重新生成预览并核对责任人")
             assigned[fid] = nurse_id
             merged.setdefault(nurse_id, {"name": name, "findings": []})["findings"].append(dto)
     if not merged:
@@ -1841,7 +1931,7 @@ def export_rectification(
     mode = str(mode or "zip").strip().lower()
     if mode not in ("pdf", "zip", "combined"):
         raise ValueError("不支持的导出方式")
-    loaded = _load_export_groups(store, groups, statuses)
+    loaded = _load_export_groups(paths, store, groups, statuses)
     if mode == "pdf" and len(loaded) != 1:
         raise ValueError("单份 PDF 只能选择一名责任人")
     generated_at = now_iso()

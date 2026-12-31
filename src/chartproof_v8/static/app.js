@@ -1445,7 +1445,7 @@
 
   function docFindings(docId) {
     const all = (state.caseData && state.caseData.findings) || [];
-    return all.filter((f) => Number(f.document_id) === Number(docId));
+    return all.filter((f) => matchesDocFilter(f, docId));
   }
 
   function filteredFindings() {
@@ -3053,6 +3053,7 @@
     bottom_fallback: "底部签名（兜底）",
     cross_doc_row: "跨文书行签名",
     cross_doc_bottom: "跨文书底部签名",
+    manual: "人工指定",
     unknown: "未识别",
     unlocated: "证据未定位",
   };
@@ -3147,7 +3148,7 @@
     const groups = Array.from(merged.values()).filter((g) => (g.findings || []).length > 0).map((g) => {
       const cases = new Set(g.findings.map((f) => f.case_id));
       const scores = g.findings
-        .filter((f) => !["unknown", "unlocated", "row_fallback", "bottom_fallback"].includes(String(f.signer_source || "")))
+        .filter((f) => !["unknown", "unlocated", "manual", "row_fallback", "bottom_fallback"].includes(String(f.signer_source || "")))
         .map((f) => Number(f.signer_score || 0));
       const confidence = scores.length ? scores.reduce((a, b) => a + b, 0) / scores.length : Number(g.confidence || 0);
       const isUnknown = g.signer === RC_UNKNOWN_SIGNER;
@@ -3163,7 +3164,7 @@
         finding_count: g.findings.length,
         case_count: cases.size,
         confidence: Math.round(confidence * 1000) / 1000,
-        sources: g.sources.filter((s) => s !== "unknown" || isPending),
+        sources: g.sources.filter((s) => (s !== "unknown" && s !== "unlocated") || isPending),
       };
     });
     groups.sort((a, b) => {
@@ -3235,9 +3236,10 @@
       const shortEvidence = evidence.length > 240 ? evidence.slice(0, 240) + "…" : evidence;
       const statusTime = f.status_updated_at || f.created_at || "";
       const statusTimeHtml = statusTime ? ` · <span class="rc-finding-time">${esc(RC_STATUS_TIME_LABELS[f.status] || "状态时间")} ${esc(fmtTime(statusTime))}</span>` : "";
-      const findingAssign = needsAction || nurses.length > 1
+      const isManual = String(f.signer_source || "") === "manual";
+      const findingAssign = needsAction || nurses.length > 1 || isManual
         ? nurses.length
-          ? `<div class="rc-finding-assign"><span class="muted xs">本条责任人：</span><select class="select rc-finding-select" data-change="rc-assign-finding" data-idx="${idx}" data-fid="${f.id}" title="只把本条问题指定给该护士"><option value="">指定本条责任人…</option>${nurses.map((n) => `<option value="${n.id}">${esc(n.name)}</option>`).join("")}</select></div>`
+          ? `<div class="rc-finding-assign"><span class="muted xs">本条责任人：</span><select class="select rc-finding-select" data-change="rc-assign-finding" data-idx="${idx}" data-fid="${f.id}" title="只把本条问题指定给该护士（自动保存）"><option value="">${isManual ? "调整本条责任人…" : "指定本条责任人…"}</option>${nurses.map((n) => `<option value="${n.id}" ${Number(g.roster_id) === Number(n.id) ? "disabled" : ""}>${esc(n.name)}${Number(g.roster_id) === Number(n.id) ? "（当前）" : ""}</option>`).join("")}${isManual ? `<option value="__clear__">恢复自动识别</option>` : ""}</select>${isManual ? badge("已手动指定", "badge-ok") : ""}</div>`
           : `<div class="rc-finding-assign muted xs">如需逐条指定责任人，请先在右上角“护士名单”中添加护士。</div>`
         : "";
       const firstRel = (f.related_docs || []).find((d) => d && d.document_id && d.page) || (f.related_docs || []).find((d) => d && d.document_id);
@@ -3387,7 +3389,7 @@
           <div class="stat-card ${sum.unlocated_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unlocated_findings) || 0}</div><div class="stat-label">待确认责任人</div></div>
         </div>
         ${warnings.length ? `<div class="modal-warn" style="margin-bottom:10px;">${warnings.map((w) => esc(w)).join("<br>")}</div>` : ""}
-        <div class="muted xs" style="margin-bottom:10px;">OCR 识别出的姓名已自动与护士名单比对：仅一字之差的唯一相近姓名会标为“模糊匹配”，多候选或未找到时请先在分组卡片中对应到名单中的护士或新建护士，未确认不能导出；离开此页后需重新生成预览。护士姓名可在右上角“护士名单”中维护。</div>
+        <div class="muted xs" style="margin-bottom:10px;">OCR 识别出的姓名已自动与护士名单比对：仅一字之差的唯一相近姓名会标为“模糊匹配”，多候选或未找到时请先在分组卡片中对应到名单中的护士或新建护士，未确认不能导出；手动指定的责任人会自动保存，下次生成预览时沿用。护士姓名可在右上角“护士名单”中维护。</div>
         ${groups.length ? `<div class="rc-groups">${groups.map((g, idx) => rcGroupHtml(g, idx)).join("")}</div>` : `<div class="empty-hint">所选病例在当前问题范围内没有可导出的问题。</div>`}
       </div>`;
     }
@@ -3480,39 +3482,79 @@
     const group = preview && Array.isArray(preview.groups) ? preview.groups[idx] : null;
     const nurse = (state.rcNurses || []).find((n) => Number(n.id) === Number(nurseId));
     if (!group || !nurse) { toast("护士或分组不存在，请重新生成预览", "err"); return; }
+    const findingIds = (group.findings || []).map((f) => Number(f.id)).filter((id) => id > 0);
+    if (!findingIds.length) { toast("该分组没有可指定的问题", "err"); return; }
     const isCombined = Boolean(group.combined_signer) || (group.ocr_names || []).some((n) => rcIsCombinedRosterName(n, state.rcNurses));
     const rawNames = isCombined ? [] : rcLearnableAliases(group, nurse.name);
-    if (rawNames.length) {
-      try {
-        const res = await apiJson(`/api/nurses/${nurse.id}`, "PATCH", { add_aliases: rawNames });
-        if (res.nurses) state.rcNurses = res.nurses;
-      } catch (err) {
-        toast(err.message, "err");
-        return;
-      }
+    try {
+      const res = await apiJson("/api/rectification/assign", "POST", {
+        finding_ids: findingIds,
+        nurse_id: nurse.id,
+        add_aliases: rawNames,
+      });
+      if (res.nurses) state.rcNurses = res.nurses;
+    } catch (err) {
+      toast(err.message, "err");
+      renderRectification();
+      return;
+    }
+    for (const f of group.findings || []) {
+      f.signer = nurse.name;
+      f.signer_source = "manual";
+      f.signer_score = 0;
+      f.assigned_nurse_id = nurse.id;
     }
     group.signer = nurse.name;
     group.unknown = false;
     group.roster_id = nurse.id;
     group.roster_status = "matched";
     group.match_types = Array.from(new Set([...(group.match_types || []), "manual"]));
+    group.sources = ["manual"];
+    group.confidence = 0;
     group.candidates = [];
     group.match_note = rawNames.length
-      ? `OCR 识别为“${rawNames.join("、")}”，已由护士长对应到名单“${nurse.name}”，下次识别将自动匹配`
-      : (isCombined ? `已仅对本组指定责任人为“${nurse.name}”（双人签名不会记为单人别名）` : `已指定责任人为“${nurse.name}”`);
+      ? `OCR 识别为“${rawNames.join("、")}”，已由护士长对应到名单“${nurse.name}”，已保存并记住该 OCR 写法`
+      : (isCombined ? `已仅对本组指定责任人为“${nurse.name}”（已保存，双人签名不会记为单人别名）` : `已指定责任人为“${nurse.name}”（已保存）`);
     rcNormalizePreview();
-    toast(rawNames.length ? `已对应到“${nurse.name}”，并记住该 OCR 写法` : (isCombined ? `已指定责任人为“${nurse.name}”（双人签名不记为单人别名）` : `已对应到“${nurse.name}”`));
+    toast(rawNames.length ? `已对应到“${nurse.name}”，已保存并记住该 OCR 写法` : (isCombined ? `已指定责任人为“${nurse.name}”（已保存，双人签名不记为单人别名）` : `已指定责任人为“${nurse.name}”（已保存）`));
     renderRectification();
   }
   async function rcAssignFindingToNurse(idx, findingId, nurseId) {
     const preview = state.rcPreview;
     const group = preview && Array.isArray(preview.groups) ? preview.groups[idx] : null;
-    const nurse = (state.rcNurses || []).find((n) => Number(n.id) === Number(nurseId));
-    if (!group || !nurse) { toast("护士或分组不存在，请重新生成预览", "err"); return; }
-    const findings = Array.isArray(group.findings) ? group.findings : [];
+    const findings = group && Array.isArray(group.findings) ? group.findings : [];
     const pos = findings.findIndex((f) => Number(f.id) === Number(findingId));
-    if (pos < 0) { toast("问题不存在，请重新生成预览", "err"); return; }
+    if (!group || pos < 0) { toast("问题不存在，请重新生成预览", "err"); return; }
+    if (nurseId === "__clear__") {
+      try {
+        await apiJson("/api/rectification/assign", "POST", { finding_ids: [Number(findingId)], nurse_id: null });
+      } catch (err) {
+        toast(err.message, "err");
+        renderRectification();
+        return;
+      }
+      toast("已恢复自动识别，正在刷新预览…");
+      await rcGeneratePreview();
+      return;
+    }
+    const nurse = (state.rcNurses || []).find((n) => Number(n.id) === Number(nurseId));
+    if (!nurse) { toast("护士不存在，请重新生成预览", "err"); return; }
+    try {
+      const res = await apiJson("/api/rectification/assign", "POST", {
+        finding_ids: [Number(findingId)],
+        nurse_id: nurse.id,
+      });
+      if (res.nurses) state.rcNurses = res.nurses;
+    } catch (err) {
+      toast(err.message, "err");
+      renderRectification();
+      return;
+    }
     const [finding] = findings.splice(pos, 1);
+    finding.signer = nurse.name;
+    finding.signer_source = "manual";
+    finding.signer_score = 0;
+    finding.assigned_nurse_id = nurse.id;
     preview.groups.push({
       signer: nurse.name,
       unknown: false,
@@ -3521,12 +3563,12 @@
       match_types: ["manual"],
       ocr_names: [],
       candidates: [],
-      match_note: `已将本条问题指定责任人为“${nurse.name}”`,
+      match_note: `已将本条问题指定责任人为“${nurse.name}”（已保存）`,
       findings: [finding],
-      sources: [finding.signer_source || "unknown"],
+      sources: ["manual"],
     });
     rcNormalizePreview();
-    toast(`已把本条问题指定给“${nurse.name}”`);
+    toast(`已把本条问题指定给“${nurse.name}”（已保存）`);
     renderRectification();
   }
   function rcOpenNewNurseModal(idx) {
@@ -3554,17 +3596,39 @@
             closeModal();
             const current = state.rcPreview && Array.isArray(state.rcPreview.groups) ? state.rcPreview.groups[idx] : null;
             if (current) {
+              const findingIds = (current.findings || []).map((f) => Number(f.id)).filter((id) => id > 0);
+              if (findingIds.length && created.id) {
+                try {
+                  const assignRes = await apiJson("/api/rectification/assign", "POST", {
+                    finding_ids: findingIds,
+                    nurse_id: created.id,
+                  });
+                  if (assignRes.nurses) state.rcNurses = assignRes.nurses;
+                } catch (assignErr) {
+                  toast(`已新建护士“${created.name}”，但保存归属失败：${assignErr.message}`, "err");
+                  renderRectification();
+                  return;
+                }
+              }
+              for (const f of current.findings || []) {
+                f.signer = created.name;
+                f.signer_source = "manual";
+                f.signer_score = 0;
+                f.assigned_nurse_id = created.id;
+              }
               current.signer = created.name;
               current.unknown = false;
               current.roster_id = created.id;
               current.roster_status = "matched";
               current.match_types = Array.from(new Set([...(current.match_types || []), "manual"]));
+              current.sources = ["manual"];
+              current.confidence = 0;
               current.candidates = [];
-              current.match_note = aliases.length ? `OCR 识别为“${aliases.join("、")}”，已新建护士“${created.name}”并对应本组` : `已新建护士“${created.name}”并对应本组`;
+              current.match_note = aliases.length ? `OCR 识别为“${aliases.join("、")}”，已新建护士“${created.name}”并保存本组归属` : `已新建护士“${created.name}”并保存本组归属`;
               rcNormalizePreview();
               renderRectification();
             }
-            toast(`已新建护士“${created.name}”并对应本组`);
+            toast(`已新建护士“${created.name}”并保存本组归属`);
           } catch (err) { toast(err.message, "err"); }
         });
       },
@@ -3576,8 +3640,11 @@
     const byName = new Map(created.map((n) => [String(n.name || "").replace(/\s+/g, ""), n]));
     preview.groups.forEach((g) => {
       if (g.roster_status === "matched" || rcIsPendingGroup(g)) return;
-      const nurse = byName.get(String(g.signer || "").replace(/\s+/g, ""));
+      const key = String(g.signer || "").replace(/\s+/g, "");
+      const nurse = byName.get(key);
       if (!nurse) return;
+      const findings = Array.isArray(g.findings) ? g.findings : [];
+      if (!findings.length || !findings.every((f) => String(f.ocr_signer || "").replace(/\s+/g, "") === key)) return;
       g.signer = nurse.name;
       g.unknown = false;
       g.roster_id = nurse.id;
@@ -3601,6 +3668,12 @@
         g.match_types = [];
         g.candidates = [];
         g.match_note = "对应护士已从名单中移除，请重新指定或新建护士";
+        for (const f of g.findings || []) {
+          if (Number(f.assigned_nurse_id) === Number(nurseId)) {
+            f.assigned_nurse_id = null;
+            if (f.signer_source === "manual") f.signer_source = "unknown";
+          }
+        }
       }
     });
     rcNormalizePreview();
@@ -3621,6 +3694,7 @@
           if (Number(g.roster_id) === Number(nurseId)) {
             g.signer = renamed.name;
             g.unknown = false;
+            for (const f of g.findings || []) f.signer = renamed.name;
           }
         });
         rcNormalizePreview();
@@ -4006,8 +4080,12 @@
       const nid = parseInt(el.value, 10);
       if (nid) await rcAssignGroupToNurse(parseInt(el.dataset.idx, 10), nid);
     } else if (el.dataset.change === "rc-assign-finding") {
-      const nid = parseInt(el.value, 10);
-      if (nid) await rcAssignFindingToNurse(parseInt(el.dataset.idx, 10), parseInt(el.dataset.fid, 10), nid);
+      if (el.value === "__clear__") {
+        await rcAssignFindingToNurse(parseInt(el.dataset.idx, 10), parseInt(el.dataset.fid, 10), "__clear__");
+      } else {
+        const nid = parseInt(el.value, 10);
+        if (nid) await rcAssignFindingToNurse(parseInt(el.dataset.idx, 10), parseInt(el.dataset.fid, 10), nid);
+      }
     }
   });
 

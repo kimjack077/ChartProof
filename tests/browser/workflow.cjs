@@ -210,8 +210,12 @@ async function test() {
     const all = page.locator('[data-action="rc-export-all"]');
     assert(await all.isDisabled());
     assert(await page.locator('[data-action="rc-export-one"]').isDisabled());
+    const assignGroupResp = page.waitForResponse(res => res.url().endsWith("/rectification/assign"));
     await page.locator('[data-change="rc-assign-select"]').selectOption({ label: "张甲" });
+    assert.equal((await assignGroupResp).status(), 200);
+    const assignFindingResp = page.waitForResponse(res => res.url().endsWith("/rectification/assign"));
     await page.locator('[data-change="rc-assign-finding"]').first().selectOption({ label: "李乙" });
+    assert.equal((await assignFindingResp).status(), 200);
     assert.equal(await page.locator(".rc-group-signer").count(), 2);
     assert(await all.isEnabled());
     const downloadEvent = page.waitForEvent("download");
@@ -226,7 +230,9 @@ async function test() {
     await page.waitForSelector("#rcPreviewBtn");
     assert.equal(await all.count(), 0);
     await page.click("#rcPreviewBtn");
-    await page.locator('[data-change="rc-assign-select"]').selectOption({ label: "张甲" });
+    await page.waitForSelector(".rc-group-signer");
+    assert.equal(await page.locator(".rc-group-signer").count(), 2);
+    assert(await all.isEnabled());
     const status = await page.request.patch(`${base}/api/findings/${fid}`, { data: { status: "dismissed" } });
     assert.equal(status.status(), 200);
     const invalidated = page.waitForResponse(res => res.url().endsWith("/rectification/pdf"));
@@ -234,7 +240,7 @@ async function test() {
     assert.equal((await invalidated).status(), 400);
     await all.waitFor({ state: "detached" });
     assert.deepEqual(errors, []);
-    console.log("PASS: navigation clears preview; status change rejects stale export");
+    console.log("PASS: navigation clears preview; manual assignments persist; status change rejects stale export");
   } catch (err) {
     console.error(errors, (await page.locator("body").innerText()).slice(-1200));
     throw err;

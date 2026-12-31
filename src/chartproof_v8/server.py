@@ -730,12 +730,18 @@ class V8App:
             return json_response({"ok": True, "result": result})
         if path == "/api/skills":
             body = req.read_json()
+            from .store import normalize_doc_types
+
             with self.lock:
+                try:
+                    doc_types = normalize_doc_types(body.get("doc_types"), strict=True, default=["*"])
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
                 entry = self.store.skills.save(
                     None,
                     meta={
                         "name": str(body.get("name") or "审核技能").strip() or "审核技能",
-                        "doc_types": body.get("doc_types") or ["*"],
+                        "doc_types": doc_types,
                         "enabled": bool(body.get("enabled", True)),
                     },
                     body=str(body.get("body") or ""),
@@ -743,13 +749,19 @@ class V8App:
             return json_response({"ok": True, "skill": entry})
         if path == "/api/kb":
             body = req.read_json()
+            from .store import normalize_doc_types
+
             with self.lock:
+                try:
+                    doc_types = normalize_doc_types(body.get("doc_types"), strict=True, default=["*"])
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
                 entry = self.store.knowledge.save(
                     None,
                     meta={
                         "title": str(body.get("title") or "知识条目").strip() or "知识条目",
                         "category": str(body.get("category") or "专科经验").strip() or "专科经验",
-                        "doc_types": body.get("doc_types") or ["*"],
+                        "doc_types": doc_types,
                         "tags": body.get("tags") or [],
                         "enabled": bool(body.get("enabled", True)),
                     },
@@ -827,6 +839,35 @@ class V8App:
             except ValueError as exc:
                 raise ApiError(400, str(exc)) from exc
             return json_response(payload)
+        if path == "/api/rectification/assign":
+            body = req.read_json()
+            finding_ids = body.get("finding_ids")
+            if finding_ids is None and body.get("finding_id") is not None:
+                finding_ids = [body.get("finding_id")]
+            nurse_id = body.get("nurse_id")
+            add_aliases = body.get("add_aliases") or []
+            with self.lock:
+                try:
+                    updated_ids = self.store.assign_findings_nurse(finding_ids or [], nurse_id)
+                    nurse = None
+                    if nurse_id is not None and str(nurse_id).strip() != "":
+                        target_nid = int(nurse_id)
+                        if add_aliases:
+                            nurse = self.store.update_nurse(target_nid, add_aliases=add_aliases)
+                        else:
+                            nurse = self.store.get_nurse(target_nid)
+                except KeyError as exc:
+                    raise ApiError(404, str(exc)) from exc
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response(
+                {
+                    "ok": True,
+                    "finding_ids": updated_ids,
+                    "nurse": nurse,
+                    "nurses": self.store.list_nurses(),
+                }
+            )
         if path == "/api/rectification/pdf":
             body = req.read_json()
             # 整改 PDF 渲染不修改业务写状态，不占用全局写锁
@@ -873,17 +914,25 @@ class V8App:
         return self._update_skill_or_kb(path, req.read_json())
 
     def _update_skill_or_kb(self, path: str, body: dict[str, Any]) -> tuple[int, bytes, str, dict[str, Any]]:
+        from .store import normalize_doc_types
+
         m = re.fullmatch(r"/api/skills/([^/]+)", path)
         if m:
             entry_id = urllib.parse.unquote(m.group(1))
             if self.store.skills.get(entry_id) is None:
                 raise ApiError(404, "技能不存在")
+            doc_types_meta: dict[str, Any] = {}
+            if "doc_types" in body:
+                try:
+                    doc_types_meta["doc_types"] = normalize_doc_types(body.get("doc_types"), strict=True, default=["*"])
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
             with self.lock:
                 entry = self.store.skills.save(
                     entry_id,
                     meta={
                         **({"name": str(body.get("name") or "").strip()} if body.get("name") else {}),
-                        **({"doc_types": body.get("doc_types") or ["*"]} if "doc_types" in body else {}),
+                        **doc_types_meta,
                         **({"enabled": bool(body.get("enabled"))} if "enabled" in body else {}),
                     },
                     body=str(body.get("body")) if "body" in body else None,
@@ -900,7 +949,10 @@ class V8App:
             if body.get("category"):
                 meta["category"] = str(body.get("category")).strip()
             if "doc_types" in body:
-                meta["doc_types"] = body.get("doc_types") or ["*"]
+                try:
+                    meta["doc_types"] = normalize_doc_types(body.get("doc_types"), strict=True, default=["*"])
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
             if "tags" in body:
                 meta["tags"] = body.get("tags") or []
             if "enabled" in body:
@@ -983,10 +1035,16 @@ class V8App:
             if self.store.get_finding(fid) is None:
                 raise ApiError(404, "问题不存在")
             body = req.read_json()
-            try:
-                self.store.update_finding_status(fid, str(body.get("status") or "pending"))
-            except ValueError as exc:
-                raise ApiError(400, str(exc)) from exc
+            with self.lock:
+                try:
+                    if "status" in body or "assigned_nurse_id" not in body:
+                        self.store.update_finding_status(fid, str(body.get("status") or "pending"))
+                    if "assigned_nurse_id" in body:
+                        self.store.assign_findings_nurse([fid], body.get("assigned_nurse_id"))
+                except KeyError as exc:
+                    raise ApiError(404, str(exc)) from exc
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
             return json_response({"ok": True, "finding": self.store.get_finding(fid)})
         m = re.fullmatch(r"/api/feedback/(\d+)", path)
         if m:

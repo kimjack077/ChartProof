@@ -14,6 +14,7 @@ from typing import Any
 
 from .config import V8Paths, load_settings, provider_configs
 from .evidence import is_frequency_finding
+from .kb_rag import CATEGORY_TO_DOC_TYPES
 from .util import now_iso
 
 # ------------------------------------------------------------------ 文书类型与默认技能
@@ -34,6 +35,61 @@ DOC_TYPES: list[tuple[str, str]] = [
 ]
 DOC_TYPE_NAMES = dict(DOC_TYPES)
 DOC_TYPE_CODES = {code for code, _name in DOC_TYPES}
+_DOC_TYPE_ALIASES: dict[str, str] = {
+    **{name: code for code, name in DOC_TYPES},
+    "通用": "*",
+    "全部": "*",
+    "ALL": "*",
+    "体温单": "TW",
+    "手术安全核查记录": "HC",
+    "分娩安全核查": "HC",
+    "危重单": "BZ",
+    "体征单": "TZ",
+    "血糖单": "XT",
+    "新生儿出生记录": "XSE",
+    "医嘱执行": "YZ",
+}
+
+
+def normalize_doc_types(raw: Any, *, strict: bool = False, default: list[str] | None = None) -> list[str]:
+    """规范化技能/知识库的适用文书代码列表（支持中英文分隔符、大小写与中文文书名映射）。"""
+    if raw is None:
+        items: list[str] = []
+    elif isinstance(raw, str):
+        items = [x.strip() for x in re.split(r"[,，、;；\s]+", raw) if x.strip()]
+    elif isinstance(raw, (list, tuple, set)):
+        items = []
+        for elem in raw:
+            if elem is None:
+                continue
+            for part in re.split(r"[,，、;；\s]+", str(elem)):
+                part = part.strip()
+                if part:
+                    items.append(part)
+    else:
+        items = [str(raw).strip()] if str(raw).strip() else []
+
+    out: list[str] = []
+    invalid: list[str] = []
+    seen: set[str] = set()
+    for token in items:
+        mapped = _DOC_TYPE_ALIASES.get(token) or _DOC_TYPE_ALIASES.get(token.upper())
+        code = mapped if mapped is not None else token.upper()
+        if code == "*" or code in DOC_TYPE_CODES:
+            if code not in seen:
+                seen.add(code)
+                out.append(code)
+        else:
+            invalid.append(token)
+            if not strict and token not in seen:
+                seen.add(token)
+                out.append(token)
+    if strict and invalid:
+        valid_str = ", ".join(code for code, _ in DOC_TYPES)
+        raise ValueError(f"包含不支持的文书类型代码：{'、'.join(invalid)}（可选：{valid_str} 或 *）")
+    if not out:
+        return list(default) if default is not None else ["*"]
+    return out
 
 DOC_TYPE_KEYWORDS: list[tuple[str, tuple[str, ...]]] = [
     ("TW", ("体温单", "体温")),
@@ -363,8 +419,10 @@ class MarkdownCollection:
                 }
             )
         for key, value in meta_in.items():
-            if key in ("doc_types", "tags") and isinstance(value, str):
-                value = [x.strip() for x in value.split(",") if x.strip()]
+            if key == "doc_types":
+                value = normalize_doc_types(value, strict=False)
+            elif key == "tags" and isinstance(value, str):
+                value = [x.strip() for x in re.split(r"[,，、;；]+", value) if x.strip()]
             merged_meta[key] = value
         if self.kind == "skill":
             if "name" in meta_in and "title" not in meta_in:
@@ -756,23 +814,8 @@ def _write_skill_files(paths: V8Paths, collection: MarkdownCollection) -> int:
     return count
 
 
-CATEGORY_DOC_TYPES = {
-    "电子体温单": "TW",
-    "医嘱执行": "YZ",
-    "护理记录单": "HL,BZ,DC,CC,FM",
-    "危重护理记录单": "BZ",
-    "分娩安全核查记录": "HC",
-    "手术安全核查记录": "HC",
-    "催产引产记录": "CY",
-    "分娩记录": "FM",
-    "待产记录": "DC",
-    "产程记录": "CC",
-    "出生记录": "XSE",
-    "手术清点记录": "*",
-    "其他": "*",
-    "总原则": "*",
-    "PDA管理": "*",
-    "信息系统功能": "*",
+CATEGORY_DOC_TYPES: dict[str, str] = {
+    category: ",".join(codes) for category, codes in CATEGORY_TO_DOC_TYPES.items()
 }
 
 
@@ -892,6 +935,73 @@ def _migrate_knowledge_presets(paths: V8Paths, collection: MarkdownCollection) -
     return updated
 
 
+_V3_LEGACY_PRESET_TEXTS: dict[str, str] = {
+    "QS-22": "大便每天记录一次，用“*”表示大便失禁，用“   ”表示人工肛门",
+    "QS-27": "实施疼痛干预治疗后，根据所用药物或治疔方式达到峰值效果的时间，如：皮下注射用药30min,静脉给药15min，口服给药1h，贴剂4h后（或遵说明书），进行疼痛复评，并有复评符号，疼痛评分<4 分，恢复常规评估",
+    "QS-77": "VTE风险评估单评估时机、频次准确，评估内容正确，警示标识悬挂（或电子信息正确显示示）及粘贴正确",
+    "QS-98": "分娩记录应完整记录分娩方式、产程各阶段时间（宫缩规律、破膜、宫口开全、胎儿娩出、胎盘娩出）、胎儿娩出时间与Apgar评分、出生体重与性别、产后出血量、会阴/切口情况及分娩镇痛方式",
+    "QS-99": "分娩记录中的胎儿娩出时间、胎盘娩出时间、Apgar评分、出生体重、性别应与出生记录、电子体温单及分娩安全核查记录一致；产后2小时观察应记录阴道出血量、宫缩及血压",
+    "QS-100": "待产记录应逐次记录宫缩（间隔、持续时间）、宫口扩张、胎先露下降、胎心率、血压及疼痛评分，并记录每次检查的时间与检查者",
+    "QS-103": "分娩安全核查记录应在产妇入院/临产、确定临产、分娩前、产后等各阶段逐项完成核查并签名；各阶段关键信息（孕周、胎先露、胎心、宫缩、分娩方式）应与其他文书一致",
+}
+_V3_DISPOSITION_CHANGES: dict[str, tuple[bool, bool]] = {
+    # sid: (v2_default_enabled, v3_default_enabled)
+    "QS-05": (True, False),
+    "QS-06": (True, False),
+    "QS-28": (True, False),
+    "QS-29": (True, False),
+    "QS-30": (False, True),
+    "QS-32": (True, False),
+    "QS-36": (False, True),
+    "QS-37": (False, True),
+    "QS-43": (False, True),
+    "QS-57": (True, False),
+    "QS-59": (True, False),
+}
+
+
+def _migrate_knowledge_presets_v3(paths: V8Paths, collection: MarkdownCollection) -> int:
+    """一次性迁移旧版内置知识：修复错别字/空白符号、消除与技能包冲突的条目，并补齐护理记录单默认启用规则。"""
+    marker = paths.config_dir / "knowledge_presets_v3.migrated"
+    if marker.exists():
+        return 0
+    updated = 0
+    for item in _preset_standards():
+        sid = str(item.get("id") or "").strip()
+        if sid not in _V3_LEGACY_PRESET_TEXTS and sid not in _V3_DISPOSITION_CHANGES:
+            continue
+        entry = collection.get(sid)
+        if entry is None:
+            continue
+        new_body = _preset_body(item).strip()
+        cur_body = str(entry.get("body") or "").strip()
+        old_text = _V3_LEGACY_PRESET_TEXTS.get(sid)
+        old_body = _preset_body({**item, "text": old_text}).strip() if old_text else new_body
+        # 用户自行修改过的正文一律保持原样，不覆盖
+        if cur_body not in (old_body, new_body):
+            continue
+        meta_patch: dict[str, Any] = {}
+        body_patch: str | None = None
+        if cur_body != new_body:
+            category = str(item.get("category") or "其他").strip()
+            text = str(item.get("text") or "").strip()
+            meta_patch["title"] = f"{category}：{text[:22]}{'…' if len(text) > 22 else ''}"
+            body_patch = new_body
+        if sid in _V3_DISPOSITION_CHANGES:
+            old_en, new_en = _V3_DISPOSITION_CHANGES[sid]
+            if bool(entry.get("enabled", True)) == old_en and old_en != new_en:
+                meta_patch["enabled"] = new_en
+        if meta_patch or body_patch is not None:
+            collection.save(sid, meta=meta_patch, body=body_patch, note="内置规范 v3 对齐升级")
+            updated += 1
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("v3\n", encoding="utf-8")
+    except OSError:
+        pass
+    return updated
+
+
 # ------------------------------------------------------------------ SQLite 存储
 
 class AuditInputChangedError(ValueError):
@@ -966,6 +1076,7 @@ class V8Store:
         _seed_knowledge_files(self.knowledge)
         _migrate_knowledge_presets(paths, self.knowledge)
         _seed_missing_knowledge_presets(self.knowledge)
+        _migrate_knowledge_presets_v3(paths, self.knowledge)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -1037,7 +1148,8 @@ class V8Store:
                     candidate_finding_id INTEGER,
                     status TEXT DEFAULT 'pending',
                     created_at TEXT NOT NULL,
-                    status_updated_at TEXT
+                    status_updated_at TEXT,
+                    assigned_nurse_id INTEGER
                 );
                 CREATE TABLE IF NOT EXISTS feedback (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1117,6 +1229,9 @@ class V8Store:
                 self.conn.execute("ALTER TABLE finding ADD COLUMN status_updated_at TEXT")
             if "candidate_finding_id" not in find_cols:
                 self.conn.execute("ALTER TABLE finding ADD COLUMN candidate_finding_id INTEGER")
+            # 兼容旧库：记录护士长手动指定的整改责任人（nurse.id），切页或再次预览时沿用
+            if "assigned_nurse_id" not in find_cols:
+                self.conn.execute("ALTER TABLE finding ADD COLUMN assigned_nurse_id INTEGER")
             self.conn.commit()
 
     def close(self) -> None:
@@ -1945,6 +2060,8 @@ class V8Store:
         except (ValueError, TypeError):
             related = []
         row["related_docs"] = related if isinstance(related, list) else []
+        assigned = row.get("assigned_nurse_id")
+        row["assigned_nurse_id"] = int(assigned) if assigned is not None else None
         return row
 
     def list_findings(self, case_id: int) -> list[dict[str, Any]]:
@@ -1968,6 +2085,45 @@ class V8Store:
                 (status, now_iso(), finding_id),
             )
             self.conn.commit()
+
+    def assign_findings_nurse(self, finding_ids: list[int], nurse_id: int | None) -> list[int]:
+        """为指定问题持久化保存（或清除）人工指定的整改责任人护士 ID。"""
+        ids: list[int] = []
+        for raw in finding_ids or []:
+            try:
+                fid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if fid > 0 and fid not in ids:
+                ids.append(fid)
+        if not ids:
+            raise ValueError("请指定至少一条问题")
+        target_id: int | None = None
+        if nurse_id is not None and str(nurse_id).strip() != "":
+            try:
+                target_id = int(nurse_id)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("责任人护士参数不正确") from exc
+            if target_id <= 0:
+                raise ValueError("责任人护士参数不正确")
+        with self._lock:
+            if target_id is not None:
+                nurse_row = self.conn.execute("SELECT id FROM nurse WHERE id = ?", (target_id,)).fetchone()
+                if nurse_row is None:
+                    raise KeyError("指定的护士不存在或已被移除")
+            placeholders = ",".join("?" for _ in ids)
+            existing = {
+                int(row["id"])
+                for row in self.conn.execute(f"SELECT id FROM finding WHERE id IN ({placeholders})", ids).fetchall()
+            }
+            if len(existing) != len(ids):
+                raise ValueError("部分问题不存在或已被删除，请重新生成预览")
+            self.conn.execute(
+                f"UPDATE finding SET assigned_nurse_id = ? WHERE id IN ({placeholders})",
+                [target_id, *ids],
+            )
+            self.conn.commit()
+        return ids
 
     def delete_finding(self, finding_id: int) -> None:
         self._exec("DELETE FROM finding WHERE id = ?", (finding_id,))
@@ -2171,6 +2327,7 @@ class V8Store:
         if self.get_nurse(nurse_id) is None:
             return False
         with self._lock:
+            self.conn.execute("UPDATE finding SET assigned_nurse_id = NULL WHERE assigned_nurse_id = ?", (int(nurse_id),))
             self.conn.execute("DELETE FROM nurse WHERE id = ?", (int(nurse_id),))
             self.conn.commit()
         return True

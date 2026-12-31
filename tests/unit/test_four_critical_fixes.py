@@ -414,19 +414,30 @@ vm.runInNewContext(instrumented, sandbox);
     ],
   }};
   const reqCountBefore = requests.length;
-  await h.rcAssignGroupToNurse(0, 1);
-  const patchForCombined = requests.slice(reqCountBefore).filter((r) => r.method === "PATCH");
+  const combinedAssign = h.rcAssignGroupToNurse(0, 1);
+  await new Promise((r) => setImmediate(r));
+  deferreds["/api/rectification/assign"].shift().resolve({{
+    ok: true,
+    finding_ids: [901],
+    nurses: [{{ id: 1, name: "张三", aliases: [] }}, {{ id: 2, name: "李小四", aliases: [] }}],
+  }});
+  await combinedAssign;
+  const reqsForCombined = requests.slice(reqCountBefore);
+  const patchForCombined = reqsForCombined.filter((r) => r.method === "PATCH");
+  const combinedAddAliases = reqsForCombined[0] && reqsForCombined[0].body && reqsForCombined[0].body.add_aliases;
 
-  // 对普通单人错字分组仍会学习别名
+  // 对普通单人错字分组仍会通过持久化接口学习别名
   const reqCountBeforeSingle = requests.length;
   const singleAssign = h.rcAssignGroupToNurse(1, 1);
   await new Promise((r) => setImmediate(r));
-  deferreds["/api/nurses/1"][0].resolve({{
+  deferreds["/api/rectification/assign"].shift().resolve({{
     ok: true,
+    finding_ids: [902],
     nurses: [{{ id: 1, name: "张三", aliases: ["张散"] }}, {{ id: 2, name: "李小四", aliases: [] }}],
   }});
   await singleAssign;
-  const patchForSingle = requests.slice(reqCountBeforeSingle).filter((r) => r.method === "PATCH");
+  const reqsForSingle = requests.slice(reqCountBeforeSingle);
+  const singleAddAliases = reqsForSingle[0] && reqsForSingle[0].body && reqsForSingle[0].body.add_aliases;
 
   // --- 场景 D：病例甲的未传 routeSeq 的 loadCaseData 刷新在切回工作台或切到病例乙期间返回，不得覆盖当前页 ---
   h.state.view = "case";
@@ -491,7 +502,8 @@ vm.runInNewContext(instrumented, sandbox);
     afterCrossCase,
     afterSameCase,
     patchForCombinedCount: patchForCombined.length,
-    patchForSingleAliases: patchForSingle[0] && patchForSingle[0].body && patchForSingle[0].body.add_aliases,
+    combinedAddAliases,
+    patchForSingleAliases: singleAddAliases,
     staleResultOnWorkbench,
     viewAfterWorkbench,
     staleResultOnCaseB,
@@ -506,6 +518,7 @@ vm.runInNewContext(instrumented, sandbox);
     assert res["afterCrossCase"] == {"caseId": 2, "selectedDocId": 20, "pageText": "乙-文书1原文"}
     assert res["afterSameCase"] == {"selectedDocId": 22, "pageText": "乙-文书3原文"}
     assert res["patchForCombinedCount"] == 0
+    assert res["combinedAddAliases"] == []
     assert res["patchForSingleAliases"] == ["张散"]
     assert res["staleResultOnWorkbench"] is False
     assert res["viewAfterWorkbench"] == "cases"

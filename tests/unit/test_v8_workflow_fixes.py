@@ -167,7 +167,7 @@ def test_preview_rejects_removed_nurse_changed_run_or_duplicate_assignment(db):
     nurses = [store.create_nurse(name) for name in ("张丽", "张莉")]
     preview = rectification.build_rectification_preview(paths, store, [cid], ["pending"])
     rows = preview["groups"][0]["findings"]
-    group = _assign(nurses[0], rows)
+    group = _assign(nurses[0], rows, store=store)
     for name in ["张利", "李四"]:
         with pytest.raises(ValueError, match="尚未确认责任人"):
             rectification.export_rectification(paths, store, "pdf", [{**group, "name": name, "roster_id": None}], ["pending"])
@@ -252,7 +252,7 @@ def test_cross_page_mapping_survives_pdf_export(db):
     store.replace_findings(cid, store.create_audit_run(cid), [row])
     preview = rectification.build_rectification_preview(paths, store, [cid], ["pending"])
     nurse = store.create_nurse("张甲")
-    group = _assign(nurse, preview["groups"][0]["findings"])
+    group = _assign(nurse, preview["groups"][0]["findings"], store=store)
     pdf = rectification.export_rectification(paths, store, "pdf", [group], ["pending"])[0]
     text = re.sub(r"\s+", "", "".join(_pdf_pages_text(pdf)))
     assert "分娩记录第2页" in text and "催产引产第3页" in text and "分娩记录第1页" not in text and "催产引产第1页" not in text

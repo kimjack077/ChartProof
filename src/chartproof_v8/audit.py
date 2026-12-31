@@ -872,6 +872,7 @@ def _normalize_category(value: Any) -> str:
 
 def retrieve_kb(store: V8Store, query_text: str, doc_codes: list[str], event_tags: list[str], top_k: int = 12) -> list[Any]:
     from .kb_rag import KbChunk, KbRagService, detect_event_tags
+    from .store import builtin_knowledge_ids
 
     entries = store.knowledge.list(enabled_only=True)
     if not entries:
@@ -898,8 +899,69 @@ def retrieve_kb(store: V8Store, query_text: str, doc_codes: list[str], event_tag
     kb = KbRagService()
     try:
         kb.upsert_chunks(chunks)
-        hits = kb.retrieve(query_text=query_text, doc_types=doc_codes, event_tags=event_tags, top_k=top_k)
-        return hits
+        ranked = kb.retrieve_scored(
+            query_text=query_text,
+            doc_types=doc_codes,
+            event_tags=event_tags,
+            fts_limit=max(top_k * 3, 40),
+        )
+        if len(ranked) <= top_k or top_k < 3:
+            return [c for _, c, _ in ranked[:top_k]]
+
+        builtin_ids = builtin_knowledge_ids()
+        selected: dict[str, tuple[float, KbChunk]] = {}
+
+        def _pick(score: float, chunk: KbChunk) -> bool:
+            if len(selected) >= top_k or chunk.chunk_id in selected:
+                return False
+            selected[chunk.chunk_id] = (score, chunk)
+            return True
+
+        # 1. 始终保留总分第一条目
+        _pick(ranked[0][0], ranked[0][1])
+
+        # 2. 为有实际检索信号（关键词/FTS/标签命中）的科室自定义/反馈衍生知识保留配额，避免被内置标准挤出
+        custom_quota = min(3, max(1, top_k // 4))
+        custom_picked = sum(1 for cid in selected if cid not in builtin_ids)
+        for score, chunk, has_signal in ranked:
+            if custom_picked >= custom_quota or len(selected) >= top_k:
+                break
+            if chunk.chunk_id not in builtin_ids and has_signal:
+                if _pick(score, chunk):
+                    custom_picked += 1
+
+        # 3. 多文书审核时，为本次涉及的每类文书保留至少 1 条专属条款，避免长病例下部分文书被挤出
+        specific_scope = [c for c in dict.fromkeys(str(x).strip().upper() for x in doc_codes if x) if c != "*"]
+        if specific_scope and "*" not in scope:
+            best_by_code: dict[str, tuple[float, KbChunk]] = {}
+            for code in specific_scope:
+                best_signal: tuple[float, KbChunk] | None = None
+                best_any: tuple[float, KbChunk] | None = None
+                for score, chunk, has_signal in ranked:
+                    c_types = {str(d).strip().upper() for d in (chunk.doc_types or []) if str(d).strip()} - {"*"}
+                    if code not in c_types:
+                        continue
+                    if best_any is None:
+                        best_any = (score, chunk)
+                    if has_signal and best_signal is None:
+                        best_signal = (score, chunk)
+                        break
+                chosen = best_signal or best_any
+                if chosen is not None:
+                    best_by_code[code] = chosen
+            for _code, (score, chunk) in sorted(best_by_code.items(), key=lambda kv: (-kv[1][0], kv[1][1].chunk_id)):
+                if len(selected) >= top_k:
+                    break
+                _pick(score, chunk)
+
+        # 4. 其余名额按总分顺位补齐
+        for score, chunk, _has_signal in ranked:
+            if len(selected) >= top_k:
+                break
+            _pick(score, chunk)
+
+        ordered = sorted(selected.values(), key=lambda item: (-item[0], item[1].chunk_id))
+        return [c for _, c in ordered]
     finally:
         kb.close()
 
@@ -2127,7 +2189,9 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     skills = _select_skills(store, doc_codes)
     # 知识库检索只在本机进行；检索词覆盖全部文书与全部事件标签，避免长病例后段风险事件丢失
     kb_query, kb_event_tags = _build_kb_query(digest, packets)
-    kb_chunks = retrieve_kb(store, kb_query, doc_codes, kb_event_tags, top_k=12)
+    specific_code_count = len({str(c).strip().upper() for c in doc_codes if str(c).strip() and str(c).strip() != "*"})
+    kb_top_k = max(12, min(18, specific_code_count + 6))
+    kb_chunks = retrieve_kb(store, kb_query, doc_codes, kb_event_tags, top_k=kb_top_k)
     masked_case = {
         **case,
         "patient_name": session.mask(str(case.get("patient_name") or "")),
@@ -2445,10 +2509,9 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
         target = "skill"
     else:
         target = "skill" if data.get("target_id") in [s["id"] for s in all_skills] else "knowledge"
-    raw_doc_types = data.get("doc_types")
-    if isinstance(raw_doc_types, str):
-        raw_doc_types = [x.strip() for x in raw_doc_types.split(",") if x.strip()]
-    doc_types = [str(x).strip() for x in (raw_doc_types if isinstance(raw_doc_types, list) else []) if str(x).strip()]
+    from .store import normalize_doc_types
+
+    doc_types = normalize_doc_types(data.get("doc_types"), strict=False, default=[])
     target_id = str(data.get("target_id") or "").strip()
     collection = store.skills if target == "skill" else store.knowledge
     existing = collection.get(target_id) if target_id else None
@@ -2512,10 +2575,10 @@ def apply_feedback_draft(store: V8Store, feedback_id: int, draft: dict[str, Any]
     content = _generalize_feedback_text(draft.get("content")).strip()
     if not content:
         raise ValueError("草稿内容不能为空")
+    from .store import normalize_doc_types
+
     raw_doc_types = draft.get("doc_types")
-    if isinstance(raw_doc_types, str):
-        raw_doc_types = [x.strip() for x in raw_doc_types.split(",") if x.strip()]
-    doc_types = [str(x).strip() for x in (raw_doc_types if isinstance(raw_doc_types, list) else []) if str(x).strip()]
+    doc_types = normalize_doc_types(raw_doc_types, strict=True, default=[]) if raw_doc_types not in (None, "", []) else []
     target_id = str(draft.get("target_id") or "").strip()
     # AI 建议更新的 ID 已在草稿中展示；用户清空 ID 或手动留空始终表示新建。
     existing = collection.get(target_id) if target_id else None
