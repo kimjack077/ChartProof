@@ -122,7 +122,11 @@ class LlmClient:
             except (TypeError, ValueError) as exc:
                 raise ValueError("输出 token 上限必须是数字") from exc
         if "mask" in changes:
-            allowed["mask"] = bool(changes.get("mask"))
+            if not isinstance(changes["mask"], bool):
+                raise ValueError("脱敏开关必须是布尔值")
+            if not changes["mask"] and changes.get("confirm_disable_mask") is not True:
+                raise ValueError("关闭脱敏前必须确认患者信息外发和本地日志留存风险")
+            allowed["mask"] = changes["mask"]
         if "shift_dates" in changes:
             allowed["shift_dates"] = bool(changes.get("shift_dates"))
         return save_settings(self.paths, allowed)
@@ -380,6 +384,7 @@ class LlmClient:
         *,
         system: str | None = None,
         call_type: str = "audit",
+        mask_enabled: bool | None = None,
         case_id: int | None = None,
         label: str | None = None,
         max_tokens: int | None = None,
@@ -390,7 +395,7 @@ class LlmClient:
             raise LlmError("大模型辅助未开启，请在“模型日志与设置”页中开启")
         providers = self.providers()
         if not providers:
-            raise LlmError("没有可用的模型配置：请先在“模型日志 → 模型接口与 API Key”页面填写 API Key，或配置本机 config/llm.key / 环境变量")
+            raise LlmError("没有可用的模型配置：请先在“模型日志与设置 → 模型接口与 API Key”页面填写 API Key，或配置本机 config/llm.key / 环境变量")
         settings = self.settings
         timeout = int(settings.get("timeout") or 120)
         tokens = int(max_tokens or settings.get("max_tokens") or 131072)
@@ -400,7 +405,10 @@ class LlmClient:
         messages.append({"role": "user", "content": prompt})
         started_at = now_iso()
         started = time.perf_counter()
-        call_id = self.store.create_llm_call(case_id=case_id, call_type=call_type, model="", status="running", started_at=started_at)
+        # 使用组装这份提示词时的脱敏开关；请求、重试期间全局设置可能已经改变。
+        call_id = self.store.create_llm_call(
+            case_id=case_id, call_type=call_type, model="", status="running", started_at=started_at, mask_enabled=mask_enabled,
+        )
         LIVE.begin(call_id, call_type=call_type, label=label or CALL_TYPE_LABELS.get(call_type, call_type), case_id=case_id)
         errors: list[str] = []
         retried = False
@@ -459,6 +467,7 @@ class LlmClient:
                         json.dumps(
                             {
                                 "call_id": call_id,
+                                "mask_enabled": mask_enabled,
                                 "provider": provider["name"],
                                 "model": provider["model"],
                                 "prompt": prompt,

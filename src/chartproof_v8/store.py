@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from .config import V8Paths, load_settings, provider_configs
+from .deidentify import Deidentifier, MaskSession
 from .evidence import is_frequency_finding
+from .identity import mask_identities
 from .kb_rag import CATEGORY_TO_DOC_TYPES
 from .util import now_iso
 
@@ -185,6 +187,13 @@ def dump_markdown(meta: dict[str, Any], body: str) -> str:
     return "\n".join(lines)
 
 
+def entry_enabled(meta: dict[str, Any], default: bool = True) -> bool:
+    enabled = meta.get("enabled")
+    if isinstance(enabled, str):
+        return enabled.strip().lower() in ("true", "1", "yes", "on")
+    return bool(enabled) if enabled is not None else default
+
+
 def _normalize_entry(meta: dict[str, Any], body: str, entry_id: str, source_path: Path) -> dict[str, Any]:
     doc_types = meta.get("doc_types", [])
     if isinstance(doc_types, str):
@@ -196,9 +205,6 @@ def _normalize_entry(meta: dict[str, Any], body: str, entry_id: str, source_path
         version = int(meta.get("version") or 1)
     except (TypeError, ValueError):
         version = 1
-    enabled = meta.get("enabled", True)
-    if isinstance(enabled, str):
-        enabled = enabled.strip().lower() in ("true", "1", "yes", "on")
     return {
         "id": entry_id,
         "name": str(meta.get("name") or meta.get("title") or entry_id),
@@ -209,7 +215,7 @@ def _normalize_entry(meta: dict[str, Any], body: str, entry_id: str, source_path
         "tags": tags,
         "tags_text": ",".join(tags),
         "version": version,
-        "enabled": bool(enabled),
+        "enabled": entry_enabled(meta),
         "score": meta.get("score"),
         "updated_at": str(meta.get("updated_at") or ""),
         "body": body,
@@ -454,7 +460,7 @@ class MarkdownCollection:
             for k in ("id", "name", "title", "category", "doc_types", "tags", "version", "enabled", "score", "updated_at")
             if current.get(k) is not None
         }
-        out = [{"version": current["version"], "content": dump_markdown(clean_meta, current["body"]), "is_current": True, "updated_at": current["updated_at"]}]
+        out = [{"version": current["version"], "content": dump_markdown(clean_meta, current["body"]), "is_current": True, "enabled": current["enabled"], "updated_at": current["updated_at"]}]
         arch_dir = self.versions_dir / entry_id
         if arch_dir.is_dir():
             for path in arch_dir.glob("v*.md"):
@@ -466,7 +472,10 @@ class MarkdownCollection:
                 except OSError:
                     continue
                 meta, _body = parse_markdown(content, default_id=entry_id)
-                out.append({"version": int(m.group(1)), "content": content, "is_current": False, "updated_at": str(meta.get("updated_at") or "")})
+                out.append({
+                    "version": int(m.group(1)), "content": content, "is_current": False,
+                    "enabled": entry_enabled(meta, current["enabled"]), "updated_at": str(meta.get("updated_at") or ""),
+                })
         out.sort(key=lambda x: -int(x["version"]))
         return out
 
@@ -1089,6 +1098,10 @@ class V8Store:
                     patient_name TEXT, inpatient_no TEXT, department TEXT, bed_no TEXT, admission_date TEXT,
                     created_at TEXT NOT NULL, updated_at TEXT NOT NULL
                 );
+                CREATE TABLE IF NOT EXISTS case_mask_alias (
+                    case_id INTEGER NOT NULL, field TEXT NOT NULL, value TEXT NOT NULL,
+                    PRIMARY KEY (case_id, field, value)
+                );
                 CREATE TABLE IF NOT EXISTS document (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     case_id INTEGER NOT NULL,
@@ -1111,6 +1124,10 @@ class V8Store:
                     text_layer_status TEXT DEFAULT '',
                     reason TEXT DEFAULT '',
                     UNIQUE(document_id, page_index)
+                );
+                CREATE TABLE IF NOT EXISTS audit_rule_snapshot (
+                    id INTEGER PRIMARY KEY,
+                    content TEXT NOT NULL UNIQUE
                 );
                 CREATE TABLE IF NOT EXISTS audit_run (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1177,6 +1194,7 @@ class V8Store:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     case_id INTEGER,
                     call_type TEXT,
+                    mask_enabled INTEGER,
                     model TEXT,
                     status TEXT,
                     prompt_tokens INTEGER DEFAULT 0,
@@ -1198,14 +1216,23 @@ class V8Store:
                 CREATE INDEX IF NOT EXISTS idx_doc_case ON document(case_id);
                 CREATE INDEX IF NOT EXISTS idx_page_doc ON document_page(document_id, page_index);
                 CREATE INDEX IF NOT EXISTS idx_finding_case ON finding(case_id);
+                CREATE INDEX IF NOT EXISTS idx_feedback_finding ON feedback(finding_id);
                 """
             )
             # 兼容旧库：补充反馈关联问题的快照字段，避免原问题/文书被删除后反馈找不到上下文
             existing_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(feedback)").fetchall()}
-            for col in ("finding_title", "finding_reason", "finding_evidence", "finding_snapshot"):
+            # 旧反馈没有提交时的脱敏副本，不能根据今天的病例信息猜测补齐。
+            for col in ("finding_title", "finding_reason", "finding_evidence", "finding_snapshot", "masked_context"):
                 if col not in existing_cols:
                     self.conn.execute(f"ALTER TABLE feedback ADD COLUMN {col} TEXT")
+            # 旧记录无法根据今天的配置推断当时是否启用了脱敏，保留 NULL。
+            call_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(llm_call)")}
+            if "mask_enabled" not in call_cols:
+                self.conn.execute("ALTER TABLE llm_call ADD COLUMN mask_enabled INTEGER")
             # 兼容旧库：记录审核范围（空=全量审核，非空=聚焦该文书）
+            nurse_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(nurse)")}
+            if "alias_sources_json" not in nurse_cols:
+                self.conn.execute("ALTER TABLE nurse ADD COLUMN alias_sources_json TEXT DEFAULT '{}'")
             run_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(audit_run)").fetchall()}
             if "document_id" not in run_cols:
                 self.conn.execute("ALTER TABLE audit_run ADD COLUMN document_id INTEGER")
@@ -1213,6 +1240,7 @@ class V8Store:
                 ("pages_total", "INTEGER DEFAULT 0"),
                 ("pages_included", "INTEGER DEFAULT 0"),
                 ("input_stamp", "TEXT"),
+                ("rule_versions_json", "TEXT DEFAULT '[]'"),
             ):
                 if col not in run_cols:
                     self.conn.execute(f"ALTER TABLE audit_run ADD COLUMN {col} {ddl}")
@@ -1478,7 +1506,51 @@ class V8Store:
         if not fields:
             return
         sets = ", ".join(f"{k} = ?" for k in fields) + ", updated_at = ?"
-        self._exec(f"UPDATE case_group SET {sets} WHERE id = ?", tuple(str(data.get(k) or "").strip() or None for k in fields) + (now_iso(), case_id))
+        values = {k: str(data.get(k) or "").strip() or None for k in fields}
+        with self._lock, self.conn:
+            # 旧值可能只出现在无表头的正文、文件名或人工判定中。仅在本病例内用于脱敏。
+            old = self._one("SELECT patient_name, inpatient_no, bed_no FROM case_group WHERE id = ?", (case_id,))
+            self.conn.executemany(
+                "INSERT OR IGNORE INTO case_mask_alias (case_id, field, value) VALUES (?,?,?)",
+                [(case_id, k, v) for k, v in (old or {}).items() if v and k in values and values[k] != v],
+            )
+            self.conn.execute(f"UPDATE case_group SET {sets} WHERE id = ?", (*values.values(), now_iso(), case_id))
+
+    def case_mask_session(self, case: dict[str, Any] | None, *, enabled: bool, shift_dates: bool) -> MaskSession:
+        """重审和反馈共用身份来源。原始坐标行与 Markdown 可能各自缺少某些栏位。"""
+        masker = Deidentifier(enabled=enabled, shift_dates=shift_dates)
+        if not enabled:
+            return masker.create_session()
+        identities = [case] if case else []
+        if case:
+            aliases = self._rows("SELECT field, value FROM case_mask_alias WHERE case_id = ?", (case["id"],))
+            pages = self._rows(
+                "SELECT p.text, p.blocks_json FROM document_page p JOIN document d ON p.document_id = d.id "
+                "WHERE d.case_id = ? ORDER BY d.id, p.page_index", (case["id"],),
+            )
+            fields = ("patient_name", "inpatient_no", "bed_no")
+            seen = {(k, case.get(k)) for k in fields}
+
+            def add(field: str, value: str) -> None:
+                if (field, value) not in seen:
+                    identities.append({field: value})
+                    seen.add((field, value))
+
+            for alias in aliases:
+                add(alias["field"], alias["value"])
+            for page in pages:
+                try:
+                    blocks = json.loads(page["blocks_json"] or "[]")
+                except ValueError:
+                    blocks = []
+                lines = "\n".join(str(b.get("text") or "") for b in blocks if isinstance(b, dict)) if isinstance(blocks, list) else ""
+                for source in (lines, page["text"]):
+                    for field, value in mask_identities(source):
+                        add(field, value)
+        return masker.create_session(
+            identities=identities, staff_names=[n["name"] for n in self.list_nurses()],
+            admission_date=(case or {}).get("admission_date"),
+        )
 
     def delete_case(self, case_id: int) -> None:
         with self._lock:
@@ -1492,6 +1564,7 @@ class V8Store:
             for did in doc_ids:
                 self.conn.execute("DELETE FROM document_page WHERE document_id = ?", (did,))
             self.conn.execute("DELETE FROM document WHERE case_id = ?", (case_id,))
+            self.conn.execute("DELETE FROM case_mask_alias WHERE case_id = ?", (case_id,))
             self.conn.execute("DELETE FROM case_group WHERE id = ?", (case_id,))
             self.conn.commit()
         # 同步清理本机文件：原始 PDF、页面预览缓存；历史反馈记录与反馈 Markdown 归档保留
@@ -1788,11 +1861,28 @@ class V8Store:
         return row
 
     # ---- 审核与问题
-    def create_audit_run(self, case_id: int, document_id: int | None = None, *, input_stamp: str | None = None) -> int:
-        return self._exec(
-            "INSERT INTO audit_run (case_id, document_id, status, created_at, input_stamp) VALUES (?, ?, 'running', ?, ?)",
-            (case_id, document_id, now_iso(), input_stamp),
-        )
+    def create_audit_run(
+        self, case_id: int, document_id: int | None = None, *, input_stamp: str | None = None,
+        rule_versions: list[dict[str, Any]] | None = None,
+    ) -> int:
+        # 自定义条目可连同历史文件删除、复用 ID。按实际注入的规则原文去重留档，不保存病例提示词。
+        with self._lock, self.conn:
+            manifest = []
+            for rule in rule_versions or []:
+                entry = dict(rule)
+                content = entry.pop("content")
+                self.conn.execute("INSERT OR IGNORE INTO audit_rule_snapshot(content) VALUES (?)", (content,))
+                entry["snapshot_id"] = self.conn.execute("SELECT id FROM audit_rule_snapshot WHERE content = ?", (content,)).fetchone()[0]
+                manifest.append(entry)
+            cur = self.conn.execute(
+                "INSERT INTO audit_run (case_id, document_id, status, created_at, input_stamp, rule_versions_json) "
+                "VALUES (?, ?, 'running', ?, ?, ?)",
+                (case_id, document_id, now_iso(), input_stamp, json.dumps(manifest, ensure_ascii=False)),
+            )
+            return int(cur.lastrowid)
+
+    def get_rule_snapshot(self, snapshot_id: int) -> dict[str, Any] | None:
+        return self._one("SELECT content FROM audit_rule_snapshot WHERE id = ?", (snapshot_id,))
 
     def finish_audit_run(self, run_id: int, *, status: str, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0, total_tokens: int = 0, skills: list[str] | None = None, kb_ids: list[str] | None = None, findings_count: int = 0, pages_total: int = 0, pages_included: int = 0, error: str = "") -> None:
         self._exec(
@@ -1807,7 +1897,7 @@ class V8Store:
             (case_id,),
         )
         if row:
-            for key in ("skills_json", "kb_ids_json"):
+            for key in ("skills_json", "kb_ids_json", "rule_versions_json"):
                 try:
                     row[key] = json.loads(row.get(key) or "[]")
                 except ValueError:
@@ -2100,23 +2190,60 @@ class V8Store:
             "purged_retracted": purged_retracted,
         }
 
+    # 保留旧问题时 run_id 可能早于最近一次审核。按原批次关联，不以当前启用版本补全历史缺口。
+    _FINDING_SQL = """
+        SELECT f.*, ar.rule_versions_json,
+               (SELECT COUNT(*) FROM feedback fb WHERE fb.finding_id = f.id) AS feedback_count
+        FROM finding f LEFT JOIN audit_run ar ON ar.id = f.run_id
+    """
+
+    @staticmethod
+    def _resolve_rule_versions(ref: str, raw: str | None) -> list[dict[str, Any]]:
+        if not ref or not raw:
+            return []
+        try:
+            versions = json.loads(raw)
+        except (TypeError, ValueError):
+            return []
+        if not isinstance(versions, list):
+            return []
+        # 模型输出已由 _filter_rule_ref 规范化；仅接受精确 ID 或唯一的技能名，不猜测自由文本。
+        result = []
+        for part in ref.split("、"):
+            token = part.strip()
+            matches = [
+                v for v in versions if isinstance(v, dict) and token
+                and (v.get("id") == token or (v.get("kind") == "skill" and v.get("name") == token))
+            ]
+            if len(matches) != 1:
+                continue
+            rule = matches[0]
+            if rule.get("kind") in ("skill", "kb") and rule.get("id") and re.fullmatch(r"[1-9]\d*", str(rule.get("version"))):
+                if rule not in result:
+                    result.append(rule)
+        return result
+
     @staticmethod
     def _decode_finding(row: dict[str, Any]) -> dict[str, Any]:
+        # 在读取边界统一旧值，详情、证据预览及整改导出都使用与工作台一致的严重度。
+        if row.get("severity") == "严重":
+            row["severity"] = "高"
         try:
             related = json.loads(row.get("related_docs_json") or "[]")
         except (ValueError, TypeError):
             related = []
         row["related_docs"] = related if isinstance(related, list) else []
+        row["rule_versions"] = V8Store._resolve_rule_versions(row.get("rule_ref") or "", row.pop("rule_versions_json", None))
         assigned = row.get("assigned_nurse_id")
         row["assigned_nurse_id"] = int(assigned) if assigned is not None else None
         return row
 
     def list_findings(self, case_id: int) -> list[dict[str, Any]]:
-        order = "CASE severity WHEN '高' THEN 0 WHEN '中' THEN 1 WHEN '低' THEN 2 ELSE 3 END, id"
-        return [self._decode_finding(row) for row in self._rows(f"SELECT * FROM finding WHERE case_id = ? ORDER BY {order}", (case_id,))]
+        order = "CASE severity WHEN '高' THEN 0 WHEN '严重' THEN 0 WHEN '中' THEN 1 WHEN '低' THEN 2 ELSE 3 END, f.id"
+        return [self._decode_finding(row) for row in self._rows(self._FINDING_SQL + f" WHERE f.case_id = ? ORDER BY {order}", (case_id,))]
 
     def get_finding(self, finding_id: int) -> dict[str, Any] | None:
-        row = self._one("SELECT * FROM finding WHERE id = ?", (finding_id,))
+        row = self._one(self._FINDING_SQL + " WHERE f.id = ?", (finding_id,))
         return self._decode_finding(row) if row else None
 
     def update_finding_status(self, finding_id: int, status: str) -> None:
@@ -2207,6 +2334,11 @@ class V8Store:
         out["name"] = str(out.get("name") or "")
         out["aliases"] = cls._clean_alias_list(aliases, exclude=[out["name"]])
         out.pop("aliases_json", None)
+        try:
+            sources = json.loads(out.pop("alias_sources_json", None) or "{}")
+        except (TypeError, ValueError):
+            sources = {}
+        out["alias_sources"] = {a: sources[a] for a in out["aliases"] if isinstance(sources, dict) and a in sources}
         return out
 
     def list_nurses(self) -> list[dict[str, Any]]:
@@ -2225,8 +2357,8 @@ class V8Store:
             kept = [a for a in nurse["aliases"] if self._norm_nurse_key(a) not in alias_keys]
             if len(kept) != len(nurse["aliases"]):
                 self.conn.execute(
-                    "UPDATE nurse SET aliases_json = ?, updated_at = ? WHERE id = ?",
-                    (json.dumps(kept, ensure_ascii=False), now_iso(), nurse["id"]),
+                    "UPDATE nurse SET aliases_json = ?, alias_sources_json = ?, updated_at = ? WHERE id = ?",
+                    (json.dumps(kept, ensure_ascii=False), json.dumps({a: v for a, v in nurse["alias_sources"].items() if a in kept}, ensure_ascii=False), now_iso(), nurse["id"]),
                 )
 
     @classmethod
@@ -2272,8 +2404,9 @@ class V8Store:
             # 一个 OCR 写法只对应一位护士：新护士确认该写法后，从其他护士别名中移除
             self._strip_alias_from_others({self._norm_nurse_key(a) for a in alias_list}, keep_id=None)
             cur = self.conn.execute(
-                "INSERT INTO nurse (name, aliases_json, created_at, updated_at) VALUES (?,?,?,?)",
-                (display, json.dumps(alias_list, ensure_ascii=False), now, now),
+                "INSERT INTO nurse (name, aliases_json, alias_sources_json, created_at, updated_at) VALUES (?,?,?,?,?)",
+                (display, json.dumps(alias_list, ensure_ascii=False),
+                 json.dumps({a: {"source": "新建护士", "at": now} for a in alias_list}, ensure_ascii=False), now, now),
             )
             self.conn.commit()
             nurse_id = int(cur.lastrowid)
@@ -2319,6 +2452,7 @@ class V8Store:
         aliases: list[str] | None = None,
         add_aliases: list[str] | None = None,
         remove_aliases: list[str] | None = None,
+        assigned_ids: list[int] | None = None,
     ) -> dict[str, Any]:
         nurse = self.get_nurse(nurse_id)
         if nurse is None:
@@ -2361,11 +2495,22 @@ class V8Store:
                 continue
             seen.add(key)
             alias_list.append(alias)
+        now = now_iso()
+        sources = {a: v for a, v in nurse["alias_sources"].items() if a in alias_list}
+        for alias in alias_list:
+            if alias in nurse["aliases"]:
+                continue  # 未记录来源的旧别名也不能冒充本次新增
+            if alias == old_name:
+                sources[alias] = {"source": "护士更名", "at": now}
+            elif assigned_ids:
+                sources[alias] = {"source": "整改分组指定", "at": now, "finding_ids": assigned_ids}
+            else:
+                sources[alias] = {"source": "名单维护", "at": now}
         with self._lock:
             self._strip_alias_from_others({self._norm_nurse_key(a) for a in alias_list}, keep_id=int(nurse_id))
             self.conn.execute(
-                "UPDATE nurse SET name = ?, aliases_json = ?, updated_at = ? WHERE id = ?",
-                (new_name, json.dumps(alias_list, ensure_ascii=False), now_iso(), int(nurse_id)),
+                "UPDATE nurse SET name = ?, aliases_json = ?, alias_sources_json = ?, updated_at = ? WHERE id = ?",
+                (new_name, json.dumps(alias_list, ensure_ascii=False), json.dumps(sources, ensure_ascii=False), now, int(nurse_id)),
             )
             self.conn.commit()
         return self.get_nurse(nurse_id) or {}
@@ -2383,6 +2528,49 @@ class V8Store:
     def fb_code(self, feedback_id: int) -> str:
         return f"FB-{int(feedback_id):04d}"
 
+    @staticmethod
+    def feedback_context(fb: dict[str, Any], finding: dict[str, Any] | None) -> str:
+        """只选取模型需要的字段，不复制原始问题和规则版本快照。"""
+        block = "（无关联具体问题）"
+        if finding:
+            page = f" 第{finding['page_index']}页" if finding.get("page_index") else ""
+            block = (
+                f"问题标题：{finding.get('title') or ''}\n严重级别：{finding.get('severity') or ''}\n类别：{finding.get('category') or ''}\n"
+                f"对应文书：{finding.get('document_title') or ''}{page}\n证据：{finding.get('evidence') or ''}\n"
+                f"原因：{finding.get('reason') or ''}\n建议：{finding.get('suggestion') or ''}"
+            )
+        return (
+            f"文书类型：{fb.get('doc_type') or '未指定'}\n反馈类型：{fb.get('feedback_type') or '其他'}\n"
+            f"护士长反馈：{fb['content']}\n期望结果：{fb.get('expected') or '（未填写）'}\n关联问题：\n{block}"
+        )
+
+    def _masked_feedback_context(
+        self, case: dict[str, Any] | None, fb: dict[str, Any], finding: dict[str, Any] | None,
+    ) -> str | None:
+        # 无论当前开关如何，都在提交时去掉患者标识。日期平移仍以实际调用时的设置为准。
+        session = self.case_mask_session(case, enabled=True, shift_dates=False)
+        text = session.mask(self.feedback_context(fb, finding))
+        if case and case.get("case_code"):
+            text = text.replace(case["case_code"], "【病例编号】")
+        try:
+            session.check_patient_text(text)
+        except ValueError:
+            return None  # 仍允许本地记录和手动纠偏
+        standalone = not case or all(len(str(case.get(k) or "").strip()) >= 2 for k in ("patient_name", "inpatient_no"))
+        return json.dumps({"text": text, "standalone": standalone}, ensure_ascii=False)
+
+    def masked_feedback_text(self, feedback_id: int, *, has_case: bool) -> str:
+        row = self._one("SELECT masked_context FROM feedback WHERE id = ?", (feedback_id,))
+        try:
+            saved = json.loads((row or {}).get("masked_context") or "null")
+        except ValueError:
+            saved = None
+        if isinstance(saved, dict) and (has_case or saved.get("standalone") is True):
+            text = saved.get("text")
+            if isinstance(text, str) and text.strip():
+                return text
+        raise ValueError("无法核实这条反馈提交时的患者身份，已停止发送。请使用“手动转技能/知识”处理。")
+
     def create_feedback(self, data: dict[str, Any]) -> dict[str, Any]:
         content = str(data.get("content") or "").strip()
         if not content:
@@ -2390,26 +2578,31 @@ class V8Store:
         finding_id = data.get("finding_id") or None
         finding_title = finding_reason = finding_evidence = snapshot = None
         doc_type = str(data.get("doc_type") or "").strip() or None
-        case_code = None
+        case = finding = None
         if finding_id:
             finding = self.get_finding(int(finding_id))
             if finding:
                 # 提交时固化问题快照，原问题后续被合并/清理后反馈仍能展示当时上下文
-                snapshot = json.dumps({k: finding.get(k) for k in ("title", "reason", "evidence", "severity", "category", "document_title", "page_index", "suggestion")}, ensure_ascii=False)
+                snapshot = json.dumps({k: finding.get(k) for k in ("title", "reason", "evidence", "severity", "category", "document_title", "page_index", "suggestion", "run_id", "rule_ref", "rule_versions")}, ensure_ascii=False)
                 finding_title = finding.get("title")
                 finding_reason = finding.get("reason")
                 finding_evidence = finding.get("evidence")
                 if not doc_type and finding.get("document_id"):
                     doc = self.get_document(int(finding["document_id"]))
                     doc_type = str((doc or {}).get("doc_type") or "").strip() or None
+                if data.get("case_id") and int(data["case_id"]) != finding["case_id"]:
+                    raise ValueError("关联问题不属于该病例，请核对后重新提交")
                 if not data.get("case_id") and finding.get("case_id"):
                     data = {**data, "case_id": finding.get("case_id")}
         case_id = data.get("case_id") or None
         if case_id:
             case = self.get_case(int(case_id))
-            case_code = str((case or {}).get("case_code") or "") or None
+        case_code = (case or {}).get("case_code")
+        context = None
+        if (not case_id or case) and (not finding_id or finding):
+            context = self._masked_feedback_context(case, {**data, "doc_type": doc_type, "content": content}, finding)
         fid = self._exec(
-            "INSERT INTO feedback (case_id, case_code, finding_id, finding_title, finding_reason, finding_evidence, finding_snapshot, doc_type, feedback_type, content, expected, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'pending',?)",
+            "INSERT INTO feedback (case_id, case_code, finding_id, finding_title, finding_reason, finding_evidence, finding_snapshot, masked_context, doc_type, feedback_type, content, expected, status, created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?)",
             (
                 case_id,
                 case_code,
@@ -2418,6 +2611,7 @@ class V8Store:
                 finding_reason,
                 finding_evidence,
                 snapshot,
+                context,
                 doc_type,
                 str(data.get("feedback_type") or "其他").strip(),
                 content,
@@ -2439,12 +2633,14 @@ class V8Store:
         sql += " ORDER BY f.id DESC"
         rows = self._rows(sql, params)
         for row in rows:
+            row.pop("masked_context", None)
             row["code"] = self.fb_code(row["id"])
         return rows
 
     def get_feedback(self, feedback_id: int) -> dict[str, Any] | None:
         row = self._one("SELECT f.*, COALESCE(f.case_code, c.case_code) AS case_code FROM feedback f LEFT JOIN case_group c ON c.id = f.case_id WHERE f.id = ?", (feedback_id,))
         if row:
+            row.pop("masked_context", None)
             row["code"] = self.fb_code(row["id"])
         return row
 
@@ -2484,10 +2680,12 @@ class V8Store:
         path.write_text(dump_markdown(meta, body), encoding="utf-8")
 
     # ---- 调用日志
-    def create_llm_call(self, *, case_id: int | None, call_type: str, model: str, status: str, started_at: str) -> int:
+    def create_llm_call(
+        self, *, case_id: int | None, call_type: str, model: str, status: str, started_at: str, mask_enabled: bool | None = None,
+    ) -> int:
         return self._exec(
-            "INSERT INTO llm_call (case_id, call_type, model, status, started_at) VALUES (?,?,?,?,?)",
-            (case_id, call_type, model, status, started_at),
+            "INSERT INTO llm_call (case_id, call_type, model, status, started_at, mask_enabled) VALUES (?,?,?,?,?,?)",
+            (case_id, call_type, model, status, started_at, mask_enabled),
         )
 
     def finish_llm_call(self, call_id: int, *, status: str, model: str = "", prompt_tokens: int = 0, completion_tokens: int = 0, total_tokens: int = 0, duration_ms: int | None = None, error: str = "", request_path: str = "", finished_at: str = "") -> None:

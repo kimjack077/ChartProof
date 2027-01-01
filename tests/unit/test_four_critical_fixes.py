@@ -414,7 +414,7 @@ vm.runInNewContext(instrumented, sandbox);
     ],
   }};
   const reqCountBefore = requests.length;
-  const combinedAssign = h.rcAssignGroupToNurse(0, 1);
+  const combinedAssign = h.rcAssignGroupToNurse(0, 1, true);
   await new Promise((r) => setImmediate(r));
   deferreds["/api/rectification/assign"].shift().resolve({{
     ok: true,
@@ -426,9 +426,9 @@ vm.runInNewContext(instrumented, sandbox);
   const patchForCombined = reqsForCombined.filter((r) => r.method === "PATCH");
   const combinedAddAliases = reqsForCombined[0] && reqsForCombined[0].body && reqsForCombined[0].body.add_aliases;
 
-  // 对普通单人错字分组仍会通过持久化接口学习别名
+  // 显式选择记住写法后，普通单人错字分组仍会通过持久化接口学习别名
   const reqCountBeforeSingle = requests.length;
-  const singleAssign = h.rcAssignGroupToNurse(1, 1);
+  const singleAssign = h.rcAssignGroupToNurse(1, 1, true);
   await new Promise((r) => setImmediate(r));
   deferreds["/api/rectification/assign"].shift().resolve({{
     ok: true,

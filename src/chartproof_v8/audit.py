@@ -12,6 +12,7 @@ from typing import Any
 
 from .config import V8Paths
 from .evidence import contains_quote, normalize_quote
+from .identity import parse_identity_text as _parse_identity_text
 from .llm import LlmCancelled, LlmClient
 from .log import log_error, log_info, log_warning
 from .store import DOC_TYPE_NAMES, V8Store, coerce_finding_id, finding_text_key, guess_doc_type
@@ -152,7 +153,7 @@ def _parse_pdf_file(file_path: Path, original_name: str) -> dict[str, Any]:
         type_basis = "正文关键词" if fallback_type else ""
     note = f"共 {info.page_count} 页：{ok_pages} 页文字层直接提取"
     if ok_pages < info.page_count:
-        note += f"，{info.page_count - ok_pages} 页无有效文字层（MVP 暂不 OCR）"
+        note += f"，{info.page_count - ok_pages} 页无有效文字层，未纳入自动审核"
     if ok_pages:
         note += f"，已生成 Markdown 表格（{table_count} 个）" if table_count else "，已生成 Markdown 文本"
         note += f"，{MARKDOWN_FORMAT_MARK}"
@@ -168,70 +169,6 @@ def _parse_pdf_file(file_path: Path, original_name: str) -> dict[str, Any]:
         "parse_note": note,
         "pages": pages,
     }
-
-
-_LABEL_WORD_SET = {
-    "性别", "年龄", "科室", "科别", "床号", "住院号", "病案号", "入院日期", "出院日期", "姓名",
-    "孕产次", "预产期", "胎位", "诊断", "备注", "日期", "时间",
-}
-_NEXT_IDENTITY_LABEL = r"(?:性\s*别|年\s*龄|病\s*案\s*号|住\s*院\s*号|科\s*室|科\s*别|床\s*号|入\s*院\s*日\s*期|孕\s*产\s*次|预\s*产\s*期|胎\s*位|诊\s*断)"
-_DATE_LIKE_RE = re.compile(r"^\s*(?:19|20)\d{2}\s*[-/.年]\s*\d{1,2}(?:\s*[-/.月]\s*\d{1,2})?")
-
-
-def _clean_identity_text(text: str) -> str:
-    """把 Markdown 表格管道符与常见分隔符统一为空白，兼容“| 姓名 | 李小明 |”形式。"""
-    return re.sub(r"[|｜]", " ", str(text or ""))
-
-
-def _parse_identity_text(text: str) -> dict[str, str]:
-    info: dict[str, str] = {}
-    raw = _clean_identity_text(text)
-
-    def _next_label_boundary(rest: str) -> str:
-        # 取标签后到下一个已知标签/换行/标点之间的值
-        stop = re.search(rf"(?=\s*(?:{_NEXT_IDENTITY_LABEL})|\n|[;；,，])", rest)
-        return rest[: stop.start()] if stop else rest
-
-    m = re.search(r"姓\s*名\s*[:：]?\s*", raw)
-    if m:
-        value = _next_label_boundary(raw[m.end():])
-        name = re.sub(r"\s+", "", value).strip("·")
-        if (
-            2 <= len(name) <= 12
-            and re.fullmatch(r"[\u4e00-\u9fff·]+", name)
-            and name not in _LABEL_WORD_SET
-            and not re.search(r"日期|性别|年龄|科室|住院|病案|床号", name)
-        ):
-            info["patient_name"] = name
-    m = re.search(r"(?:病\s*案\s*号|住\s*院\s*号)\s*[:：]?\s*", raw)
-    if m:
-        value = _next_label_boundary(raw[m.end():]).strip()
-        token = re.match(r"[A-Za-z0-9][A-Za-z0-9_\-]{2,29}", value)
-        if token:
-            candidate = token.group(0).strip()
-            if candidate not in _LABEL_WORD_SET and not _DATE_LIKE_RE.match(candidate):
-                info["inpatient_no"] = candidate
-    m = re.search(r"床\s*号\s*[:：]?\s*", raw)
-    if m:
-        value = _next_label_boundary(raw[m.end():]).strip()
-        token = re.match(r"[A-Za-z0-9\u4e00-\u9fff]{1,8}", value)
-        if token:
-            candidate = token.group(0).strip()
-            if candidate not in _LABEL_WORD_SET and not _DATE_LIKE_RE.match(candidate) and not candidate.startswith(("住院", "病案", "性别", "年龄", "科室")):
-                info["bed_no"] = candidate
-    m = re.search(r"入\s*院\s*日\s*期\s*[:：]?\s*(20\d{2})\s*[-/.年]\s*(\d{1,2})\s*[-/.月]\s*(\d{1,2})\s*日?", raw)
-    if m:
-        info["admission_date"] = f"{int(m.group(1)):04d}-{int(m.group(2)):02d}-{int(m.group(3)):02d}"
-    # HIS 打印文本中“科室 产房/科别 产房”不一定带冒号
-    m = re.search(r"(?:科\s*室|科\s*别)\s*[:：]?\s*", raw)
-    if m:
-        value = _next_label_boundary(raw[m.end():]).strip()
-        token = re.match(r"[\u4e00-\u9fff]{2,10}", value)
-        if token:
-            candidate = token.group(0)
-            if candidate not in _LABEL_WORD_SET and not _DATE_LIKE_RE.match(candidate):
-                info["department"] = candidate
-    return info
 
 
 def _iter_page_identities(pages: list[dict[str, Any]]) -> list[tuple[int, dict[str, str]]]:
@@ -381,7 +318,7 @@ def import_pdf_bytes(paths: V8Paths, store: V8Store, case_id: int, filename: str
         raise ValueError("文件内容为空")
     original_name = Path(str(filename).replace("\\", "/")).name or "document.pdf"
     if not original_name.lower().endswith(".pdf"):
-        raise ValueError("V8 MVP 目前仅支持 PDF 文档")
+        raise ValueError("仅支持上传 PDF 文档")
     safe = safe_filename(original_name, max_len=80, fallback=f"{uuid.uuid4().hex[:8]}.pdf")
     if not safe.lower().endswith(".pdf"):
         safe += ".pdf"
@@ -422,7 +359,7 @@ def _prepare_pdf_upload(paths: V8Paths, filename: str, data: bytes) -> dict[str,
         raise ValueError("文件内容为空")
     original_name = Path(str(filename).replace("\\", "/")).name or "document.pdf"
     if not original_name.lower().endswith(".pdf"):
-        raise ValueError("V8 MVP 目前仅支持 PDF 文档")
+        raise ValueError("仅支持上传 PDF 文档")
     safe = safe_filename(original_name, max_len=80, fallback=f"{uuid.uuid4().hex[:8]}.pdf")
     if not safe.lower().endswith(".pdf"):
         safe += ".pdf"
@@ -1004,6 +941,10 @@ def _select_skills(store: V8Store, doc_codes: list[str]) -> list[dict[str, Any]]
     return selected
 
 
+def _skill_prompt_block(skill: dict[str, Any]) -> str:
+    return f"### {skill['name']}（{skill['id']} v{skill['version']}）\n{skill['body']}"
+
+
 def _build_audit_prompt(
     case: dict[str, Any],
     docs: list[dict[str, Any]],
@@ -1039,7 +980,7 @@ def _build_audit_prompt(
         f"- [{d.get('prompt_tag') or d.get('doc_type') or 'UNK'}] {d.get('title')}（{d.get('page_count') or 0} 页）"
         for d in docs
     )
-    skill_block = "\n\n".join(f"### {s['name']}（{s['id']} v{s['version']}）\n{s['body']}" for s in skills) or "（无匹配技能，按通用护理质控原则审核）"
+    skill_block = "\n\n".join(_skill_prompt_block(s) for s in skills) or "（无匹配技能，按通用护理质控原则审核）"
     kb_block = "\n".join(c.to_prompt_line() for c in kb_chunks) or "（本次未检索到相关知识条目，请依据技能与专业常识审核）"
     focus_rule = (
         f"4. 本次为单文书聚焦审核：document_title 固定填写《{scope_doc.get('title') or ''}》，不要输出“跨文书矛盾”类问题；\n"
@@ -1060,7 +1001,7 @@ def _build_audit_prompt(
     )
     multi_fetal_rule = (
         "多胎妊娠（双胎/三胎等）程序判定口径："
-        "①同一病例存在多份出生记录且病案号主号相同、仅尾部副号不同（如 _1/_2/_3 或 -1/-2/-3，例：1009857_1 与 1009857_2）时，"
+        "①同一病例存在多份出生记录且病案号主号相同、仅尾部副号不同（如 _1/_2/_3 或 -1/-2/-3，例：同一主号_1 与 同一主号_2）时，"
         "属于双胎/多胎新生儿各自的病案号副号，同母多胎新生儿姓名均为“某某之子/之女”亦属正常，"
         "不得报告“病案号不一致/矛盾/副号填写错误”或“重复记录”；"
         "②待产/产程/催产记录胎心（次/分）列同一格记录两个数值（如 142/153、153/160）时，"
@@ -2100,10 +2041,10 @@ def _prior_findings_for_prompt(
                 "id": int(r["id"]),
                 "status_label": labels[str(r["status"])],
                 "location": location,
-                "category": str(r.get("category") or ""),
+                "category": session.mask(str(r.get("category") or "")),
                 "title": session.mask(str(r.get("title") or "")),
-                "evidence": session.mask(re.sub(r"\s+", " ", str(r.get("evidence") or ""))[:160]),
-                "reason": session.mask(re.sub(r"\s+", " ", str(r.get("reason") or ""))[:160]),
+                "evidence": session.mask(re.sub(r"\s+", " ", str(r.get("evidence") or "")))[:160],
+                "reason": session.mask(re.sub(r"\s+", " ", str(r.get("reason") or "")))[:160],
             }
         )
     return items, {p["id"] for p in items}
@@ -2111,7 +2052,6 @@ def _prior_findings_for_prompt(
 
 def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, document_id: int | None = None, cancel_event: Any = None) -> dict[str, Any]:
     """执行智能审核：全量审核整份病例，或指定 document_id 仅聚焦审核单份文书。"""
-    from .deidentify import Deidentifier
     from .timeline import DocPacket, build_case_digest
 
     case = store.get_case(case_id)
@@ -2156,23 +2096,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     mask_on = bool(settings.get("mask", True))
     shift_dates = bool(settings.get("shift_dates", True))
     effective_date_shifted = bool(mask_on and shift_dates)
-    identities = [
-        {
-            "patient_name": case.get("patient_name"),
-            "inpatient_no": case.get("inpatient_no"),
-            "bed_no": case.get("bed_no"),
-        }
-    ]
-    staff_names = [
-        str(n.get("name") or "").strip()
-        for n in store.list_nurses()
-        if len(str(n.get("name") or "").strip()) >= 2
-    ]
-    session = Deidentifier(enabled=mask_on, shift_dates=effective_date_shifted).create_session(
-        identities=identities,
-        staff_names=staff_names,
-        admission_date=case.get("admission_date"),
-    )
+    session = store.case_mask_session(case, enabled=mask_on, shift_dates=effective_date_shifted)
     # 绝不静默抽页（max_table_chars=0 保证全部逐页原文完整送审）；但限制时间线与切片索引上限，避免长病例同一记录重复 2-3 遍。
     raw_digest = digest.to_prompt_text(
         max_timeline_lines=80 if scope_doc is not None else 180,
@@ -2180,6 +2104,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         max_table_chars=0,
     )
     masked_digest = session.mask(raw_digest)
+    session.check_patient_text(masked_digest)
     masked_pages: dict[tuple[int, int], str] = {}
     for doc, packet in zip(docs, packets, strict=True):
         did = int(doc["id"])
@@ -2194,6 +2119,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     kb_chunks = retrieve_kb(store, kb_query, doc_codes, kb_event_tags, top_k=kb_top_k)
     masked_case = {
         **case,
+        "case_code": "【病例编号】" if mask_on else case.get("case_code"),
         "patient_name": session.mask(str(case.get("patient_name") or "")),
         "inpatient_no": session.mask(str(case.get("inpatient_no") or "")),
         "bed_no": session.mask_bed_value(case.get("bed_no")),
@@ -2209,6 +2135,11 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     prior_for_prompt, claimable_ids = _prior_findings_for_prompt(
         store, case_id, session, masked_docs, scope_doc_id=int(scope_doc["id"]) if scope_doc is not None else None
     )
+    session.check_patient_text(f"姓名：{masked_case['patient_name']}\n住院号：{masked_case['inpatient_no']}")
+    for doc in masked_docs:
+        session.check_patient_text(doc["title"])
+    for prior in prior_for_prompt:
+        session.check_patient_text("\n".join(str(value) for value in prior.values()))
     system, prompt = _build_audit_prompt(
         masked_case,
         masked_docs,
@@ -2225,11 +2156,16 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     run_id = store.create_audit_run(
         case_id, document_id=int(scope_doc["id"]) if scope_doc is not None else None,
         input_stamp=store.audit_input_stamp(case, stored_docs_for_stamp),
+        # 直接记录构造提示词所用的版本，不在模型返回后重新读取可能已更新的条目。
+        rule_versions=[
+            *({"kind": "skill", "id": s["id"], "name": s["name"], "version": s["version"], "content": _skill_prompt_block(s)} for s in skills),
+            *({"kind": "kb", "id": c.chunk_id, "name": c.source_name, "version": c.version, "content": c.to_prompt_line()} for c in kb_chunks),
+        ] if pages_included else [],
     )
-    scope_desc = f"单文书聚焦 doc_id={scope_doc['id']} title={scope_doc.get('title')}" if scope_doc is not None else "全量审核"
+    scope_desc = f"单文书聚焦 doc_id={scope_doc['id']}" if scope_doc is not None else "全量审核"
     if pages_included == 0:
         # 纯图片/无有效文字层 PDF 不能当作“审完没问题”，单独标记 no_text 并提示需要人工核对或 OCR
-        message = "所选文书均无有效文字层（MVP 暂不 OCR），未进行有效审核"
+        message = "所选文书均无有效文字层，未纳入自动审核，请人工核对原图。"
         store.finish_audit_run(run_id, status="no_text", error=message, pages_total=pages_total, pages_included=0)
         log_warning(paths, f"智能审核未执行 case_id={case_id} run_id={run_id}：{message}")
         return {
@@ -2263,6 +2199,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             prompt,
             system=system,
             call_type="audit",
+            mask_enabled=mask_on,
             case_id=case_id,
             label=label_prefix,
             max_tokens=int(settings.get("max_tokens") or 131072),
@@ -2281,6 +2218,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
                 retry_prompt,
                 system=system,
                 call_type="audit",
+                mask_enabled=mask_on,
                 case_id=case_id,
                 label="智能审核（格式重试）",
                 max_tokens=int(settings.get("max_tokens") or 131072),
@@ -2414,37 +2352,20 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
         related_skills = all_skills[:6]
     skill_inventory = "\n".join(f"- {s['id']}：{s['name']}（适用 {','.join(s.get('doc_types') or [])}，v{s['version']}）" for s in all_skills)
     current_skill_block = "\n\n".join(f"### {s['id']} {s['name']}（当前版本 v{s['version']}）\n{s['body']}" for s in related_skills)
-    # 反馈草稿同样遵守“发送前脱敏患者标识”设置，避免病例号/姓名/证据原文外发
-    from .deidentify import Deidentifier
-
-    settings = getattr(client, "settings", {}) or {}
+    settings = client.settings
     mask_on = bool(settings.get("mask", True))
-    shift_dates = bool(settings.get("shift_dates", True))
-    effective_date_shifted = bool(mask_on and shift_dates)
-    identity = {
-        "patient_name": (case or {}).get("patient_name"),
-        "inpatient_no": (case or {}).get("inpatient_no"),
-        "bed_no": (case or {}).get("bed_no"),
-    }
-    staff_names = [
-        str(n.get("name") or "").strip()
-        for n in store.list_nurses()
-        if len(str(n.get("name") or "").strip()) >= 2
-    ]
-    session = Deidentifier(enabled=mask_on, shift_dates=effective_date_shifted).create_session(
-        identities=[identity] if case else [],
-        staff_names=staff_names,
-        admission_date=(case or {}).get("admission_date"),
-    )
-
-    def mask_text(value: Any) -> str:
-        return session.mask(str(value or ""))
-
-    feedback_content = mask_text(fb.get("content"))
-    feedback_expected = mask_text(fb.get("expected"))
-    masked_finding_title = mask_text((finding or {}).get("title"))
-    masked_finding_reason = mask_text((finding or {}).get("reason"))
-    masked_finding_evidence = mask_text((finding or {}).get("evidence"))
+    if mask_on:
+        # 不从可能已经变更或删除的病例反推旧身份，也不回退到原始反馈或问题快照。
+        context = store.masked_feedback_text(feedback_id, has_case=case is not None)
+        case_line = "【病例编号】" if case or fb.get("case_code") else "（未关联病例）"
+    else:
+        if not case and (fb.get("case_id") or fb.get("case_code") or fb.get("finding_id")):
+            raise ValueError("原病例已删除，无法发送未脱敏的历史反馈。请开启脱敏或使用“手动转技能/知识”处理。")
+        context = store.feedback_context(fb, finding)
+        case_line = f"{case.get('case_code') or ''} {case.get('patient_name') or ''}".strip() if case else "（未关联病例）"
+    session = store.case_mask_session(case, enabled=mask_on, shift_dates=mask_on and bool(settings.get("shift_dates", True)))
+    context = session.mask(context)
+    session.check_patient_text(context)
     # 本地知识库检索不外发到模型，使用未脱敏原始文本以避免【D0】等占位符降低召回精度
     raw_query = " ".join([
         str(fb.get("content") or ""),
@@ -2455,31 +2376,13 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
     ])
     kb_chunks = retrieve_kb(store, raw_query, [doc_type] if doc_type else ["*"], [], top_k=6)
     kb_block = "\n".join(c.to_prompt_line() for c in kb_chunks) or "（暂无相关条目）"
-    finding_block = "（无关联具体问题）"
-    if finding:
-        page_text = f" 第{finding['page_index']}页" if finding.get("page_index") else ""
-        finding_block = (
-            f"问题标题：{masked_finding_title}\n严重级别：{finding.get('severity') or ''}\n类别：{finding.get('category') or ''}\n"
-            f"对应文书：{mask_text(finding.get('document_title'))}{page_text}\n"
-            f"证据：{masked_finding_evidence}\n原因：{masked_finding_reason}\n建议：{mask_text(finding.get('suggestion'))}"
-        )
-    if case:
-        masked_case_code = "【病例编号】" if (mask_on and case.get("case_code")) else str(case.get("case_code") or "")
-        case_line = f"{masked_case_code} {mask_text(case.get('patient_name'))}".strip()
-    else:
-        case_line = "（未关联病例）"
     system = "你是护理文书质控知识工程师，负责根据护士长反馈修订审核技能或本地知识库。只输出严格 JSON。"
     prompt = f"""请根据下面的护士长反馈，给出应写入本地知识库或文书审核技能的修改草稿。
 
 ## 一、反馈信息
 反馈编号：{fb.get('code')}
 病例：{case_line}
-文书类型：{doc_type or '未指定'}
-反馈类型：{fb.get('feedback_type') or '其他'}
-护士长反馈：{feedback_content}
-期望结果：{feedback_expected or '（未填写）'}
-关联问题：
-{finding_block}
+{context}
 
 ## 二、当前相关技能（可更新，返回修改后的完整正文；也可新建技能）
 技能清单：
@@ -2498,7 +2401,10 @@ def generate_feedback_draft(paths: V8Paths, store: V8Store, client: LlmClient, f
 2. content 必须是可直接投入使用的完整 Markdown 正文（不是片段）；更新既有条目时要保留原有有效内容并融入反馈；
 3. doc_types 用文书代码（如 BZ、CC、FM、TW），通用填 ["*"]；
 4. 草稿写入后供所有病例长期使用：title、content、summary、tags 中严禁出现任何【…】形式的脱敏占位符（如【D0】【D1】【患者1姓名】【病例编号】等），也不得写入个案真实姓名、住院号、具体日期；请统一改写为“患者”“相关日期”“入院当日”“次日”等通用表述。"""
-    answer = client.complete(prompt, system=system, call_type="feedback_draft", case_id=fb.get("case_id"), label=f"反馈纠偏草稿 #{fb['code']}")
+    answer = client.complete(
+        prompt, system=system, call_type="feedback_draft", mask_enabled=mask_on,
+        case_id=fb.get("case_id"), label=f"反馈纠偏草稿 #{fb['code']}",
+    )
     data = _json_from_answer(answer["text"])
     if not isinstance(data, dict):
         raise ValueError("模型返回格式不正确，无法解析纠偏草稿")

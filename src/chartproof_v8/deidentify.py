@@ -18,6 +18,12 @@ from typing import Any
 # 注意：不能用 \b —— Python 中汉字属于 \w，身份证号/日期紧挨汉字（如“身份证110101...”）时 \b 不成立
 _ID_CARD_RE = re.compile(r"(?<!\d)\d{17}[\dXx](?![\dA-Za-z])")
 _PHONE_RE = re.compile(r"(?<!\d)1[3-9]\d{9}(?!\d)")
+_STAFF_NAME_TOKEN = re.compile(r"【医护姓名[1-9][0-9]*】")
+_UNMASKED_LABEL = re.compile(
+    r"(?:姓\s*名|病\s*案\s*号|住\s*院\s*号)(?:[ \t]*[:：=|｜][ \t]*|[ \t]+|(?=[A-Za-z0-9]))"
+    r"(?!性\s*别|年\s*龄|床\s*号|科\s*[室别]|住\s*院\s*号|病\s*案\s*号|未填|不详|未知)"
+    r"[A-Za-z0-9\u4e00-\u9fff]"
+)
 # 年份兼容 19xx（如出生日期 1978-05-03）与 20xx，避免历史日期明文外发
 _DATE_YMD_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)")
 
@@ -174,6 +180,21 @@ class MaskSession:
         base = raw[:-1].strip() if raw.endswith("床") else raw
         token = self._bed_tokens_by_base.get(base) or self._bed_tokens_by_base.get(raw)
         return token if token is not None else raw
+
+    def check_patient_text(self, text: str) -> None:
+        """只检查已脱敏的病例来源文本，不把技能说明中的字段示例误判为患者资料。"""
+        if not self.enabled:
+            return
+        # 仅在检查时跳过完整医护占位符内的“姓名1”等字样，保留括号以免前后字段拼接。
+        text = _STAFF_NAME_TOKEN.sub("【】", text)
+        # 未解析的显式身份栏、ASCII 边界或 PDF 字间空格造成的编号漏替换都不能外发。
+        compact = re.sub(r"\s+", "", text)
+        if _UNMASKED_LABEL.search(text) or any(
+            re.sub(r"\s+", "", raw) in compact
+            for raw, token in self.forward.items()
+            if "住院号" in token and len(raw) >= 4
+        ):
+            raise ValueError("无法可靠脱敏患者身份信息，已停止发送。请核对文书中的姓名、住院号和病例资料。")
 
     def restore(self, text: str) -> str:
         """把占位符/日期占位符还原为真实文本（用于本机展示给质控人员）。"""

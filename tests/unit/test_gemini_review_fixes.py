@@ -8,6 +8,8 @@ import time
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from chartproof_v8 import audit, rectification
 from chartproof_v8.config import V8Paths
 from chartproof_v8.deidentify import Deidentifier
@@ -209,12 +211,13 @@ def test_date_variant_placeholders_verify_equal_and_restore_exact():
     assert normalize_quote("36.5") != normalize_quote("365")
 
 
-def test_staff_names_masked_in_audit_and_feedback_draft(tmp_path):
+@pytest.mark.parametrize("single_doc", [False, True], ids=["full", "single"])
+def test_staff_names_masked_in_audit_and_feedback_draft(tmp_path, single_doc):
     paths, store = _new_store(tmp_path)
     try:
         store.create_nurse("宋铜铜")
         case = store.create_case({"patient_name": "测试孕产妇", "inpatient_no": "1008811", "admission_date": "2026-12-20"})
-        store.add_document(
+        did = store.add_document(
             case["id"],
             title="待产记录",
             doc_type="DC",
@@ -242,7 +245,7 @@ def test_staff_names_masked_in_audit_and_feedback_draft(tmp_path):
             mask=True,
             shift_dates=True,
         )
-        res = audit.run_audit(paths, store, fake_audit, case["id"])
+        res = audit.run_audit(paths, store, fake_audit, case["id"], document_id=did if single_doc else None)
         assert "宋铜铜" not in fake_audit.prompts[0]
         assert "【医护姓名1】" in fake_audit.prompts[0]
         stored = res["findings"][0]
@@ -253,8 +256,19 @@ def test_staff_names_masked_in_audit_and_feedback_draft(tmp_path):
         fake_fb = _FakeClient({"target": "skill", "title": "口径", "content": "说明", "doc_types": ["DC"]}, mask=True)
         audit.generate_feedback_draft(paths, store, fake_fb, fb["id"])
         assert "宋铜铜" not in fake_fb.prompts[0]
+        assert "【医护姓名1】已签字" in fake_fb.prompts[0]
     finally:
         store.close()
+
+
+def test_patient_guard_skips_only_complete_staff_tokens():
+    # 历史反馈中的占位符不一定还在当前名册对应的映射里。
+    session = Deidentifier().create_session(identities=[{"inpatient_no": "SIM12345"}])
+    masked = "签名：【医护姓名1】 复核人姓名：【医护姓名12】已签字"
+    session.check_patient_text(masked)
+    for unsafe in ("姓名1", "【姓名：模拟患者】", "【医护姓名12A】", "【病案号A1234】", "【SIM 12345】"):
+        with pytest.raises(ValueError, match="停止发送"):
+            session.check_patient_text(f"{masked} {unsafe}")
 
 
 # ------------------------------------------------------------------ I-4: 全量原文零丢页 + 时间线/切片有界

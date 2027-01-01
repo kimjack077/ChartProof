@@ -5,8 +5,8 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>ChartProof V8 · 护理文书智能审核</title>
   <link rel="icon" href="/assets/logo.png">
-  <link rel="stylesheet" href="/static/app.css?v=8y">
-  <link rel="stylesheet" href="/static/workbench.css?v=8y">
+  <link rel="stylesheet" href="/static/app.css?v=9a">
+  <link rel="stylesheet" href="/static/workbench.css?v=9a">
 </head>
 <body>
   <header class="topbar">
@@ -17,7 +17,7 @@
     </div>
     <div class="top-right">
       <span id="workDate" class="work-date"></span>
-      <span id="modePill" class="pill pill-muted">连接中</span>
+      <a id="modePill" class="pill pill-muted" href="#/llm" title="打开模型日志与设置">连接中</a>
     </div>
   </header>
 
@@ -31,14 +31,15 @@
         <div class="nav-section">系统管理</div>
         <button class="nav-item" data-nav="skills">技能包</button>
         <button class="nav-item" data-nav="kb">知识库</button>
-        <button class="nav-item" data-nav="llm">模型日志</button>
+        <button class="nav-item" data-nav="llm">模型日志与设置</button>
       </nav>
       <img class="sidebar-art" src="/static/ward.svg" alt="">
     </aside>
-    <main id="main" class="content" aria-live="polite"></main>
+    <main id="main" class="content"></main>
   </div>
 
-  <div id="toast" class="toast hidden"></div>
+  <div id="toast" class="toast hidden" aria-hidden="true"></div>
+  <div id="announcer" class="sr-only" role="status" aria-live="polite" aria-atomic="true"></div>
   <div id="modalRoot"></div>
   <div id="busy" class="busy hidden">
     <div class="busy-card">
@@ -53,6 +54,6 @@
       </div>
     </div>
   </div>
-  <script src="/static/app.js?v=8y"></script>
+  <script src="/static/app.js?v=9a"></script>
 </body>
 </html>

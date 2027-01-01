@@ -1668,7 +1668,7 @@ def build_rectification_preview(
     unmatched_findings = sum(g["finding_count"] for g in group_items if g["roster_status"] in (MATCH_AMBIGUOUS, MATCH_UNMATCHED))
     warnings: list[str] = []
     if ocr_errors:
-        warnings.append(f"签名 OCR 异常：{sorted(ocr_errors)[0]}")
+        warnings.append("部分签名识别失败，请对照原图核对责任人。")
     elif not ocr_available():
         warnings.append("当前环境未安装 RapidOCR，无法识别签名，问题已归入“未识别签名”，可在分组中指定责任人。")
     if not nurses:
@@ -1703,6 +1703,7 @@ def build_rectification_preview(
             "ocr_available": ocr_available(),
         },
         "warnings": warnings,
+        "ocr_errors": sorted(ocr_errors),
         "groups": group_items,
     }
 

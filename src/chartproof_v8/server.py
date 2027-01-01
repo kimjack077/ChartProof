@@ -39,7 +39,7 @@ from .config import (
 from .llm import CALL_TYPE_LABELS, LlmCancelled, LlmClient, LlmError
 from .log import log_error, log_warning, recent_log_lines
 from .rectification import build_rectification_preview, export_rectification
-from .store import DOC_TYPE_NAMES, DOC_TYPES, V8Store, builtin_knowledge_ids, builtin_skill_ids
+from .store import DOC_TYPE_NAMES, DOC_TYPES, V8Store, builtin_knowledge_ids, builtin_skill_ids, parse_markdown
 
 STATIC_DIR = Path(__file__).resolve().parent / "static"
 ASSETS_DIR = Path(__file__).resolve().parent / "assets"
@@ -59,6 +59,13 @@ class ApiError(Exception):
 def json_response(data: Any, status: int = 200) -> tuple[int, bytes, str, dict[str, str]]:
     body = json.dumps(data, ensure_ascii=False, default=str).encode("utf-8")
     return status, body, "application/json; charset=utf-8", {"Cache-Control": "no-store"}
+
+
+def _format_llm_call(call: dict[str, Any]) -> None:
+    call_type = str(call.get("call_type") or "")
+    call["type_label"] = CALL_TYPE_LABELS.get(call_type, call_type)
+    if call.get("mask_enabled") is not None:
+        call["mask_enabled"] = bool(call["mask_enabled"])
 
 
 def _jsonable(value: Any) -> Any:
@@ -348,6 +355,12 @@ class V8App:
                     "doc_types": [{"code": code, "name": name} for code, name in DOC_TYPES],
                 }
             )
+        m = re.fullmatch(r"/api/audit-rule-snapshots/(\d+)", path)
+        if m:
+            snapshot = self.store.get_rule_snapshot(int(m.group(1)))
+            if not snapshot:
+                raise ApiError(404, "此审核批次的规则原文不可用")
+            return json_response(snapshot)
         if path == "/api/cases":
             return json_response({"cases": self.store.list_cases()})
         if path == "/api/nurses":
@@ -475,7 +488,7 @@ class V8App:
             limit = max(1, min(1000, _int(query.get("limit"), 500) or 500))
             rows = self.store.list_llm_calls(limit=limit)
             for row in rows:
-                row["type_label"] = CALL_TYPE_LABELS.get(str(row.get("call_type") or ""), str(row.get("call_type") or ""))
+                _format_llm_call(row)
                 if row.get("case_id"):
                     case = self.store.get_case(int(row["case_id"]))
                     row["case_code"] = (case or {}).get("case_code") or ""
@@ -488,8 +501,7 @@ class V8App:
             detail = self.store.llm_call_detail(_int(m.group(1), 0) or 0)
             if detail is None:
                 raise ApiError(404, "调用记录不存在")
-            call = detail["call"]
-            call["type_label"] = CALL_TYPE_LABELS.get(str(call.get("call_type") or ""), str(call.get("call_type") or ""))
+            _format_llm_call(detail["call"])
             return json_response(detail)
         raise ApiError(404, "接口不存在")
 
@@ -768,58 +780,35 @@ class V8App:
                     body=str(body.get("body") or ""),
                 )
             return json_response({"ok": True, "entry": entry})
-        m = re.fullmatch(r"/api/skills/([^/]+)/restore", path)
+        m = re.fullmatch(r"/api/(skills|kb)/([^/]+)/restore", path)
         if m:
-            entry_id = urllib.parse.unquote(m.group(1))
+            skill = m.group(1) == "skills"
+            collection = self.store.skills if skill else self.store.knowledge
+            entry_id = urllib.parse.unquote(m.group(2))
             body = req.read_json()
             version = _int(body.get("version"), 0) or 0
-            content = self.store.skills.version_content(entry_id, version)
-            if not content:
-                raise ApiError(404, "版本不存在")
-            from .store import parse_markdown
-
-            meta, md_body = parse_markdown(content["content"], default_id=entry_id)
-            current = self.store.skills.get(entry_id) or {}
-            restored_enabled = meta.get("enabled")
-            if isinstance(restored_enabled, str):
-                restored_enabled = restored_enabled.strip().lower() in ("true", "1", "yes", "on")
-            # 回滚恢复目标版本的启用状态；目标版本未记录时保留当前启用状态，不再硬编码强制启用
-            enabled_value = bool(restored_enabled) if restored_enabled is not None else bool(current.get("enabled", True))
-            restore_meta: dict[str, Any] = {"doc_types": meta.get("doc_types") or ["*"], "enabled": enabled_value}
-            restored_name = str(meta.get("name") or meta.get("title") or "").strip()
-            if restored_name:
-                restore_meta["name"] = restored_name
-            entry = self.store.skills.save(entry_id, meta=restore_meta, body=md_body, note=f"回滚到 v{version}")
-            return json_response({"ok": True, "skill": entry})
-        m = re.fullmatch(r"/api/kb/([^/]+)/restore", path)
-        if m:
-            entry_id = urllib.parse.unquote(m.group(1))
-            body = req.read_json()
-            version = _int(body.get("version"), 0) or 0
-            content = self.store.knowledge.version_content(entry_id, version)
-            if not content:
-                raise ApiError(404, "版本不存在")
-            from .store import parse_markdown
-
-            meta, md_body = parse_markdown(content["content"], default_id=entry_id)
-            current = self.store.knowledge.get(entry_id) or {}
-            restored_enabled = meta.get("enabled")
-            if isinstance(restored_enabled, str):
-                restored_enabled = restored_enabled.strip().lower() in ("true", "1", "yes", "on")
-            enabled_value = bool(restored_enabled) if restored_enabled is not None else bool(current.get("enabled", True))
-            entry = self.store.knowledge.save(
-                entry_id,
-                meta={
-                    "title": meta.get("title") or meta.get("name") or entry_id,
-                    "category": meta.get("category") or "专科经验",
-                    "doc_types": meta.get("doc_types") or ["*"],
-                    "tags": meta.get("tags") or [],
-                    "enabled": enabled_value,
-                },
-                body=md_body,
-                note=f"回滚到 v{version}",
-            )
-            return json_response({"ok": True, "entry": entry})
+            with self.lock:
+                current = collection.get(entry_id)
+                content = collection.version_content(entry_id, version)
+                if not current or not content:
+                    raise ApiError(404, "版本不存在")
+                if "expected_version" in body and _int(body["expected_version"], 0) != current["version"]:
+                    raise ApiError(409, "当前版本已变化，请重新打开条目核对后再回滚")
+                meta, md_body = parse_markdown(content["content"], default_id=entry_id)
+                # 与历史列表的确认提示一致，未记录启停状态的旧版本沿用当前状态。
+                restore_meta = {"doc_types": meta.get("doc_types") or ["*"], "enabled": content["enabled"]}
+                if skill:
+                    restored_name = str(meta.get("name") or meta.get("title") or "").strip()
+                    if restored_name:
+                        restore_meta["name"] = restored_name
+                else:
+                    restore_meta.update({
+                        "title": meta.get("title") or meta.get("name") or entry_id,
+                        "category": meta.get("category") or "专科经验",
+                        "tags": meta.get("tags") or [],
+                    })
+                entry = collection.save(entry_id, meta=restore_meta, body=md_body, note=f"回滚到 v{version}")
+            return json_response({"ok": True, "skill" if skill else "entry": entry})
         if path == "/api/nurses":
             body = req.read_json()
             with self.lock:
@@ -853,7 +842,7 @@ class V8App:
                     if nurse_id is not None and str(nurse_id).strip() != "":
                         target_nid = int(nurse_id)
                         if add_aliases:
-                            nurse = self.store.update_nurse(target_nid, add_aliases=add_aliases)
+                            nurse = self.store.update_nurse(target_nid, add_aliases=add_aliases, assigned_ids=updated_ids)
                         else:
                             nurse = self.store.get_nurse(target_nid)
                 except KeyError as exc:

@@ -14,7 +14,6 @@ from chartproof_v8.server import V8App
 from chartproof_v8.store import CATEGORY_DOC_TYPES, DOC_TYPE_CODES, V8Store, normalize_doc_types
 from chartproof_v8.timeline import DocPacket, build_case_digest
 
-
 APP_JS_PATH = Path(__file__).resolve().parents[2] / "src" / "chartproof_v8" / "static" / "app.js"
 
 
