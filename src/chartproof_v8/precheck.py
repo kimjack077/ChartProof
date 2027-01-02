@@ -1,4 +1,4 @@
-"""程序确定性核对：体温单逐日漏项、安全核查表勾选与清点、催产/待产记录整列未填。
+"""程序确定性核对：体温单逐日漏项、安全核查表勾选与清点、产后观察时点。
 
 这几类文书的漏项可以直接数出来，不依赖大模型；同一份文书每次核对得到完全相同的条目，
 重审时能稳定沿用护士长已确认/已忽略的结论。对应技能停用后不执行。
@@ -11,6 +11,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from .timeline import _markdown_tables
+from .ward_rules import POSTPARTUM_REQUIRED, postpartum_rows
 
 _CHECKED, _UNCHECKED = "√", "□"
 
@@ -238,58 +239,27 @@ def check_safety_checklist(doc: dict[str, Any], pages: list[tuple[int, str]], va
     return out
 
 
-# ------------------------------------------------------------------ 整列未填
+# ------------------------------------------------------------------ 产后观察时点
 
-# 文书类型 → (核对的列名前缀, 严重度, 依据, 说明)。只核对表单实际印有的列。
-_BLANK_COLUMNS: dict[str, tuple[tuple[str, ...], str, tuple[str, ...], str]] = {
-    "CY": (("血压",), "中", ("QS-96", "skill-CY"), "缩宫素使用期间应观察并记录血压。"),
-    "DC": (("血压", "先露"), "低", ("QS-100", "skill-DC"), "若科室规定在体温单或产程记录中填写，可忽略。"),
-}
-_NO_VALUE_RE = re.compile(r"[\s/／\\\-—－]*")
-_MIN_BLANK_ROWS = 3
-
-
-def check_blank_columns(doc: dict[str, Any], pages: list[tuple[int, str]], valid_refs: set[str]) -> list[dict[str, Any]]:
-    """表单印有该列、全部记录行都为空或只填“/”时，合并报告一条。"""
-    prefixes, severity, refs, note = _BLANK_COLUMNS[str(doc.get("doc_type") or "").upper()]
-    total: dict[str, int] = {}
-    valued: set[str] = set()
-    first: dict[str, tuple[int, str]] = {}
-    slashed: set[str] = set()
-    for page_no, text in pages:
-        columns: dict[int, str] | None = None
-        for line in str(text or "").splitlines():
-            if not line.startswith("|"):
-                columns = None
-                continue
-            cells = [c.strip() for c in line.strip()[1:-1].split("|")]
-            if columns is None:
-                columns = {i: _plain(c) for i, c in enumerate(cells) if c.startswith(prefixes)}
-                continue
-            if set(line) <= set("|-: ") or not any(c for i, c in enumerate(cells) if i not in columns):
-                continue
-            for i, name in columns.items():
-                value = cells[i] if i < len(cells) else ""
-                total[name] = total.get(name, 0) + 1
-                first.setdefault(name, (page_no, line))
-                if not _NO_VALUE_RE.fullmatch(value):
-                    valued.add(name)
-                elif value:
-                    slashed.add(name)
-    blank = [n for n, count in total.items() if count >= _MIN_BLANK_ROWS and n not in valued]
-    if not blank:
+def check_postpartum_observation(doc: dict[str, Any], pages: list[tuple[int, str]], valid_refs: set[str]) -> list[dict[str, Any]]:
+    """产后 1 小时内每 15 分钟、1～2 小时每 30 分钟应有观察；应测时点整行没有测量值时合并报告一条。"""
+    rows = [r for r in postpartum_rows(pages) if r[0] in POSTPARTUM_REQUIRED]
+    done = [minute for minute, _p, _l, measured in rows if measured]
+    gaps = [r for r in rows if not r[3]]
+    if not done or not gaps:
         return []
-    page_no, line = first[blank[0]]
-    names = "、".join(blank)
-    state = "均为空或“/”" if slashed & set(blank) else "均为空"
+    names = "、".join(POSTPARTUM_REQUIRED[r[0]] for r in gaps)
+    unfinished = max(r[0] for r in gaps) > max(done)
+    tail = "最后一次记录之后的时点可能尚未到达，若文书尚未写完请忽略。" if unfinished else ""
     return [_finding(
-        doc, page_no, severity, "记录缺失", f"{doc.get('title') or '记录单'}{names}栏全程未记录", line,
-        f"程序逐行核对：表单印有{names}栏，全部 {max(total[n] for n in blank)} 行记录{state}。{note}",
-        f"核对{names}是否已测量，并按实际情况补录。", refs, valid_refs,
+        doc, gaps[0][1], "低" if unfinished and min(r[0] for r in gaps) > max(done) else "中", "记录缺失",
+        f"产后观察缺 {names} 记录", "\n".join(r[2] for r in gaps),
+        f"程序逐行核对：产后 1 小时内每 15 分钟、1～2 小时每 30 分钟应观察一次，{names}的血压、心率、阴道出血量均未记录。{tail}",
+        "核对该时点是否已观察，并按实际情况补录。", ("QS-99", "skill-FM"), valid_refs,
     )]
 
 
-_CHECKS = {"TW": check_temperature_sheet, "HC": check_safety_checklist, "CY": check_blank_columns, "DC": check_blank_columns}
+_CHECKS = {"TW": check_temperature_sheet, "HC": check_safety_checklist, "FM": check_postpartum_observation}
 
 
 def run_prechecks(docs: list[dict[str, Any]], pages_by_doc: dict[Any, list[tuple[int, str]]], skills: list[dict[str, Any]], valid_refs: set[str]) -> list[dict[str, Any]]:
@@ -307,7 +277,6 @@ def run_prechecks(docs: list[dict[str, Any]], pages_by_doc: dict[Any, list[tuple
 # ------------------------------------------------------------------ 与模型结果去重
 
 _SHEET_ITEMS = ("体温", "脉搏", "呼吸", "血压", "疼痛", "大便", "体重", "身高")
-_FORM_ITEMS = ("胎心", "宫缩", "胎动", "宫口", "胎位", "检查方式", "胎膜", "剂量", "滴", *_SHEET_ITEMS, "先露")
 _MISSING_RE = re.compile(r"未记录|漏记|漏测|缺|空白|未测|未填|仅记录|频次|中断|均为空|未见")
 _FOLLOW_UP_RE = re.compile(r"复测|复评|复查|降温|处理|止痛")
 _DATE_RE = re.compile(r"20\d{2}-\d{2}-\d{2}")
@@ -320,10 +289,6 @@ def _items(text: str, vocabulary: tuple[str, ...]) -> set[str]:
 def _covered_by(program: dict[str, Any], code: str, title: str) -> bool:
     """模型问题的标题是否只是在重复这条程序问题；涉及程序没有报告的栏目时一律保留。"""
     known = str(program.get("title") or "")
-    if code in _BLANK_COLUMNS:
-        named = _items(title, _FORM_ITEMS)
-        whole = re.search(r"全程|整列|全部|均为空|均为“/”|空白", title)
-        return bool(whole and named and named <= _items(known, _FORM_ITEMS))
     if code == "HC":
         if "清点" in known or "纱布" in known:
             return "清点" in title or "纱布" in title
@@ -368,4 +333,4 @@ def drop_repeated(
     return kept, dropped
 
 
-__all__ = ["drop_repeated", "check_blank_columns", "check_safety_checklist", "check_temperature_sheet", "parse_check_groups", "run_prechecks"]
+__all__ = ["drop_repeated", "check_postpartum_observation", "check_safety_checklist", "check_temperature_sheet", "parse_check_groups", "run_prechecks"]

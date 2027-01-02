@@ -1100,6 +1100,29 @@ def _locate_row_signer(
     return {"name": row["name"], "score": row.get("score", 0.0), "source": source, "role": row.get("role") or "row"}
 
 
+def _header_first_record_signer(
+    paths: V8Paths, store: V8Store, doc: dict[str, Any], finding: dict[str, Any], page_memory: dict[tuple[int, int], dict[str, Any]] | None,
+) -> dict[str, Any] | None:
+    """待产记录表头（诊断、生育史、入院生命体征等）由下方第一条胎心记录的签名者填写（护士长确认的口径）。"""
+    evidence = normalize_quote(str(finding.get("evidence") or ""))
+    if str(doc.get("doc_type") or "").upper() != "DC" or len(evidence) < 4:
+        return None
+    lines = str((store.get_page(int(doc["id"]), 1) or {}).get("text") or "").splitlines()
+    start = next((i for i, ln in enumerate(lines) if ln.startswith("|")), None)
+    if start is None or not contains_quote(normalize_quote(" ".join(lines[:start])), evidence):
+        return None
+    headers = [c.strip() for c in lines[start].strip()[1:-1].split("|")]
+    column = next((i for i, h in enumerate(headers) if "胎心" in h), None)
+    if column is None:
+        return None
+    for line in lines[start + 1:]:
+        cells = [c.strip() for c in line.strip()[1:-1].split("|")] if line.startswith("|") else []
+        if column < len(cells) and re.search(r"\d{2,3}", cells[column]):
+            signers = get_page_signers(paths, store, int(doc["id"]), 1, memory=page_memory)
+            return _locate_row_signer(store, signers, int(doc["id"]), 1, {"evidence": line}, source="header_first_record")
+    return None
+
+
 def resolve_finding_signer(
     paths: V8Paths,
     store: V8Store,
@@ -1167,6 +1190,9 @@ def resolve_finding_signer(
         row_info = _locate_row_signer(store, page_signers, int(document_id), page_index, finding, source="row")
         if row_info:
             return row_info
+        header_info = _header_first_record_signer(paths, store, doc, finding, page_memory)
+        if header_info:
+            return header_info
         # 页面按行签名，但证据定位不到具体记录行：保留为待人工确认，不再按出现次数/底部签名兜底猜测
         return _pending_signer_info()
     bottom = _primary_bottom_signer(bottom_signers)

@@ -3374,6 +3374,7 @@
   ];
   const RC_SOURCE_LABELS = {
     row: "行签名列",
+    header_first_record: "表头（首条胎心记录签名）",
     bottom: "底部签名",
     row_fallback: "行签名列（兜底）",
     bottom_fallback: "底部签名（兜底）",

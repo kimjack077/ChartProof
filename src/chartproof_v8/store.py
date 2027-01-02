@@ -497,7 +497,7 @@ DEFAULT_SKILLS = [
 先核对整份病例表头（姓名/住院号/床号/孕周/诊断/GPAL）是否一致；再按时间顺序通读跨文书时间线，检查入院、临产、破膜、分娩、手术、转科、返回病房等关键事件是否连贯；最后结合各文书专属技能检查记录完整性、临床逻辑与书写规范。
 
 ## 检查重点
-1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式等）。孕周为动态值：入院表头/首页诊断中的孕周是入院时点，待产/产程/病程记录中的孕周随孕周增长而变化，比较前先加上两次记录相隔的天数，换算后相差≤1周不判矛盾，仍相差≥2周或方向相反（如入院 39+3、后续 38+5）才提示。
+1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式等）；产房待产床（“待08”等）与病房床号不同属转床，不报告。孕周为动态值：入院表头/首页诊断中的孕周是入院时点，待产/产程/病程记录中的孕周随孕周增长而变化，比较前先加上两次记录相隔的天数，换算后相差≤1周不判矛盾，仍相差≥2周或方向相反（如入院 39+3、后续 38+5）才提示。
 2. 记录缺失：应记录而未记录（每班接班评估/病情变化记录、疼痛评分与镇痛后复评、生命体征频次、异常事件处理闭环等）。判断“缺失”前先核对相邻时间行与全部列：处理后下一行已记录复查/效果（如 NST 反应型、胎心恢复、疼痛评分下降）时，不得判为无复查/无闭环；同一行或相邻行已记录吸氧、停滴/调速、改变体位、汇报医师等任一处理措施时即视为已处理，不得因“仅吸氧”“未停滴”判处理措施不完整；确需提示只指出具体哪次异常后缺少处理或评价。
 3. 临床逻辑：时间倒置、数值异常（如脉压差 < 20mmHg）、处置与记录不匹配、转科/手术期间记录断档。注意：临产/破膜早于入院登记属于正常就诊过程，不得判为时间倒置。
 4. 术语规范：错别字（辅料→敷料）、不规范缩写（d/分→滴/分、大夫→医师、“二联”未写药名）、语句残缺。日期脱敏平移开启时不检查“日期写法不统一”。
@@ -650,8 +650,10 @@ DEFAULT_SKILLS = [
 - GPAL、孕周、诊断与其他文书一致；
 - 新生儿性别/体重/身长与出生记录一致（Apgar 评分在出生记录中核对，分娩记录不要求记录 Apgar）；
 - 会阴裂伤/侧切/缝合、产后出血量、分娩镇痛记录与“辅料→敷料”等术语；已写“分娩镇痛：椎管内麻醉”等具体方式时不得判“未记录镇痛方式”，只能指出具体药物/疼痛评分/效果评价缺失；
+- 产后观察：1小时内每15分钟、1～2小时每30分钟一次（漏测由程序核对，不必重复报告）；急产指总产程不足3小时；
 
 ## 可以忽略
+- 内缝（缝合：内）的针数；产后1小时15分钟、1小时45分钟未测量；
 - 页眉页脚、已脱敏标识；
 - 与临床无关的排版空格。
 
@@ -672,7 +674,7 @@ DEFAULT_SKILLS = [
 - 胎心监护、NST 异常处理；
 - “容指”“容指松”“容一指”是规范的宫口描述，不得因未写厘米数报告；常规递增滴速不要求逐次写调节依据；
 - 破膜时间、羊水性状与分娩记录/产程记录是否一致；
-- 血压、脉搏观察（血压栏全程空白或填“/”由程序核对，不必重复报告）；错别字“辅料”“d/分”。
+- 错别字“辅料”“d/分”；血压栏全程空白或填“/”、“压疮高危因素”栏空白不报告。
 
 ## 可以忽略
 - 重复页眉表头、空行；已脱敏标识。
@@ -691,7 +693,7 @@ DEFAULT_SKILLS = [
 
 ## 检查重点
 - 出生时间、性别、体重、身长与分娩记录一致；
-- Apgar 1/5/10 分钟评分、复苏措施、羊水/胎盘情况记录；
+- Apgar 1/5 分钟评分、复苏措施、羊水情况记录；皮肤接触“未做”但已转新生儿科的不报告；
 - 新生儿病案号与母亲住院号关系（如 _1 副号）；
 - 母婴信息、腕带/标识记录。
 
@@ -713,7 +715,7 @@ DEFAULT_SKILLS = [
 - 产房分娩安全核查三个阶段（确定临产/准备接产/分娩后2小时）的项目记录是否齐全；
 - 核查表中的异常征象、风险因素、用药/备血/复苏准备与分娩记录、产程记录、护理记录是否一致；
 - 记录时间与临产、接产、产后2小时观察时间是否吻合；
-- 表头身份信息与其他文书一致；
+- 表头身份信息与其他文书一致；“产后出血史”“急产史”是既往史，不与本次分娩比较；
 - 勾选框已还原为文字时（“√”=已勾选，“□”=未勾选），核对勾选内容与诊断、用药、产次、产程和分娩记录是否一致；漏勾、同时勾选是和否、清点物品由程序核对。
 
 ## 可以忽略
@@ -797,11 +799,13 @@ _BUILTIN_SKILL_OFFICIAL_HASHES: dict[str, str | tuple[str, ...]] = {
         "24ff70c4de3e14fdb5416096853a54fd0bf8b1cd14ed10e7ca3b3660d402b3dc",
         "032bc97f0ef7af7dddb0632f765746fe1517a8899a03b96f5aae8a4213b0f4a0",
         "a833d7dec4e41aeaf730a4540bedeb0f1fdbd49942a638f3a2ebb83d767a3846",
+        "b61cbe728177eef57bc341299421a31b911520f94968be5178e5e57c0350e490",
     ),
     "skill-TW": (
         "db92d25ad7a029c68d773b78d0903b1b9c68b1f4309e70dbe996e4e0c1384b52",
         "aaf07244d7abd3bf14084b51f07940ebeb72a953046b4e0619eebe9e9c223f95",
         "99d1fdd4fd7b5a69ef91cdc344d9d3117da3214cd4b1548de972fc05b8256108",
+        "1a6c9541b253fe9abdbfea26c43b9c1797d0a2ed7aa389a0d9333b90d1a19c2a",
     ),
     "skill-DC": (
         "4f8fcb824f31938b9f0675d0d87f731f72a69bf01488a32ac4b681e411bc6b3e",
@@ -827,18 +831,22 @@ _BUILTIN_SKILL_OFFICIAL_HASHES: dict[str, str | tuple[str, ...]] = {
     "skill-CY": (
         "d6107dacdbe0cd027ab08601c4a95583a5a84123257366fa019e8a9c22b2e498",
         "ff34335a043687f257becf7d2cfe87aec622565a188e3c8e291140e310709f0e",
+        "ee865680cb40f04c645daf49e9cf7f7b32b7a06405173d6fe4132a42202050ff",
     ),
     "skill-XSE": (
         "e03bacb885c7a7552aa0b8d3deb11ac2071061f7bcea94f80a86d75ce9c05613",
+        "fa8c39dac1e9c13bd7d76255c91d7833d94b2c2a4a92412c7493114c36c541c7",
     ),
     "skill-HC": (
         "970187992ce7110bd04084534466249e2557a2cd8081b515577dc24881559702",
         "2892fe1baef8cd762da1854020c6b5bd152821bd846024e2409b13ec855e7d66",
         "d7967689162cdd5322f7131685acdc319d57199b50eada498c0b5bc0ac9799da",
+        "1bd18281bb3499a46f5c9cca39c4df17c324b4a4bd27738ac22f65715b4ebf43",
     ),
     "skill-CC": (
         "8938e77665a4d1a986c67663a51965b21daa98865a12bff1d2abfe128bcebde1",
         "305dbfc505b2809acf3a3c96d65300357afefbffd8cd1122a40f162469454522",
+        "4476b4be62bafd838dfdf9e5ba36b709a1c6739a38d5864d51b11164ae26b1b3",
     ),
     "skill-YZ": (
         "cb6c45810896d715bd275ceb314b48291f7d24155d84563363057a046e5ecaee",
@@ -1098,6 +1106,38 @@ def _migrate_knowledge_presets_v4(paths: V8Paths, collection: MarkdownCollection
     return updated
 
 
+# 护士长反馈确认的口径：催产血压、待产血压/先露部空白不报，产后观察按时点核对
+_V5_LEGACY_PRESET_TEXTS: dict[str, str] = {
+    "QS-96": "使用缩宫素/催产素引产或催产时，应记录缩宫素剂量与滴速（滴/分）、每次调节的时间；每次调节后应记录宫缩（间隔、持续时间）与胎心率；血压栏应填写实测值，不得全程空白或填“/”。因胎心异常、宫缩过强等情况调慢或停滴时，应在备注写明原因",
+    "QS-97": "催产引产期间应按规定频次监测并记录血压、脉搏、宫缩及胎心率；出现宫缩过强、胎心异常、血压骤升等情况时，应立即记录处理措施及处理后的复查结果",
+    "QS-99": "分娩记录中的胎儿娩出时间、胎盘娩出时间、出生体重、性别应与出生记录、电子体温单及分娩安全核查记录一致；产后2小时观察应记录阴道出血量、宫缩及血压",
+    "QS-100": "待产记录应按表单栏目逐次记录胎心率、宫缩、胎动及记录时间；表单印有血压、先露部栏的，不得整列空白；备注中应记录病情变化、用药与处理、转科或转产房时间，异常情况处理后应有复查或转归",
+}
+
+
+def _migrate_knowledge_presets_v5(paths: V8Paths, collection: MarkdownCollection) -> int:
+    """一次性把未经科室修改的 QS-96/97/99/100 升级为护士长确认的口径；改过的保留原样。"""
+    marker = paths.config_dir / "knowledge_presets_v5.migrated"
+    if marker.exists():
+        return 0
+    updated = 0
+    for item in _preset_standards():
+        sid = str(item.get("id") or "").strip()
+        entry = collection.get(sid) if sid in _V5_LEGACY_PRESET_TEXTS else None
+        if entry is None or str(entry.get("body") or "").strip() != _preset_body({**item, "text": _V5_LEGACY_PRESET_TEXTS[sid]}).strip():
+            continue
+        text = str(item.get("text") or "").strip()
+        title = f"{str(item.get('category') or '其他').strip()}：{text[:22]}{'…' if len(text) > 22 else ''}"
+        collection.save(sid, meta={"title": title}, body=_preset_body(item).strip(), note="内置规范 v5 按护士长反馈口径修订")
+        updated += 1
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("v5\n", encoding="utf-8")
+    except OSError:
+        pass
+    return updated
+
+
 # ------------------------------------------------------------------ SQLite 存储
 
 class AuditInputChangedError(ValueError):
@@ -1176,6 +1216,7 @@ class V8Store:
         _seed_missing_knowledge_presets(self.knowledge)
         _migrate_knowledge_presets_v3(paths, self.knowledge)
         _migrate_knowledge_presets_v4(paths, self.knowledge)
+        _migrate_knowledge_presets_v5(paths, self.knowledge)
 
     def _init_schema(self) -> None:
         with self._lock:

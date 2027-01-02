@@ -16,6 +16,7 @@ from .identity import parse_identity_text as _parse_identity_text
 from .llm import LlmCancelled, LlmClient
 from .log import log_error, log_info, log_warning
 from .precheck import drop_repeated, run_prechecks
+from .ward_rules import drop_by_ward_rules, ward_rules_prompt
 from .store import DOC_TYPE_NAMES, V8Store, coerce_finding_id, finding_text_key, guess_doc_type
 from .util import now_iso, safe_filename
 
@@ -1012,6 +1013,7 @@ def _build_audit_prompt(
     )
     skill_block = "\n\n".join(_skill_prompt_block(s) for s in skills) or "（无匹配技能，按通用护理质控原则审核）"
     kb_block = "\n".join(c.to_prompt_line() for c in kb_chunks) or "（本次未检索到相关知识条目，请依据技能与专业常识审核）"
+    kb_block += ward_rules_prompt([str(d.get("doc_type") or "") for d in docs])
     focus_rule = (
         f"4. 本次为单文书聚焦审核：document_title 固定填写《{scope_doc.get('title') or ''}》，不要输出“跨文书矛盾”类问题；\n"
         if focus
@@ -1128,7 +1130,7 @@ def _build_audit_prompt(
 3. rule_ref 只能填写上方第二节技能（如方括号/标题后列出的 skill- 开头 ID）或第三节知识条目方括号中**实际列出**的 ID，原样照抄，严禁编造未列出的编号；没有明确引用依据时必须留空字符串 ""。document_title 在同类型多份文书时请带上对应 #编号 标签或确保 evidence 能唯一定位该文书；
 {focus_rule}{missing_no}. 判断某信息“未记录/缺失/未见”前，必须核对该文书全部字段与全部列，不得只看备注列就判定缺失：①逐列核对表格中独立的剂量、滴数/滴速、血压、胎位、检查者/签名、备注等列（例如“遵医嘱静滴缩宫素”所在行的剂量列、滴数列已有数值时，不得判为“未记录剂量、滴速”）；②核对页首/页眉与其他字段（出生时间、性别、病案号、清宫术过程与效果、镇痛效果等常记录在开头或备注中）；③核对前后相邻时间行的复查与转归（处理后下一行已记录胎心恢复、NST 反应型或效果评价时，不得判为“无复查/无处理闭环”；异常所在行或相邻行已记录吸氧、停滴/调速缩宫素、改变体位、汇报医师等任一措施时即视为已处理，不得因“仅吸氧”“未停滴”判“处理措施不完整”；确需提示时只指出具体哪次异常后缺少处理或评价）；④分娩记录已写“分娩镇痛：椎管内麻醉”时不得称“未记录给药/镇痛方式”（只可指出具体药物、疼痛评分或效果评价缺失）；备注已记述清宫术过程与清出组织量、产后观察记录已列阴道出血量时，不得称“清宫/出血量缺失”；
 {checkbox_rule}⑥所有文书类型的手写签名是图片，不在文字层：不得报告“签名空白/记录者签名缺失/需人工核对签名”；
-⑦以该文书实际印有的栏目为准：表单没有对应栏目的项目，即使知识条款中列出，也不得以“未记录/缺失”报告（如出生记录没有脐带胎盘栏）；反之，表单**印有**的常规栏目整列空白或全程填“/”应当报告，同一列合并为一条；但只在特定情况下才填的专用栏（瞳孔、神志、血氧、Apgar 10 分钟，以及没有出量时的出量颜色/性状）为空不算缺失；产程记录印有的血压、胎位列本院通常不填，整列空白不报告；
+⑦以该文书实际印有的栏目为准：表单没有对应栏目的项目，即使知识条款中列出，也不得以“未记录/缺失”报告（如出生记录没有脐带胎盘栏）；反之，表单**印有**的常规栏目整列空白或全程填“/”应当报告，同一列合并为一条（第三节“本院判定口径”写明不报告的除外）；但只在特定情况下才填的专用栏（瞳孔、神志、血氧、Apgar 10 分钟，以及没有出量时的出量颜色/性状）为空不算缺失；产程记录印有的血压、胎位列本院通常不填，整列空白不报告；
 ⑧未实施的项目不得要求其后续记录：写明“分娩镇痛：无”或全文没有实施镇痛时，不得报告缺少镇痛疼痛评分或复评；
 ⑨只有全文所有相关位置均无该信息时才可报告缺失，并在 reason 中写明已核对的列/位置；
 {thorough_no}. evidence 必须逐字引用摘要包或原文中包含关键数值/字段的片段（表格行请带列名或整行关键字段及具体值），不得改写或编造，不得带文书标签/页码前缀，不得仅引用表头行；evidence 无法在原文核实的条目不要输出；
@@ -2328,6 +2330,9 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         findings, repeated = drop_repeated(findings, program_findings, docs, {packet.doc_id: packet.pages for packet in packets})
         if repeated:
             log_info(paths, f"模型重复报告已由程序核对的问题，已合并 case_id={case_id} run_id={run_id}：{len(repeated)} 条")
+        findings, by_rule = drop_by_ward_rules(findings, docs, {packet.doc_id: packet.pages for packet in packets})
+        if by_rule:
+            log_info(paths, f"按本院口径不报告 case_id={case_id} run_id={run_id}：{'；'.join(session.mask(t) for t in by_rule)}")
         findings = [*program_findings, *findings]
         merged = store.merge_findings(
             case_id,
@@ -2380,6 +2385,7 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             "kb_ids": [c.chunk_id for c in kb_chunks],
             "kb_omitted": kb_omitted,
             "program_findings_count": len(program_findings),
+            "ward_rule_dropped_count": len(by_rule),
             "mask_summary": session.mapping_summary(),
         }
         log_info(paths, f"智能审核完成 case_id={case_id} run_id={run_id} pages_included={pages_included}/{pages_total} prompt_chars={len(prompt)} findings_total={len(stored)} matched={merged['matched']} new={merged['added']} retained={merged['retained']} purged_retracted={purged} model={result['model']} tokens={usage.get('total_tokens')}")

@@ -319,7 +319,7 @@ def test_synthetic_empty_column_cannot_be_verified(tmp_path):
         res = run_audit(paths, store, fake, case["id"])
         rows = {f["title"]: f for f in res["findings"]}
         assert rows["检查者全空"]["evidence_verified"] == 0
-        assert rows["记录者签名空白"]["evidence_verified"] == 0
+        assert "记录者签名空白" not in rows  # 签名是图片，按本院口径不再列入清单
     finally:
         store.close()
 

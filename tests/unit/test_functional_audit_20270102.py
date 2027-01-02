@@ -521,26 +521,7 @@ def test_skill_left_on_an_early_official_version_still_upgrades(env, monkeypatch
         assert store.skills.get("skill-TW")["body"].strip() == expected.strip()
 
 
-# ------------------------------------------------------------------ 整列未填、诊断序号粘连
-
-def _rows_doc(code, header, *rows):
-    text = "|" + header + "|\n|" + "---|" * (header.count("|") + 1) + "\n" + "\n".join(f"|{r}|" for r in rows)
-    return precheck.check_blank_columns({"id": 1, "title": "记录单", "doc_type": code}, [(1, text), (2, text)], {"QS-96", "QS-100"})
-
-
-def test_printed_column_left_blank_is_reported_once_per_document():
-    cy = _rows_doc("CY", "时间|血压(mmHg)|胎心", "08:00|/|140", "08:30|/|142")
-    assert [(f["severity"], f["title"], f["rule_ref"]) for f in cy] == [("中", "记录单血压栏全程未记录", "QS-96")]
-    assert "全部 4 行" in cy[0]["reason"] and cy[0]["evidence"] == "|08:00|/|140|"
-    dc = _rows_doc("DC", "时间|血压（mmhg）|胎心|先露部|备注", "08:00||140||", "08:30||142||平稳")
-    assert [(f["severity"], f["title"]) for f in dc] == [("低", "记录单血压、先露部栏全程未记录")]
-
-
-def test_blank_column_check_ignores_unprinted_partial_and_short_tables():
-    assert _rows_doc("DC", "时间|胎心|宫缩|备注", "08:00|140|无|", "08:30|142|无|") == []  # 表单没有血压栏
-    assert _rows_doc("CY", "时间|血压(mmHg)|胎心", "08:00|120/80|140", "08:30|/|142") == []
-    assert _rows_doc("CY", "时间|血压(mmHg)|胎心", "08:00|/|140") == []
-
+# ------------------------------------------------------------------ 诊断序号粘连
 
 def test_gravida_is_separated_from_following_diagnosis_number():
     assert pdf.split_glued_gravida("2.孕26周 G2P0A1L03.妊娠合并糖尿病") == "2.孕26周 G2P0A1L0 3.妊娠合并糖尿病"
@@ -569,12 +550,6 @@ def _m(title, doc_id=1, evidence=""):
 
 
 def test_model_repeats_of_program_findings_are_dropped_but_distinct_ones_stay():
-    dc = {"id": 1, "title": "待产记录", "doc_type": "DC"}
-    program = [{"title": "待产记录血压、先露部栏全程未记录", "document_id": 1, "reason": ""}]
-    repeats = [_m("待产记录先露部栏全程空白"), _m("待产记录血压栏全程空白"), _m("待产记录全程未记录血压及先露部")]
-    distinct = [_m("待产记录胎动、血压栏全程空白"), _m("血压下降后未记录复测"), _m("待产记录血压栏全程空白", doc_id=2), _m("跨文书血压栏全程空白", doc_id=None)]
-    kept, dropped = precheck.drop_repeated([*repeats, *distinct], program, [dc], {})
-    assert kept == distinct and len(dropped) == 3
     hc = {"id": 1, "title": "核查表", "doc_type": "HC"}
     program = [{"title": "安全核查表“清点物品无误”勾选为“否”", "document_id": 1, "reason": ""}]
     kept, _ = precheck.drop_repeated([_m("“清点物品无误”勾选为“否”与纱布数量矛盾"), _m("已用抗菌药物但勾选为“否”")], program, [hc], {})
