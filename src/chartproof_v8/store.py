@@ -1297,7 +1297,8 @@ class V8Store:
                     status TEXT DEFAULT 'pending',
                     created_at TEXT NOT NULL,
                     status_updated_at TEXT,
-                    assigned_nurse_id INTEGER
+                    assigned_nurse_id INTEGER,
+                    rectification_exported_at TEXT
                 );
                 CREATE TABLE IF NOT EXISTS feedback (
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1401,6 +1402,9 @@ class V8Store:
                 self.conn.execute("ALTER TABLE finding ADD COLUMN variants_json TEXT DEFAULT '[]'")
             if "assigned_nurse_id" not in find_cols:
                 self.conn.execute("ALTER TABLE finding ADD COLUMN assigned_nurse_id INTEGER")
+            # 兼容旧库：记录问题最近一次导出整改通知单的时间，供整改文档页区分“未导出 / 已导出”
+            if "rectification_exported_at" not in find_cols:
+                self.conn.execute("ALTER TABLE finding ADD COLUMN rectification_exported_at TEXT")
             self.conn.commit()
 
     def close(self) -> None:
@@ -1595,14 +1599,27 @@ class V8Store:
 
     def case_stats(self, case_id: int) -> dict[str, Any]:
         docs = self.list_documents(case_id)
-        findings = self._rows("SELECT severity, status, COUNT(*) AS n FROM finding WHERE case_id = ? GROUP BY severity, status", (case_id,))
+        findings = self._rows(
+            "SELECT severity, status, COUNT(*) AS n, "
+            "SUM(CASE WHEN rectification_exported_at IS NOT NULL AND rectification_exported_at != '' THEN 1 ELSE 0 END) AS exported_n, "
+            "MAX(CASE WHEN rectification_exported_at IS NOT NULL AND rectification_exported_at != '' THEN rectification_exported_at ELSE '' END) AS last_exported_at "
+            "FROM finding WHERE case_id = ? GROUP BY severity, status",
+            (case_id,),
+        )
         counts: dict[str, int] = {}
+        exported_counts: dict[str, int] = {}
+        last_exported_at = ""
         high_total = 0
         high_pending = 0
         for r in findings:
             n = int(r["n"] or 0)
+            exp_n = int(r["exported_n"] or 0)
             status = str(r["status"] or "pending")
             counts[status] = counts.get(status, 0) + n
+            exported_counts[status] = exported_counts.get(status, 0) + exp_n
+            ts = str(r["last_exported_at"] or "")
+            if ts > last_exported_at:
+                last_exported_at = ts
             if str(r["severity"] or "") in ("高", "严重"):
                 high_total += n
                 if status == "pending":
@@ -1630,6 +1647,11 @@ class V8Store:
             "findings_pending": counts.get("pending", 0),
             "findings_accepted": counts.get("accepted", 0),
             "findings_dismissed": counts.get("dismissed", 0),
+            "findings_accepted_exported": exported_counts.get("accepted", 0),
+            "findings_pending_exported": exported_counts.get("pending", 0),
+            "findings_dismissed_exported": exported_counts.get("dismissed", 0),
+            "findings_exported_total": sum(exported_counts.values()),
+            "rectification_exported_at": last_exported_at,
             "findings_high": high_total,
             "findings_high_pending": high_pending,
             "last_audit_at": last_audit_at,
@@ -2589,6 +2611,7 @@ class V8Store:
         row["rule_versions"] = V8Store._resolve_rule_versions(row.get("rule_ref") or "", row.pop("rule_versions_json", None))
         assigned = row.get("assigned_nurse_id")
         row["assigned_nurse_id"] = int(assigned) if assigned is not None else None
+        row["rectification_exported_at"] = str(row.get("rectification_exported_at") or "")
         return row
 
     def list_findings(self, case_id: int) -> list[dict[str, Any]]:
@@ -2651,6 +2674,94 @@ class V8Store:
             )
             self.conn.commit()
         return ids
+
+    def mark_findings_exported(self, finding_ids: list[int], exported_at: str | None = None) -> int:
+        """记录问题最近一次导出整改通知单的时间；空列表直接返回 0。"""
+        ids: list[int] = []
+        for raw in finding_ids or []:
+            try:
+                fid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if fid > 0 and fid not in ids:
+                ids.append(fid)
+        if not ids:
+            return 0
+        ts = str(exported_at or "").strip() or now_iso()
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            cur = self.conn.execute(
+                f"UPDATE finding SET rectification_exported_at = ? WHERE id IN ({placeholders})",
+                [ts, *ids],
+            )
+            self.conn.commit()
+            return int(cur.rowcount or 0)
+
+    def set_cases_export_status(
+        self,
+        case_ids: list[int],
+        *,
+        exported: bool,
+        statuses: list[str] | None = None,
+        exported_at: str | None = None,
+    ) -> dict[str, Any]:
+        """批量手动标记或重置病例的整改导出状态。"""
+        ids: list[int] = []
+        for raw in case_ids or []:
+            try:
+                cid = int(raw)
+            except (TypeError, ValueError):
+                continue
+            if cid > 0 and cid not in ids:
+                ids.append(cid)
+        if not ids:
+            raise ValueError("请选择至少一个病例")
+        placeholders = ",".join("?" for _ in ids)
+        with self._lock:
+            existing = {
+                int(row["id"])
+                for row in self.conn.execute(f"SELECT id FROM case_group WHERE id IN ({placeholders})", ids).fetchall()
+            }
+            if len(existing) != len(ids):
+                raise KeyError("部分病例不存在或已被删除，请刷新页面后重试")
+            if exported:
+                valid = ("accepted", "pending", "dismissed")
+                raw_statuses = ["accepted"] if statuses is None else statuses
+                selected: list[str] = []
+                for item in raw_statuses:
+                    key = str(item or "").strip().lower()
+                    if key in valid and key not in selected:
+                        selected.append(key)
+                if not selected:
+                    raise ValueError("请至少选择一种问题范围")
+                ts = str(exported_at or "").strip() or now_iso()
+                st_ph = ",".join("?" for _ in selected)
+                cur = self.conn.execute(
+                    f"UPDATE finding SET rectification_exported_at = ? "
+                    f"WHERE case_id IN ({placeholders}) AND status IN ({st_ph}) "
+                    f"AND (rectification_exported_at IS NULL OR rectification_exported_at = '')",
+                    [ts, *ids, *selected],
+                )
+                self.conn.commit()
+                return {
+                    "case_ids": ids,
+                    "exported": True,
+                    "updated_findings": int(cur.rowcount or 0),
+                    "exported_at": ts,
+                }
+            cur = self.conn.execute(
+                f"UPDATE finding SET rectification_exported_at = NULL "
+                f"WHERE case_id IN ({placeholders}) "
+                f"AND rectification_exported_at IS NOT NULL AND rectification_exported_at != ''",
+                ids,
+            )
+            self.conn.commit()
+            return {
+                "case_ids": ids,
+                "exported": False,
+                "updated_findings": int(cur.rowcount or 0),
+                "exported_at": "",
+            }
 
     def delete_finding(self, finding_id: int) -> None:
         self._exec("DELETE FROM finding WHERE id = ?", (finding_id,))

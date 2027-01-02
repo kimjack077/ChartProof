@@ -1483,6 +1483,8 @@ def _finding_dto(store: V8Store, finding: dict[str, Any], signer_info: dict[str,
     dto["stamp"] = hashlib.sha256(snapshot.encode()).hexdigest()
     assigned_id = finding.get("assigned_nurse_id")
     dto["assigned_nurse_id"] = int(assigned_id) if assigned_id is not None else None
+    # 导出时间放在指纹之后，避免单责任人逐份导出或重复打印时让当前预览失效。
+    dto["rectification_exported_at"] = str(finding.get("rectification_exported_at") or "")
     if signer_info is not None:
         dto["signer"] = str(signer_info.get("name") or UNKNOWN_SIGNER)
         dto["signer_score"] = float(signer_info.get("score") or 0.0)
@@ -2002,8 +2004,10 @@ def export_rectification(
         filename = f"{base}.pdf" if used_names[base] == 1 else f"{base}_{used_names[base]}.pdf"
         pdf_items.append((filename, pdf_bytes))
 
+    exported_ids = [int(f["id"]) for group in loaded for f in group["findings"] if f.get("id")]
     if mode == "pdf":
         filename, pdf_bytes = pdf_items[0]
+        store.mark_findings_exported(exported_ids, exported_at=generated_at)
         return pdf_bytes, "application/pdf", filename
     if mode == "combined":
         import pymupdf
@@ -2019,9 +2023,12 @@ def export_rectification(
             data = merged.tobytes(garbage=3, deflate=True)
         finally:
             merged.close()
+        store.mark_findings_exported(exported_ids, exported_at=generated_at)
         return data, "application/pdf", f"整改通知单_合并_{timestamp}.pdf"
     zio = io.BytesIO()
     with zipfile.ZipFile(zio, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for filename, pdf_bytes in pdf_items:
             zf.writestr(filename, pdf_bytes)
-    return zio.getvalue(), "application/zip", f"整改通知单_{timestamp}.zip"
+    data = zio.getvalue()
+    store.mark_findings_exported(exported_ids, exported_at=generated_at)
+    return data, "application/zip", f"整改通知单_{timestamp}.zip"

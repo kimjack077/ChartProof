@@ -901,6 +901,22 @@ class V8App:
                 "Cache-Control": "no-store",
             }
             return 200, data, content_type, headers
+        if path == "/api/rectification/export-status":
+            body = req.read_json()
+            if not isinstance(body.get("exported"), bool):
+                raise ApiError(400, "缺少有效的导出状态参数")
+            with self.lock:
+                try:
+                    result = self.store.set_cases_export_status(
+                        body.get("case_ids") or [],
+                        exported=bool(body["exported"]),
+                        statuses=body.get("statuses"),
+                    )
+                except KeyError as exc:
+                    raise ApiError(404, str(exc)) from exc
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, **result, "cases": self.store.list_cases()})
         if path == "/api/settings/test":
             result = self.client.test_connection()
             return json_response(result)

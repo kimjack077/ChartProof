@@ -199,12 +199,16 @@ async function test() {
 
     await page.click('[data-nav="rectification"]');
     await page.waitForSelector("#rcSearch");
+    // 默认进入“未导出”选项卡（仅 1 例可导出）；切到“全部病例”验证搜索不丢焦点且可搜到 3 例无问题模拟患者
+    assert.equal(await page.locator(".rc-case-row").count(), 1);
+    await page.click('[data-action="rc-export-tab"][data-tab="all"]');
     const allRcRows = await page.locator(".rc-case-row").count();
     await page.fill("#rcSearch", "模拟患者");
     assert.equal(await page.evaluate(() => document.activeElement && document.activeElement.id), "rcSearch");
     assert.equal(await page.locator(".rc-case-row").count(), 3);
     await page.fill("#rcSearch", "");
     assert.equal(await page.locator(".rc-case-row").count(), allRcRows);
+    await page.click('[data-action="rc-export-tab"][data-tab="unexported"]');
     await page.click('[data-action="rc-case-all"]');
     await page.click("#rcPreviewBtn");
     const all = page.locator('[data-action="rc-export-all"]');
@@ -222,6 +226,7 @@ async function test() {
     await all.click();
     const zip = await downloadEvent;
     assert.equal((await fs.readFile(await zip.path())).subarray(0, 2).toString(), "PK");
+    await page.locator('[data-action="rc-export-tab"][data-tab="exported"] .rc-tab-count', { hasText: "1" }).waitFor();
     console.log("PASS: unassigned export blocked; assign group, split finding, export ZIP");
 
     await page.click('[data-nav="cases"]');
@@ -229,6 +234,9 @@ async function test() {
     await page.click('[data-nav="rectification"]');
     await page.waitForSelector("#rcPreviewBtn");
     assert.equal(await all.count(), 0);
+    // 导出完成后病例已自动归类到“已导出”，切到“已导出”重选后验证人工责任人沿用与过期拦截
+    await page.click('[data-action="rc-export-tab"][data-tab="exported"]');
+    await page.click('[data-action="rc-case-all"]');
     await page.click("#rcPreviewBtn");
     await page.waitForSelector(".rc-group-signer");
     assert.equal(await page.locator(".rc-group-signer").count(), 2);

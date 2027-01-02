@@ -46,6 +46,7 @@
     rcCaseIds: [],
     rcNurses: [],
     rcStatuses: { accepted: true, pending: false, dismissed: false },
+    rcExportTab: "unexported",
     rcKeyword: "",
     rcCaseView: (function () { try { return localStorage.getItem("v8.rcCaseView") === "card" ? "card" : "list"; } catch (e) { return "list"; } })(),
     rcPreview: null,
@@ -95,6 +96,16 @@
   function fmtTime(v) {
     if (!v) return "—";
     return String(v).replace("T", " ").slice(0, 19);
+  }
+  function fmtShortTime(v) {
+    if (!v) return "";
+    const s = String(v).replace("T", " ");
+    return s.length >= 16 ? s.slice(5, 16) : s.slice(0, 16);
+  }
+  function localNowIso() {
+    const d = new Date();
+    const pad = (n) => String(n).padStart(2, "0");
+    return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}:${pad(d.getSeconds())}`;
   }
   function icon(name, size = 18) {
     return `<svg class="ui-icon" aria-hidden="true" width="${size}" height="${size}" viewBox="0 0 24 24"><use href="/static/icons.svg#${name}"></use></svg>`;
@@ -3391,6 +3402,44 @@
     const map = { accepted: "findings_accepted", pending: "findings_pending", dismissed: "findings_dismissed" };
     return (statuses || []).reduce((sum, key) => sum + Number(c[map[key]] || 0), 0);
   }
+  function rcCaseExportedCount(c, statuses) {
+    const map = {
+      accepted: "findings_accepted_exported",
+      pending: "findings_pending_exported",
+      dismissed: "findings_dismissed_exported",
+    };
+    return (statuses || []).reduce((sum, key) => sum + Number(c[map[key]] || 0), 0);
+  }
+  function rcCaseExportState(c, statuses) {
+    const total = rcCaseCount(c, statuses);
+    const exported = Math.min(total, rcCaseExportedCount(c, statuses));
+    const unexported = Math.max(0, total - exported);
+    const exportedAt = String(c.rectification_exported_at || "");
+    const anyExported = Number(c.findings_exported_total || 0) > 0 || Boolean(exportedAt);
+    if (total > 0) {
+      if (unexported === 0) return { state: "exported", tab: "exported", total, exported, unexported: 0, exportedAt };
+      if (exported > 0) return { state: "partial", tab: "unexported", total, exported, unexported, exportedAt };
+      return { state: "unexported", tab: "unexported", total, exported: 0, unexported: total, exportedAt: "" };
+    }
+    if (anyExported) return { state: "exported", tab: "exported", total: 0, exported: 0, unexported: 0, exportedAt };
+    return { state: "none", tab: "none", total: 0, exported: 0, unexported: 0, exportedAt: "" };
+  }
+  function rcExportTabCounts(statuses) {
+    const counts = { unexported: 0, exported: 0, none: 0, all: (state.rcCases || []).length };
+    for (const c of state.rcCases || []) {
+      const tab = rcCaseExportState(c, statuses).tab;
+      if (tab === "unexported") counts.unexported += 1;
+      else if (tab === "exported") counts.exported += 1;
+      else counts.none += 1;
+    }
+    return counts;
+  }
+  function rcSelectAllLabel() {
+    if ((state.rcKeyword || "").trim()) return "全选当前结果";
+    if (state.rcExportTab === "unexported") return "全选未导出";
+    if (state.rcExportTab === "exported") return "全选已导出";
+    return "全选全部可导出";
+  }
   const RC_ROSTER_RANK = { matched: 0, ambiguous: 1, unmatched: 2, unknown: 3, unlocated: 3 };
   const RC_SEV_RANK = { 高: 0, 中: 1, 低: 2 };
   const RC_STATUS_TIME_LABELS = { accepted: "确认时间", dismissed: "忽略时间", pending: "生成时间" };
@@ -3575,6 +3624,12 @@
     const confidenceBadge = g.confidence
       ? badge(`OCR ${Math.round(Number(g.confidence) * 100)}%`, Number(g.confidence) >= 0.75 ? "badge-ok" : "badge-warn")
       : "";
+    const groupFindings = g.findings || [];
+    const groupExportBadge = groupFindings.length && groupFindings.every((f) => f.exported_in_session)
+      ? badge("本次已导出", "badge-ok")
+      : groupFindings.length && groupFindings.every((f) => Boolean(f.rectification_exported_at))
+        ? badge("此前已导出", "badge-muted")
+        : "";
     const findingsHtml = (g.findings || []).map((f) => {
       const evidence = String(f.evidence || "");
       const shortEvidence = evidence.length > 240 ? evidence.slice(0, 240) + "…" : evidence;
@@ -3594,11 +3649,15 @@
       if (srcDocId && srcPage) srcParams.set("page", String(srcPage));
       if (f.id) srcParams.set("finding", String(f.id));
       const srcHref = f.case_id ? `#/case/${f.case_id}${srcParams.toString() ? "?" + srcParams.toString() : ""}` : "";
+      const exportedBadge = f.rectification_exported_at
+        ? `<span class="badge badge-ok" title="最近导出时间：${esc(fmtTime(f.rectification_exported_at))}">已导出 ${esc(fmtShortTime(f.rectification_exported_at))}</span>`
+        : "";
       return `<div class="rc-finding">
         <div class="rc-finding-head">
           ${badge(f.severity || "低", SEV_BADGE[f.severity] || "badge-muted")}
           ${badge(f.category || "其他", "badge-muted")}
           <span class="rc-finding-title">${esc(f.title || "未命名问题")}</span>
+          ${exportedBadge}
           ${srcHref ? `<a class="btn btn-xs rc-source-link" href="${esc(srcHref)}" target="_blank" rel="noopener" title="在新标签页打开原病例文书核对签名（保留当前整改预览）">查看原文 ↗</a>` : ""}
         </div>
         <div class="rc-finding-meta muted xs">${esc(f.patient_name || "（未填姓名）")}${f.case_code ? `（${esc(f.case_code)}）` : ""} · ${esc(f.location || f.document_title || "页码待核")} · ${esc(f.doc_type_name || "—")}${statusTimeHtml}</div>
@@ -3615,6 +3674,7 @@
             <span class="rc-group-signer">${esc(g.signer)}</span>
             ${rcMatchBadge(g)}
             ${badge(`${g.finding_count} 条问题 · ${g.case_count} 例`, "badge-info")}
+            ${groupExportBadge}
             ${confidenceBadge}
             <span class="muted xs">来源：${(g.sources || []).map((s) => esc(RC_SOURCE_LABELS[s] || s)).join("、")}</span>
           </div>
@@ -3632,57 +3692,110 @@
       <div class="rc-findings">${findingsHtml}</div>
     </div>`;
   }
-  function rcFilteredCases() {
+  function rcMatchesKeyword(c, kw) {
+    if (!kw) return true;
+    return [c.patient_name, c.inpatient_no, c.case_code, c.bed_no, c.department].some((v) => String(v || "").toLowerCase().includes(kw));
+  }
+  function rcFilteredCases(tabOverride) {
     const kw = (state.rcKeyword || "").trim().toLowerCase();
-    const allCases = state.rcCases || [];
-    if (!kw) return allCases;
-    return allCases.filter((c) => [c.patient_name, c.inpatient_no, c.case_code, c.bed_no, c.department].some((v) => String(v || "").toLowerCase().includes(kw)));
+    const statuses = rcSelectedStatuses();
+    const tab = tabOverride || state.rcExportTab || "unexported";
+    return (state.rcCases || []).filter((c) => {
+      if (tab !== "all" && rcCaseExportState(c, statuses).tab !== tab) return false;
+      return rcMatchesKeyword(c, kw);
+    });
   }
   function rcHiddenSelectionCount(visibleCases) {
-    if (!state.rcKeyword) return 0;
-    const visible = new Set(visibleCases.map((c) => Number(c.id)));
-    return state.rcCaseIds.filter((id) => !visible.has(id)).length;
+    const visible = new Set((visibleCases || []).map((c) => Number(c.id)));
+    return (state.rcCaseIds || []).filter((id) => !visible.has(Number(id))).length;
   }
   function rcUpdateSelection(visibleCases) {
     const hidden = rcHiddenSelectionCount(visibleCases);
-    document.getElementById("rcSelectedCount").textContent = String(state.rcCaseIds.length);
-    document.getElementById("rcHiddenCount").textContent = hidden ? `（其中 ${hidden} 个不在当前搜索结果中）` : "";
-    document.getElementById("rcPreviewBtn").disabled = state.busyBatch || !state.rcCaseIds.length;
     const statuses = rcSelectedStatuses();
+    document.getElementById("rcSelectedCount").textContent = String(state.rcCaseIds.length);
+    document.getElementById("rcHiddenCount").textContent = hidden ? `（其中 ${hidden} 个不在当前列表中）` : "";
+    document.getElementById("rcPreviewBtn").disabled = state.busyBatch || !state.rcCaseIds.length;
     const selectVisible = mainEl.querySelector('[data-action="rc-case-all"]');
-    if (selectVisible) selectVisible.disabled = !visibleCases.some((c) => rcCaseCount(c, statuses) > 0);
+    if (selectVisible) {
+      selectVisible.textContent = rcSelectAllLabel();
+      selectVisible.disabled = !visibleCases.some((c) => rcCaseCount(c, statuses) > 0);
+    }
     const selectLibrary = mainEl.querySelector('[data-action="rc-case-all-library"]');
     if (selectLibrary) selectLibrary.disabled = !state.rcCases.some((c) => rcCaseCount(c, statuses) > 0);
+    const selectedSet = new Set((state.rcCaseIds || []).map((x) => Number(x)));
+    let selectedUnexported = 0;
+    let selectedExported = 0;
+    for (const c of state.rcCases || []) {
+      if (!selectedSet.has(Number(c.id))) continue;
+      const info = rcCaseExportState(c, statuses);
+      if (info.unexported > 0) selectedUnexported += 1;
+      if (info.exported > 0 || info.state === "exported") selectedExported += 1;
+    }
+    const markExported = mainEl.querySelector('[data-action="rc-mark-exported"]');
+    if (markExported) {
+      const showMark = state.rcExportTab !== "exported" || selectedUnexported > 0;
+      markExported.classList.toggle("hidden", !showMark);
+      markExported.disabled = !selectedUnexported;
+    }
+    const markUnexported = mainEl.querySelector('[data-action="rc-mark-unexported"]');
+    if (markUnexported) {
+      const showReset = state.rcExportTab === "exported" || selectedExported > 0;
+      markUnexported.classList.toggle("hidden", !showReset);
+      markUnexported.disabled = !selectedExported;
+    }
   }
   function rcCaseCountsHtml(c) {
     return `${badge(`已确认 ${Number(c.findings_accepted || 0)}`, c.findings_accepted ? "badge-ok" : "badge-muted")}
       ${badge(`待确认 ${Number(c.findings_pending || 0)}`, c.findings_pending ? "badge-warn" : "badge-muted")}
       ${badge(`已忽略 ${Number(c.findings_dismissed || 0)}`, "badge-muted")}`;
   }
+  function rcCaseExportBadgeHtml(info) {
+    if (info.state === "exported") {
+      const shortTime = fmtShortTime(info.exportedAt);
+      const title = info.exportedAt ? `最近导出时间：${fmtTime(info.exportedAt)}` : "已导出整改文档";
+      return `<span class="badge badge-ok" title="${esc(title)}">已导出${shortTime ? ` · ${esc(shortTime)}` : ""}</span>`;
+    }
+    if (info.state === "partial") {
+      const title = `当前问题范围内已导出 ${info.exported}/${info.total} 条，仍有 ${info.unexported} 条未导出`;
+      return `<span class="badge badge-warn" title="${esc(title)}">部分已导出 ${info.exported}/${info.total}</span>`;
+    }
+    if (info.state === "unexported") {
+      return `<span class="badge badge-info" title="尚未导出整改文档">未导出</span>`;
+    }
+    return "";
+  }
+  function rcCaseAvailText(info) {
+    if (info.total <= 0) return "无可导出";
+    if (info.state === "partial") return `本次可导出 ${info.total} 条（${info.unexported} 条未导）`;
+    return `本次可导出 ${info.total} 条`;
+  }
   function rcCaseRowHtml(c, selected, statuses) {
-    const count = rcCaseCount(c, statuses);
+    const info = rcCaseExportState(c, statuses);
     const checked = selected.has(Number(c.id));
-    const disabled = count <= 0;
-    return `<label class="rc-case-row ${checked ? "active" : ""} ${disabled ? "disabled" : ""}">
+    const disabled = info.total <= 0;
+    const exportBadge = rcCaseExportBadgeHtml(info);
+    return `<label class="rc-case-row ${checked ? "active" : ""} ${disabled ? "disabled" : ""} ${info.state === "exported" ? "exported" : ""}">
       <input type="checkbox" data-change="rc-case" data-id="${c.id}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
       <span class="rc-case-main">
         <span class="rc-case-name">${esc(c.patient_name || "（未填姓名）")}</span>
         <span class="muted xs">${esc(c.case_code || "")}${c.inpatient_no ? " · 住院号 " + esc(c.inpatient_no) : ""}${c.department ? " · " + esc(c.department) : ""}${c.bed_no ? " · 床号 " + esc(c.bed_no) : ""}</span>
       </span>
+      ${exportBadge ? `<span class="rc-case-export">${exportBadge}</span>` : ""}
       <span class="rc-case-counts">${rcCaseCountsHtml(c)}</span>
-      <span class="rc-case-avail">${disabled ? "无可导出" : `本次可导出 ${count} 条`}</span>
+      <span class="rc-case-avail">${esc(rcCaseAvailText(info))}</span>
     </label>`;
   }
   function rcCaseCardHtml(c, selected, statuses) {
-    const count = rcCaseCount(c, statuses);
+    const info = rcCaseExportState(c, statuses);
     const checked = selected.has(Number(c.id));
-    const disabled = count <= 0;
+    const disabled = info.total <= 0;
+    const exportBadge = rcCaseExportBadgeHtml(info);
     const meta = [
       c.inpatient_no ? `住院号 ${esc(c.inpatient_no)}` : "",
       c.department ? esc(c.department) : "",
       c.bed_no ? `床号 ${esc(c.bed_no)}` : "",
     ].filter(Boolean).join(" · ");
-    return `<label class="rc-case-card ${checked ? "active" : ""} ${disabled ? "disabled" : ""}" title="${disabled ? "当前问题范围内没有可导出问题" : "点击选择该病例"}">
+    return `<label class="rc-case-card ${checked ? "active" : ""} ${disabled ? "disabled" : ""} ${info.state === "exported" ? "exported" : ""}" title="${disabled ? "当前问题范围内没有可导出问题" : "点击选择该病例"}">
       <input type="checkbox" data-change="rc-case" data-id="${c.id}" ${checked ? "checked" : ""} ${disabled ? "disabled" : ""}>
       <span class="rc-case-card-head">
         <span class="rc-case-name">${esc(c.patient_name || "（未填姓名）")}</span>
@@ -3690,16 +3803,53 @@
       </span>
       ${meta ? `<span class="rc-case-card-meta">${meta}</span>` : ""}
       <span class="rc-case-counts">${rcCaseCountsHtml(c)}</span>
-      <span class="rc-case-avail">${disabled ? "无可导出" : `本次可导出 ${count} 条`}</span>
+      <span class="rc-case-card-foot">
+        <span class="rc-case-avail">${esc(rcCaseAvailText(info))}</span>
+        ${exportBadge}
+      </span>
     </label>`;
   }
   function rcCaseRowsHtml(cases, selected, statuses) {
     const kw = (state.rcKeyword || "").trim().toLowerCase();
     if (!cases.length) {
-      return `<div class="empty-hint">${kw ? "没有匹配的病例，请调整搜索关键词。" : "还没有病例，请先在工作台上传并审核病历。"}</div>`;
+      const tab = state.rcExportTab || "unexported";
+      if (kw) {
+        const otherButtons = [];
+        const inUnexported = tab !== "unexported" ? rcFilteredCases("unexported").length : 0;
+        const inExported = tab !== "exported" ? rcFilteredCases("exported").length : 0;
+        const inAll = tab !== "all" ? rcFilteredCases("all").length : 0;
+        if (inUnexported) otherButtons.push(`<button type="button" class="btn btn-xs" data-action="rc-export-tab" data-tab="unexported">查看「未导出」（${inUnexported}）</button>`);
+        if (inExported) otherButtons.push(`<button type="button" class="btn btn-xs" data-action="rc-export-tab" data-tab="exported">查看「已导出」（${inExported}）</button>`);
+        if (!inUnexported && !inExported && inAll) otherButtons.push(`<button type="button" class="btn btn-xs" data-action="rc-export-tab" data-tab="all">查看「全部病例」（${inAll}）</button>`);
+        const tabName = tab === "unexported" ? "未导出" : tab === "exported" ? "已导出" : "全部病例";
+        return `<div class="empty-hint">${otherButtons.length ? `当前「${tabName}」中没有匹配的病例，其他选项卡有匹配结果：` : "没有匹配的病例，请调整搜索关键词。"}${otherButtons.length ? `<div class="rc-empty-actions">${otherButtons.join("")}</div>` : ""}</div>`;
+      }
+      if (!(state.rcCases || []).length) {
+        return `<div class="empty-hint">还没有病例，请先在工作台上传并审核病历。</div>`;
+      }
+      const counts = rcExportTabCounts(statuses);
+      if (tab === "unexported") {
+        if (counts.exported > 0) {
+          return `<div class="empty-hint">当前问题范围内，可导出病例已全部导出（共 ${counts.exported} 例在「已导出」中）。<div class="rc-empty-actions"><button type="button" class="btn btn-xs" data-action="rc-export-tab" data-tab="exported">查看「已导出」</button></div></div>`;
+        }
+        return `<div class="empty-hint">当前问题范围内暂无待导出病例（另有 ${counts.none} 例当前无可导出问题，可在上方勾选「待确认问题」或在「全部病例」中查看）。<div class="rc-empty-actions"><button type="button" class="btn btn-xs" data-action="rc-export-tab" data-tab="all">查看「全部病例」</button></div></div>`;
+      }
+      if (tab === "exported") {
+        return `<div class="empty-hint">还没有已导出的病例。在「未导出」中选择病例并导出 PDF 后，系统会自动归类到这里。<div class="rc-empty-actions"><button type="button" class="btn btn-xs" data-action="rc-export-tab" data-tab="unexported">前往「未导出」</button></div></div>`;
+      }
+      return `<div class="empty-hint">还没有病例，请先在工作台上传并审核病历。</div>`;
     }
     const cardMode = state.rcCaseView === "card";
     return cases.map((c) => (cardMode ? rcCaseCardHtml(c, selected, statuses) : rcCaseRowHtml(c, selected, statuses))).join("");
+  }
+  function setRcExportTab(tab) {
+    const next = tab === "exported" || tab === "all" ? tab : "unexported";
+    if (state.rcExportTab === next) return;
+    state.rcExportTab = next;
+    renderRectification();
+    const listEl = mainEl.querySelector(".rc-case-list");
+    if (listEl) listEl.scrollTop = 0;
+    mainEl.querySelector(`[data-action="rc-export-tab"][data-tab="${next}"]`)?.focus({ preventScroll: true });
   }
   function refreshRcCaseList(options) {
     const listEl = mainEl.querySelector(".rc-case-list");
@@ -3728,6 +3878,13 @@
     const selected = new Set((state.rcCaseIds || []).map((x) => Number(x)));
     const rcCardMode = state.rcCaseView === "card";
     const statusChecks = RC_STATUS_OPTIONS.map(([key, label, hint]) => `<label class="checkbox rc-status-check"><input type="checkbox" data-change="rc-status" data-status="${key}" ${state.rcStatuses[key] ? "checked" : ""}><span><b>${esc(label)}</b> <span class="muted xs">${esc(hint)}</span></span></label>`).join("");
+    const tabCounts = rcExportTabCounts(statuses);
+    const activeTab = state.rcExportTab || "unexported";
+    const exportTabs = [
+      ["unexported", "未导出", tabCounts.unexported],
+      ["exported", "已导出", tabCounts.exported],
+      ["all", "全部病例", tabCounts.all],
+    ].map(([key, label, count]) => `<button type="button" role="tab" class="rc-tab ${activeTab === key ? "active" : ""}" aria-selected="${activeTab === key ? "true" : "false"}" data-action="rc-export-tab" data-tab="${key}">${esc(label)}<span class="rc-tab-count">${count}</span></button>`).join("");
     const visibleCases = rcFilteredCases();
     const caseRows = rcCaseRowsHtml(visibleCases, selected, statuses);
     const preview = state.rcPreview;
@@ -3776,10 +3933,19 @@
           ${statusChecks}
           <span class="muted xs">默认只纳入已确认问题，待确认和已忽略的问题需另行勾选。</span>
         </div>
+        <div class="rc-tab-row">
+          <div class="rc-tabs" role="tablist" aria-label="按导出状态筛选病例">${exportTabs}</div>
+          ${tabCounts.none > 0 ? `<span class="muted xs">另有 ${tabCounts.none} 例当前无可导出问题</span>` : ""}
+          <span class="spacer"></span>
+          <div class="rc-mark-actions">
+            <button type="button" class="btn btn-xs" data-action="rc-mark-exported" title="将已选病例在当前问题范围内的记录标为已导出（适用于此前已打印或线下分发的病例）">标为已导出</button>
+            <button type="button" class="btn btn-xs" data-action="rc-mark-unexported" title="清除已选病例的导出标记，使其回到「未导出」选项卡">移回未导出</button>
+          </div>
+        </div>
         <div class="row" style="margin:8px 0; gap:8px;">
           <input class="input inline-input" id="rcSearch" style="width:240px;" placeholder="搜索姓名 / 住院号 / 病例编号 / 床号" value="${esc(state.rcKeyword || "")}">
-          <button class="btn btn-sm" data-action="rc-case-all" title="仅选择当前搜索结果中有可导出问题的病例，替换之前的选择">全选当前结果</button>
-          <button class="btn btn-sm" data-action="rc-case-all-library" title="忽略搜索条件，选择全库有可导出问题的病例">全选全库可导出病例</button>
+          <button class="btn btn-sm" data-action="rc-case-all" title="仅选择当前选项卡及搜索结果中有可导出问题的病例，替换之前的选择">${esc(rcSelectAllLabel())}</button>
+          <button class="btn btn-sm" data-action="rc-case-all-library" title="忽略选项卡和搜索条件，选择全库有可导出问题的病例">全选全库可导出病例</button>
           <button class="btn btn-sm" data-action="rc-case-none">清空选择</button>
           <span class="muted xs" aria-live="polite">已选 <b id="rcSelectedCount"></b> 个病例<strong id="rcHiddenCount" class="rc-hidden-count"></strong></span>
           <span class="spacer"></span>
@@ -3807,8 +3973,8 @@
     const caseIds = [...state.rcCaseIds];
     const hidden = rcHiddenSelectionCount(rcFilteredCases());
     if (hidden) {
-      const ok = await confirmDialog("预览包含搜索范围外的病例",
-        `共选择 <b>${caseIds.length}</b> 个病例，其中 <b>${hidden}</b> 个不在当前搜索结果中。若只需当前结果，请取消并点击“全选当前结果”。`,
+      const ok = await confirmDialog("预览包含当前列表外的病例",
+        `共选择 <b>${caseIds.length}</b> 个病例，其中 <b>${hidden}</b> 个不在当前选项卡或搜索结果中。若只需当前列表中的病例，请取消并点击“${esc(rcSelectAllLabel())}”。`,
         `预览全部 ${caseIds.length} 个病例`, true);
       if (!ok || state.view !== "rectification") return;
     }
@@ -4175,12 +4341,53 @@
     if (blocked.length) throw new Error(`还有 ${blocked.length} 个分组未对应到有效名单护士，请先确认后再导出`);
     return groups;
   }
+  async function rcMarkSelectedExport(exported) {
+    const statuses = rcSelectedStatuses();
+    if (exported && !statuses.length) { toast("请至少勾选一种问题范围", "err"); return; }
+    const selectedSet = new Set((state.rcCaseIds || []).map((x) => Number(x)));
+    const targetIds = (state.rcCases || [])
+      .filter((c) => {
+        if (!selectedSet.has(Number(c.id))) return false;
+        const info = rcCaseExportState(c, statuses);
+        return exported ? info.unexported > 0 : (info.exported > 0 || info.state === "exported");
+      })
+      .map((c) => Number(c.id));
+    if (!targetIds.length) {
+      toast(exported ? "已选病例均已导出，无需重复标记" : "已选病例中没有可重置的导出标记", "err");
+      return;
+    }
+    const visible = new Set(rcFilteredCases().map((c) => Number(c.id)));
+    const hiddenTargets = targetIds.filter((id) => !visible.has(id)).length;
+    if (hiddenTargets) {
+      const label = exported ? "标为已导出" : "移回未导出";
+      const ok = await confirmDialog(`将 ${targetIds.length} 个病例${label}？`,
+        `共涉及 <b>${targetIds.length}</b> 个已选病例，其中 <b>${hiddenTargets}</b> 个不在当前选项卡或搜索结果中。确定继续吗？`,
+        `确认${label}`, true);
+      if (!ok || state.view !== "rectification") return;
+    }
+    const res = await apiJson("/api/rectification/export-status", "POST", {
+      case_ids: targetIds,
+      exported: Boolean(exported),
+      statuses,
+    });
+    state.rcCases = Array.isArray(res.cases) ? res.cases : ((await api("/api/cases")).cases || []);
+    const moved = new Set(targetIds);
+    const valid = new Set(state.rcCases.filter((c) => rcCaseCount(c, statuses) > 0).map((c) => Number(c.id)));
+    state.rcCaseIds = (state.rcCaseIds || []).map((x) => Number(x)).filter((id) => valid.has(id) && !moved.has(id));
+    state.rcPreview = null;
+    renderRectification();
+    toast(exported ? `已将 ${targetIds.length} 个病例标为已导出` : `已将 ${targetIds.length} 个病例移回未导出`);
+  }
   async function rcExport(mode, onlyIdx) {
+    const preview = state.rcPreview;
     const groups = rcExportGroups(onlyIdx);
+    const exportedFindingIds = new Set(groups.flatMap((g) => (g.finding_ids || []).map((id) => Number(id))));
+    const beforeStatuses = rcSelectedStatuses();
+    const beforeState = new Map((state.rcCases || []).map((c) => [Number(c.id), rcCaseExportState(c, beforeStatuses).state]));
     showBusy(mode === "zip" ? "正在生成各责任人整改通知单 PDF 并打包…" : "正在生成整改通知单 PDF…");
     let name = "";
     try {
-      name = await downloadBinary("/api/rectification/pdf", { mode, groups, statuses: state.rcPreview.statuses }, mode === "zip" ? "整改通知单.zip" : "整改通知单.pdf");
+      name = await downloadBinary("/api/rectification/pdf", { mode, groups, statuses: preview.statuses }, mode === "zip" ? "整改通知单.zip" : "整改通知单.pdf");
     } catch (err) {
       if (err.status === 400 && state.view === "rectification") {
         await loadRectification();
@@ -4190,7 +4397,43 @@
     } finally {
       hideBusy();
     }
-    toast(`已导出：${name}`);
+    let newlyExportedCases = 0;
+    const caseTimeById = new Map();
+    if (state.view === "rectification") {
+      try {
+        const casesRes = await api("/api/cases");
+        state.rcCases = casesRes.cases || [];
+        const statuses = rcSelectedStatuses();
+        const valid = new Set(state.rcCases.filter((c) => rcCaseCount(c, statuses) > 0).map((c) => Number(c.id)));
+        const becameFullyExported = new Set();
+        for (const c of state.rcCases) {
+          const cid = Number(c.id);
+          if (c.rectification_exported_at) caseTimeById.set(cid, String(c.rectification_exported_at));
+          const after = rcCaseExportState(c, statuses).state;
+          if (after === "exported" && beforeState.get(cid) !== "exported") {
+            becameFullyExported.add(cid);
+            newlyExportedCases += 1;
+          }
+        }
+        // 刚全部导出完成的病例自动移出勾选，方便下次直接在「未导出」中继续全选导出。
+        state.rcCaseIds = (state.rcCaseIds || []).map((x) => Number(x)).filter((id) => valid.has(id) && !becameFullyExported.has(id));
+      } catch (e) { /* 刷新病例列表失败不影响导出成功提示 */ }
+    }
+    if (state.rcPreview === preview) {
+      const fallbackNow = localNowIso();
+      (preview.groups || []).forEach((g, idx) => {
+        if (onlyIdx === undefined || onlyIdx === null || idx === onlyIdx) {
+          (g.findings || []).forEach((f) => {
+            if (exportedFindingIds.has(Number(f.id))) {
+              f.exported_in_session = true;
+              f.rectification_exported_at = caseTimeById.get(Number(f.case_id)) || fallbackNow;
+            }
+          });
+        }
+      });
+    }
+    if (state.view === "rectification") renderRectification();
+    toast(newlyExportedCases ? `已导出：${name}（已归类 ${newlyExportedCases} 个病例为已导出）` : `已导出：${name}`);
   }
 
   // ------------------------------------------------------------------ 事件
@@ -4234,6 +4477,9 @@
       else if (action === "go-skills") navigate("#/skills");
       else if (action === "go-kb") navigate("#/kb");
       else if (action === "go-llm") navigate("#/llm");
+      else if (action === "rc-export-tab") setRcExportTab(el.dataset.tab);
+      else if (action === "rc-mark-exported") await rcMarkSelectedExport(true);
+      else if (action === "rc-mark-unexported") await rcMarkSelectedExport(false);
       else if (action === "rc-case-view") setRcCaseView(el.dataset.view);
       else if (action === "rc-case-all" || action === "rc-case-all-library") {
         const statuses = rcSelectedStatuses();

@@ -1476,3 +1476,181 @@ def test_export_rectification_validates_current_or_persisted_nurse_attribution(t
         server.server_close()
         thread.join(timeout=5)
         app.close()
+
+
+def test_rectification_export_tracking_partial_reaudit_and_manual_api(tmp_path, monkeypatch):
+    """导出 PDF/ZIP/合并后持久化问题导出时间，支持部分导出识别、同预览连续导出、重审/沿用保留、旧库迁移及手动标记接口。"""
+    import sqlite3
+    import threading
+    import urllib.error
+    import urllib.request
+
+    from chartproof_v8.server import V8App, create_server
+
+    paths = V8Paths(data_dir=tmp_path / "data")
+    app = V8App(paths)
+    store = app.store
+    zhang = store.create_nurse("张甲")
+    li = store.create_nurse("李乙")
+
+    c1 = store.create_case({"patient_name": "导出病例甲", "inpatient_no": "EXP01"})["id"]
+    d1 = store.add_document(
+        c1, title="待产记录", doc_type="DC", original_name="a.pdf", stored_path="originals/a.pdf",
+        page_count=1, parse_note="", pages=[{"page_index": 1, "text": "08:00 胎心140\n09:00 宫缩规律", "blocks": []}],
+    )
+    r1 = store.replace_findings(c1, store.create_audit_run(c1), [
+        {"title": "缺胎心复测", "document_id": d1, "severity": "中", "page": 1, "evidence": "08:00 胎心140", "reason": "r1"},
+        {"title": "缺宫缩频次", "document_id": d1, "severity": "中", "page": 1, "evidence": "09:00 宫缩规律", "reason": "r2"},
+        {"title": "待确认条目", "document_id": d1, "severity": "低", "page": 1, "evidence": "09:00 宫缩规律", "reason": "r3"},
+    ])
+    f1_a, f1_b, f1_pending = r1[0]["id"], r1[1]["id"], r1[2]["id"]
+    store.update_finding_status(f1_a, "accepted")
+    store.update_finding_status(f1_b, "accepted")
+    store.assign_findings_nurse([f1_a], zhang["id"])
+    store.assign_findings_nurse([f1_b], li["id"])
+
+    c2 = store.create_case({"patient_name": "导出病例乙", "inpatient_no": "EXP02"})["id"]
+    d2 = store.add_document(
+        c2, title="待产记录", doc_type="DC", original_name="b.pdf", stored_path="originals/b.pdf",
+        page_count=1, parse_note="", pages=[{"page_index": 1, "text": "10:00 血压120/80", "blocks": []}],
+    )
+    r2 = store.replace_findings(c2, store.create_audit_run(c2), [
+        {"title": "缺血压复评", "document_id": d2, "severity": "中", "page": 1, "evidence": "10:00 血压120/80", "reason": "r4"},
+    ])
+    f2_a = r2[0]["id"]
+    store.update_finding_status(f2_a, "accepted")
+    store.assign_findings_nurse([f2_a], zhang["id"])
+
+    monkeypatch.setattr(rectification, "get_page_signers", lambda *a, **k: {"row_signers": [], "bottom_signers": []})
+
+    server = create_server(app, "127.0.0.1", 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    base = f"http://127.0.0.1:{server.server_port}"
+
+    def call_raw(path: str, payload: dict):
+        req = urllib.request.Request(
+            base + path,
+            data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
+            headers={"Content-Type": "application/json"},
+            method="POST",
+        )
+        try:
+            with urllib.request.urlopen(req, timeout=20) as resp:
+                return resp.status, resp.read()
+        except urllib.error.HTTPError as exc:
+            return exc.code, exc.read()
+
+    try:
+        # 初始状态均为未导出
+        st1 = store.case_stats(c1)
+        assert st1["findings_accepted"] == 2 and st1["findings_accepted_exported"] == 0 and st1["rectification_exported_at"] == ""
+
+        preview = rectification.build_rectification_preview(paths, store, [c1], ["accepted"])
+        g_zhang = next(g for g in preview["groups"] if g["roster_id"] == zhang["id"])
+        g_li = next(g for g in preview["groups"] if g["roster_id"] == li["id"])
+        assert g_zhang["findings"][0]["rectification_exported_at"] == ""
+
+        # 导出失败（错误指纹）不得误标已导出
+        st, _ = call_raw("/api/rectification/pdf", {
+            "mode": "pdf",
+            "groups": [{"name": "张甲", "roster_id": zhang["id"], "finding_ids": [f1_a], "stamps": {str(f1_a): "bad"}}],
+            "statuses": ["accepted"],
+        })
+        assert st == 400
+        assert store.case_stats(c1)["findings_accepted_exported"] == 0
+
+        # 1) 仅导出张甲单份 PDF -> 病例 1 为部分已导出（1/2）
+        req_zhang = {
+            "mode": "pdf",
+            "groups": [{
+                "name": "张甲", "roster_id": zhang["id"],
+                "finding_ids": [f1_a], "stamps": {str(f1_a): g_zhang["findings"][0]["stamp"]},
+            }],
+            "statuses": ["accepted"],
+        }
+        st, body = call_raw("/api/rectification/pdf", req_zhang)
+        assert st == 200 and body.startswith(b"%PDF")
+        st1 = store.case_stats(c1)
+        assert st1["findings_accepted"] == 2 and st1["findings_accepted_exported"] == 1
+        assert st1["findings_pending_exported"] == 0 and st1["rectification_exported_at"]
+        assert store.get_finding(f1_a)["rectification_exported_at"]
+        assert store.get_finding(f1_b)["rectification_exported_at"] == ""
+
+        # 2) 使用同一预览继续导出李乙 PDF（stamp 不因导出时间变化而失效）-> 病例 1 全部导出（2/2）
+        req_li = {
+            "mode": "pdf",
+            "groups": [{
+                "name": "李乙", "roster_id": li["id"],
+                "finding_ids": [f1_b], "stamps": {str(f1_b): g_li["findings"][0]["stamp"]},
+            }],
+            "statuses": ["accepted"],
+        }
+        st, body = call_raw("/api/rectification/pdf", req_li)
+        assert st == 200 and body.startswith(b"%PDF")
+        st1 = store.case_stats(c1)
+        assert st1["findings_accepted"] == 2 and st1["findings_accepted_exported"] == 2
+        # 同一预览可重复导出（如先 ZIP 再合并 PDF 或补打）
+        st, body = call_raw("/api/rectification/pdf", req_zhang)
+        assert st == 200 and body.startswith(b"%PDF")
+
+        # 3) 重审保留已确认问题的导出时间，新增问题保持未导出；沿用上次结论也保留原导出时间
+        merged = store.merge_findings(c1, store.create_audit_run(c1), [
+            {"title": "缺胎心复测", "document_id": d1, "severity": "中", "page": 1, "evidence": "08:00 胎心140", "reason": "r1"},
+            {"title": "缺少宫缩频次记录", "document_id": d1, "severity": "中", "page": 1, "evidence": "09:00 宫缩规律", "reason": "r2 补充"},
+            {"title": "新增未导出问题", "document_id": d1, "severity": "中", "page": 1, "evidence": "09:00 宫缩规律", "reason": "全新问题"},
+        ])
+        assert store.get_finding(f1_a)["rectification_exported_at"]
+        new_row = next(r for r in merged["findings"] if r["title"] == "新增未导出问题")
+        assert new_row["rectification_exported_at"] == ""
+        sim_row = next(r for r in merged["findings"] if r["title"] == "缺少宫缩频次记录")
+        if sim_row.get("similar_finding_id") == f1_b or sim_row.get("candidate_finding_id") == f1_b:
+            store.adopt_prior_decisions(c1, [sim_row["id"]])
+            assert store.get_finding(f1_b)["rectification_exported_at"]
+        # 确认新增问题后，病例 1 变为 2/3 部分已导出，重新回到未导出队列
+        store.update_finding_status(new_row["id"], "accepted")
+        st1 = store.case_stats(c1)
+        assert st1["findings_accepted"] == 3 and st1["findings_accepted_exported"] == 2
+
+        # 4) 手动标记与重置接口 /api/rectification/export-status（含直接返回最新 cases）
+        st, body = call_raw("/api/rectification/export-status", {"case_ids": [c2], "exported": True, "statuses": ["accepted"]})
+        payload_mark = json.loads(body)
+        assert st == 200 and payload_mark["updated_findings"] == 1 and isinstance(payload_mark.get("cases"), list)
+        assert store.case_stats(c2)["findings_accepted_exported"] == 1
+        st, body = call_raw("/api/rectification/export-status", {"case_ids": [c2], "exported": False})
+        payload_reset = json.loads(body)
+        assert st == 200 and payload_reset["updated_findings"] == 1 and isinstance(payload_reset.get("cases"), list)
+        assert store.case_stats(c2)["findings_accepted_exported"] == 0 and store.case_stats(c2)["rectification_exported_at"] == ""
+        # 非法参数校验
+        assert call_raw("/api/rectification/export-status", {"case_ids": [c2]})[0] == 400
+        assert call_raw("/api/rectification/export-status", {"case_ids": [], "exported": True})[0] == 400
+        assert call_raw("/api/rectification/export-status", {"case_ids": [c2], "exported": True, "statuses": []})[0] == 400
+        assert call_raw("/api/rectification/export-status", {"case_ids": [999999], "exported": True})[0] == 404
+
+        # 5) 合并 PDF 同样会标记导出时间
+        p2 = rectification.build_rectification_preview(paths, store, [c2], ["accepted"])
+        g2 = p2["groups"][0]
+        st, body = call_raw("/api/rectification/pdf", {
+            "mode": "combined",
+            "groups": [{"name": g2["signer"], "roster_id": g2["roster_id"], "finding_ids": [f2_a], "stamps": {str(f2_a): g2["findings"][0]["stamp"]}}],
+            "statuses": ["accepted"],
+        })
+        assert st == 200 and body.startswith(b"%PDF")
+        assert store.case_stats(c2)["findings_accepted_exported"] == 1
+    finally:
+        server.shutdown()
+        server.server_close()
+        thread.join(timeout=5)
+        app.close()
+
+    # 6) 兼容旧库自动迁移：缺少 rectification_exported_at 列时自动补齐
+    with sqlite3.connect(str(paths.db_path)) as conn:
+        conn.execute("ALTER TABLE finding DROP COLUMN rectification_exported_at")
+        conn.commit()
+    reopened = V8Store(paths)
+    try:
+        cols = {row["name"] for row in reopened.conn.execute("PRAGMA table_info(finding)").fetchall()}
+        assert "rectification_exported_at" in cols
+        assert reopened.case_stats(c2)["findings_accepted_exported"] == 0
+    finally:
+        reopened.close()
