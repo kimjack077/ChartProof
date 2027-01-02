@@ -850,7 +850,13 @@ class V8App:
             body = req.read_json()
             # 整改预览需执行多页 OCR，内部已有 _OCR_LOCK/_SIGNATURE_CACHE_LOCK/store._lock，不占用全局写锁
             try:
-                payload = build_rectification_preview(self.paths, self.store, body.get("case_ids") or [], body.get("statuses"))
+                payload = build_rectification_preview(
+                    self.paths,
+                    self.store,
+                    body.get("case_ids") or [],
+                    body.get("statuses"),
+                    unexported_only=bool(body.get("unexported_only")),
+                )
             except ValueError as exc:
                 raise ApiError(400, str(exc)) from exc
             return json_response(payload)
@@ -885,7 +891,7 @@ class V8App:
             )
         if path == "/api/rectification/pdf":
             body = req.read_json()
-            # 整改 PDF 渲染不修改业务写状态，不占用全局写锁
+            # 整改 PDF 渲染耗时较长，不占用全局写锁；导出成功后通过 store._lock 原子写入问题导出时间
             try:
                 data, content_type, filename = export_rectification(
                     self.paths,

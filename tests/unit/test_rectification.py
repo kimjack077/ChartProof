@@ -1503,7 +1503,7 @@ def test_rectification_export_tracking_partial_reaudit_and_manual_api(tmp_path, 
         {"title": "缺宫缩频次", "document_id": d1, "severity": "中", "page": 1, "evidence": "09:00 宫缩规律", "reason": "r2"},
         {"title": "待确认条目", "document_id": d1, "severity": "低", "page": 1, "evidence": "09:00 宫缩规律", "reason": "r3"},
     ])
-    f1_a, f1_b, f1_pending = r1[0]["id"], r1[1]["id"], r1[2]["id"]
+    f1_a, f1_b, _f1_pending = r1[0]["id"], r1[1]["id"], r1[2]["id"]
     store.update_finding_status(f1_a, "accepted")
     store.update_finding_status(f1_b, "accepted")
     store.assign_findings_nurse([f1_a], zhang["id"])
@@ -1574,8 +1574,21 @@ def test_rectification_export_tracking_partial_reaudit_and_manual_api(tmp_path, 
         st1 = store.case_stats(c1)
         assert st1["findings_accepted"] == 2 and st1["findings_accepted_exported"] == 1
         assert st1["findings_pending_exported"] == 0 and st1["rectification_exported_at"]
+        assert st1["rectification_exported_at_by_status"]["accepted"]
+        assert st1["rectification_exported_at_by_status"]["pending"] == ""
         assert store.get_finding(f1_a)["rectification_exported_at"]
         assert store.get_finding(f1_b)["rectification_exported_at"] == ""
+
+        # 1b) 部分已导出病例启用 unexported_only=True 预览：自动跳过已导出的张甲，仅纳入未导出的李乙
+        st, body = call_raw("/api/rectification/preview", {
+            "case_ids": [c1], "statuses": ["accepted"], "unexported_only": True,
+        })
+        partial_preview = json.loads(body)
+        assert st == 200 and partial_preview["unexported_only"] is True
+        assert partial_preview["summary"]["finding_count"] == 1
+        assert partial_preview["summary"]["skipped_exported_findings"] == 1
+        assert [g["signer"] for g in partial_preview["groups"]] == ["李乙"]
+        assert [f["id"] for f in partial_preview["groups"][0]["findings"]] == [f1_b]
 
         # 2) 使用同一预览继续导出李乙 PDF（stamp 不因导出时间变化而失效）-> 病例 1 全部导出（2/2）
         req_li = {
@@ -1590,6 +1603,14 @@ def test_rectification_export_tracking_partial_reaudit_and_manual_api(tmp_path, 
         assert st == 200 and body.startswith(b"%PDF")
         st1 = store.case_stats(c1)
         assert st1["findings_accepted"] == 2 and st1["findings_accepted_exported"] == 2
+        # 全部导出后再用 unexported_only=True 预览：跳过全部 2 条，不再重复导出
+        st, body = call_raw("/api/rectification/preview", {
+            "case_ids": [c1], "statuses": ["accepted"], "unexported_only": True,
+        })
+        all_skipped = json.loads(body)
+        assert st == 200 and all_skipped["groups"] == []
+        assert all_skipped["summary"]["finding_count"] == 0
+        assert all_skipped["summary"]["skipped_exported_findings"] == 2
         # 同一预览可重复导出（如先 ZIP 再合并 PDF 或补打）
         st, body = call_raw("/api/rectification/pdf", req_zhang)
         assert st == 200 and body.startswith(b"%PDF")
@@ -1612,11 +1633,22 @@ def test_rectification_export_tracking_partial_reaudit_and_manual_api(tmp_path, 
         st1 = store.case_stats(c1)
         assert st1["findings_accepted"] == 3 and st1["findings_accepted_exported"] == 2
 
-        # 4) 手动标记与重置接口 /api/rectification/export-status（含直接返回最新 cases）
+        # 4) 手动标记与重置接口 /api/rectification/export-status（含直接返回最新 cases 与按状态范围重置）
         st, body = call_raw("/api/rectification/export-status", {"case_ids": [c2], "exported": True, "statuses": ["accepted"]})
         payload_mark = json.loads(body)
         assert st == 200 and payload_mark["updated_findings"] == 1 and isinstance(payload_mark.get("cases"), list)
         assert store.case_stats(c2)["findings_accepted_exported"] == 1
+        # 给 c1 的待确认问题也打上导出标记，验证按 statuses=["accepted"] 重置不会误清待确认的导出记录
+        st, _ = call_raw("/api/rectification/export-status", {"case_ids": [c1], "exported": True, "statuses": ["pending"]})
+        assert st == 200 and store.case_stats(c1)["findings_pending_exported"] == 1
+        st, body = call_raw("/api/rectification/export-status", {"case_ids": [c1], "exported": False, "statuses": ["accepted"]})
+        assert st == 200 and json.loads(body)["updated_findings"] == 2
+        st1_after = store.case_stats(c1)
+        assert st1_after["findings_accepted_exported"] == 0
+        assert st1_after["findings_pending_exported"] == 1
+        assert st1_after["rectification_exported_at_by_status"]["accepted"] == ""
+        assert st1_after["rectification_exported_at_by_status"]["pending"]
+        # 不传 statuses 时清空全状态导出记录
         st, body = call_raw("/api/rectification/export-status", {"case_ids": [c2], "exported": False})
         payload_reset = json.loads(body)
         assert st == 200 and payload_reset["updated_findings"] == 1 and isinstance(payload_reset.get("cases"), list)
@@ -1625,6 +1657,7 @@ def test_rectification_export_tracking_partial_reaudit_and_manual_api(tmp_path, 
         assert call_raw("/api/rectification/export-status", {"case_ids": [c2]})[0] == 400
         assert call_raw("/api/rectification/export-status", {"case_ids": [], "exported": True})[0] == 400
         assert call_raw("/api/rectification/export-status", {"case_ids": [c2], "exported": True, "statuses": []})[0] == 400
+        assert call_raw("/api/rectification/export-status", {"case_ids": [c2], "exported": False, "statuses": []})[0] == 400
         assert call_raw("/api/rectification/export-status", {"case_ids": [999999], "exported": True})[0] == 404
 
         # 5) 合并 PDF 同样会标记导出时间

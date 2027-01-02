@@ -47,6 +47,8 @@
     rcNurses: [],
     rcStatuses: { accepted: true, pending: false, dismissed: false },
     rcExportTab: "unexported",
+    rcUnexportedOnly: true,
+    rcMarkingExport: false,
     rcKeyword: "",
     rcCaseView: (function () { try { return localStorage.getItem("v8.rcCaseView") === "card" ? "card" : "list"; } catch (e) { return "list"; } })(),
     rcPreview: null,
@@ -3410,19 +3412,30 @@
     };
     return (statuses || []).reduce((sum, key) => sum + Number(c[map[key]] || 0), 0);
   }
+  function rcCaseExportedAt(c, statuses) {
+    const byStatus = c && c.rectification_exported_at_by_status;
+    if (byStatus && typeof byStatus === "object") {
+      let best = "";
+      for (const key of statuses || []) {
+        const ts = String(byStatus[key] || "");
+        if (ts > best) best = ts;
+      }
+      return best;
+    }
+    return String((c && c.rectification_exported_at) || "");
+  }
   function rcCaseExportState(c, statuses) {
     const total = rcCaseCount(c, statuses);
     const exported = Math.min(total, rcCaseExportedCount(c, statuses));
     const unexported = Math.max(0, total - exported);
-    const exportedAt = String(c.rectification_exported_at || "");
-    const anyExported = Number(c.findings_exported_total || 0) > 0 || Boolean(exportedAt);
+    const exportedAt = exported > 0 ? rcCaseExportedAt(c, statuses) : "";
+    const otherExported = Number(c.findings_exported_total || 0) > exported;
     if (total > 0) {
-      if (unexported === 0) return { state: "exported", tab: "exported", total, exported, unexported: 0, exportedAt };
-      if (exported > 0) return { state: "partial", tab: "unexported", total, exported, unexported, exportedAt };
-      return { state: "unexported", tab: "unexported", total, exported: 0, unexported: total, exportedAt: "" };
+      if (unexported === 0) return { state: "exported", tab: "exported", total, exported, unexported: 0, exportedAt, otherExported };
+      if (exported > 0) return { state: "partial", tab: "unexported", total, exported, unexported, exportedAt, otherExported };
+      return { state: "unexported", tab: "unexported", total, exported: 0, unexported: total, exportedAt: "", otherExported };
     }
-    if (anyExported) return { state: "exported", tab: "exported", total: 0, exported: 0, unexported: 0, exportedAt };
-    return { state: "none", tab: "none", total: 0, exported: 0, unexported: 0, exportedAt: "" };
+    return { state: "none", tab: "none", total: 0, exported: 0, unexported: 0, exportedAt: "", otherExported };
   }
   function rcExportTabCounts(statuses) {
     const counts = { unexported: 0, exported: 0, none: 0, all: (state.rcCases || []).length };
@@ -3625,11 +3638,15 @@
       ? badge(`OCR ${Math.round(Number(g.confidence) * 100)}%`, Number(g.confidence) >= 0.75 ? "badge-ok" : "badge-warn")
       : "";
     const groupFindings = g.findings || [];
-    const groupExportBadge = groupFindings.length && groupFindings.every((f) => f.exported_in_session)
+    const sessionExportedCount = groupFindings.filter((f) => f.exported_in_session).length;
+    const prevExportedCount = groupFindings.filter((f) => Boolean(f.rectification_exported_at)).length;
+    const groupExportBadge = groupFindings.length && sessionExportedCount === groupFindings.length
       ? badge("本次已导出", "badge-ok")
-      : groupFindings.length && groupFindings.every((f) => Boolean(f.rectification_exported_at))
+      : groupFindings.length && prevExportedCount === groupFindings.length
         ? badge("此前已导出", "badge-muted")
-        : "";
+        : prevExportedCount > 0
+          ? badge(`含此前已导出 ${prevExportedCount}/${groupFindings.length}`, "badge-warn")
+          : "";
     const findingsHtml = (g.findings || []).map((f) => {
       const evidence = String(f.evidence || "");
       const shortEvidence = evidence.length > 240 ? evidence.slice(0, 240) + "…" : evidence;
@@ -3735,13 +3752,13 @@
     if (markExported) {
       const showMark = state.rcExportTab !== "exported" || selectedUnexported > 0;
       markExported.classList.toggle("hidden", !showMark);
-      markExported.disabled = !selectedUnexported;
+      markExported.disabled = state.rcMarkingExport || !selectedUnexported;
     }
     const markUnexported = mainEl.querySelector('[data-action="rc-mark-unexported"]');
     if (markUnexported) {
       const showReset = state.rcExportTab === "exported" || selectedExported > 0;
       markUnexported.classList.toggle("hidden", !showReset);
-      markUnexported.disabled = !selectedExported;
+      markUnexported.disabled = state.rcMarkingExport || !selectedExported;
     }
   }
   function rcCaseCountsHtml(c) {
@@ -3762,11 +3779,21 @@
     if (info.state === "unexported") {
       return `<span class="badge badge-info" title="尚未导出整改文档">未导出</span>`;
     }
+    if (info.otherExported) {
+      return `<span class="badge badge-muted" title="该病例在其他问题范围（如待确认或已忽略）存在已导出记录，勾选对应范围后可查看或重置">其他范围已导出</span>`;
+    }
     return "";
   }
   function rcCaseAvailText(info) {
     if (info.total <= 0) return "无可导出";
-    if (info.state === "partial") return `本次可导出 ${info.total} 条（${info.unexported} 条未导）`;
+    if (info.state === "partial") {
+      return state.rcUnexportedOnly
+        ? `本次导出 ${info.unexported} 条未导（跳过 ${info.exported} 条已导）`
+        : `本次可导出 ${info.total} 条（${info.unexported} 条未导）`;
+    }
+    if (info.state === "exported" && state.rcUnexportedOnly) {
+      return `已全部导出（${info.total} 条）`;
+    }
     return `本次可导出 ${info.total} 条`;
   }
   function rcCaseRowHtml(c, selected, statuses) {
@@ -3827,6 +3854,9 @@
       if (!(state.rcCases || []).length) {
         return `<div class="empty-hint">还没有病例，请先在工作台上传并审核病历。</div>`;
       }
+      if (!statuses.length) {
+        return `<div class="empty-hint">请先在上方勾选至少一种「纳入问题」范围（例如「已确认问题」）。</div>`;
+      }
       const counts = rcExportTabCounts(statuses);
       if (tab === "unexported") {
         if (counts.exported > 0) {
@@ -3846,6 +3876,9 @@
     const next = tab === "exported" || tab === "all" ? tab : "unexported";
     if (state.rcExportTab === next) return;
     state.rcExportTab = next;
+    // 切到“未导出”默认仅纳入未导出问题（防部分已导出病例重复下发）；切到“已导出”自动放开以便补打/重导
+    if (next === "unexported") state.rcUnexportedOnly = true;
+    else if (next === "exported") state.rcUnexportedOnly = false;
     renderRectification();
     const listEl = mainEl.querySelector(".rc-case-list");
     if (listEl) listEl.scrollTop = 0;
@@ -3894,6 +3927,13 @@
       const groups = preview.groups || [];
       const warnings = rcPreviewWarnings(preview);
       const canExportAll = groups.length && groups.every(rcCanExport);
+      const skippedExported = Number(sum.skipped_exported_findings) || 0;
+      const skippedNoteHtml = skippedExported > 0 && groups.length
+        ? `<div class="rc-skip-note">本次预览已自动跳过所选病例中 <b>${skippedExported}</b> 条此前已导出的问题，避免重复下发；如需一并补打，请取消勾选上方「仅纳入未导出问题」后重新生成预览。</div>`
+        : "";
+      const emptyPreviewMsg = skippedExported > 0
+        ? `所选病例在当前问题范围内的 ${skippedExported} 条问题均已导出；如需补打或重新导出，请取消勾选上方「仅纳入未导出问题」后重新生成预览。`
+        : "所选病例在当前问题范围内没有可导出的问题。";
       previewHtml = `<div class="card" id="rcResultCard" style="scroll-margin-top:70px;">
         <div class="row-between" style="margin-bottom:8px;">
           <div class="card-title" style="margin:0;">② 按责任人分组预览 <span class="muted xs">（每份 PDF 只包含一位责任人，每页页眉固定显示该责任人姓名，可直接分发打印）</span></div>
@@ -3910,10 +3950,11 @@
           <div class="stat-card ${sum.unknown_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unknown_findings) || 0}</div><div class="stat-label">未识别签名</div></div>
           <div class="stat-card ${sum.unlocated_findings ? "warn" : ""}"><div class="stat-num">${Number(sum.unlocated_findings) || 0}</div><div class="stat-label">待确认责任人</div></div>
         </div>
+        ${skippedNoteHtml}
         ${warnings.length ? `<div class="modal-warn rc-warnings" role="status">${warnings.map((w) => esc(w)).join("<br>")}</div>` : ""}
         ${preview.ocr_errors?.length ? `<details class="rc-ocr-errors"><summary>签名识别技术详情（${preview.ocr_errors.length}）</summary><pre class="code-box">${esc(preview.ocr_errors.join("\n"))}</pre></details>` : ""}
         <div class="muted xs" style="margin-bottom:10px;">OCR 识别出的姓名已自动与护士名单比对：仅一字之差的唯一相近姓名会标为“模糊匹配”，多候选或未找到时请先在分组卡片中对应到名单中的护士或新建护士，未确认不能导出；手动指定的责任人会自动保存，下次生成预览时沿用。护士姓名可在右上角“护士名单”中维护。</div>
-        ${groups.length ? `<div class="rc-groups">${groups.map((g, idx) => rcGroupHtml(g, idx)).join("")}</div>` : `<div class="empty-hint">所选病例在当前问题范围内没有可导出的问题。</div>`}
+        ${groups.length ? `<div class="rc-groups">${groups.map((g, idx) => rcGroupHtml(g, idx)).join("")}</div>` : `<div class="empty-hint">${esc(emptyPreviewMsg)}</div>`}
       </div>`;
     }
     mainEl.innerHTML = `
@@ -3931,7 +3972,11 @@
         <div class="rc-status-row">
           <span class="muted xs" style="font-weight:700;">纳入问题：</span>
           ${statusChecks}
-          <span class="muted xs">默认只纳入已确认问题，待确认和已忽略的问题需另行勾选。</span>
+          <span class="rc-status-sep" aria-hidden="true"></span>
+          <label class="checkbox rc-status-check" title="勾选后，生成预览时自动跳过此前已导出的问题，防止部分已导出病例重复下发">
+            <input type="checkbox" data-change="rc-unexported-only" ${state.rcUnexportedOnly ? "checked" : ""}>
+            <span><b>仅纳入未导出问题</b> <span class="muted xs">跳过已导项防重打</span></span>
+          </label>
         </div>
         <div class="rc-tab-row">
           <div class="rc-tabs" role="tablist" aria-label="按导出状态筛选病例">${exportTabs}</div>
@@ -3980,12 +4025,18 @@
     }
     showBusy("正在识别签名并与护士名单比对，首次识别需 OCR 可能耗时较长，请稍候…");
     try {
-      state.rcPreview = await apiJson("/api/rectification/preview", "POST", { case_ids: caseIds, statuses });
+      state.rcPreview = await apiJson("/api/rectification/preview", "POST", {
+        case_ids: caseIds,
+        statuses,
+        unexported_only: !!state.rcUnexportedOnly,
+      });
     } finally {
       hideBusy();
     }
     const sum = (state.rcPreview && state.rcPreview.summary) || {};
-    toast(`已生成分组预览：${Number(sum.finding_count) || 0} 条问题，${Number(sum.group_count) || 0} 个分组`);
+    const skipped = Number(sum.skipped_exported_findings) || 0;
+    const skipNote = skipped ? `，已跳过 ${skipped} 条已导出` : "";
+    toast(`已生成分组预览：${Number(sum.finding_count) || 0} 条问题，${Number(sum.group_count) || 0} 个分组${skipNote}`);
     renderRectification();
     const card = document.getElementById("rcResultCard");
     if (card) card.scrollIntoView({ block: "start", behavior: "smooth" });
@@ -4342,8 +4393,9 @@
     return groups;
   }
   async function rcMarkSelectedExport(exported) {
+    if (state.rcMarkingExport) return;
     const statuses = rcSelectedStatuses();
-    if (exported && !statuses.length) { toast("请至少勾选一种问题范围", "err"); return; }
+    if (!statuses.length) { toast("请至少勾选一种问题范围", "err"); return; }
     const selectedSet = new Set((state.rcCaseIds || []).map((x) => Number(x)));
     const targetIds = (state.rcCases || [])
       .filter((c) => {
@@ -4365,18 +4417,24 @@
         `确认${label}`, true);
       if (!ok || state.view !== "rectification") return;
     }
-    const res = await apiJson("/api/rectification/export-status", "POST", {
-      case_ids: targetIds,
-      exported: Boolean(exported),
-      statuses,
-    });
-    state.rcCases = Array.isArray(res.cases) ? res.cases : ((await api("/api/cases")).cases || []);
-    const moved = new Set(targetIds);
-    const valid = new Set(state.rcCases.filter((c) => rcCaseCount(c, statuses) > 0).map((c) => Number(c.id)));
-    state.rcCaseIds = (state.rcCaseIds || []).map((x) => Number(x)).filter((id) => valid.has(id) && !moved.has(id));
-    state.rcPreview = null;
-    renderRectification();
-    toast(exported ? `已将 ${targetIds.length} 个病例标为已导出` : `已将 ${targetIds.length} 个病例移回未导出`);
+    state.rcMarkingExport = true;
+    rcUpdateSelection(rcFilteredCases());
+    try {
+      const res = await apiJson("/api/rectification/export-status", "POST", {
+        case_ids: targetIds,
+        exported: Boolean(exported),
+        statuses,
+      });
+      state.rcCases = Array.isArray(res.cases) ? res.cases : ((await api("/api/cases")).cases || []);
+      const moved = new Set(targetIds);
+      const valid = new Set(state.rcCases.filter((c) => rcCaseCount(c, statuses) > 0).map((c) => Number(c.id)));
+      state.rcCaseIds = (state.rcCaseIds || []).map((x) => Number(x)).filter((id) => valid.has(id) && !moved.has(id));
+      state.rcPreview = null;
+      toast(exported ? `已将 ${targetIds.length} 个病例标为已导出` : `已将 ${targetIds.length} 个病例移回未导出`);
+    } finally {
+      state.rcMarkingExport = false;
+      if (state.view === "rectification") renderRectification();
+    }
   }
   async function rcExport(mode, onlyIdx) {
     const preview = state.rcPreview;
@@ -4725,6 +4783,10 @@
         state.rcPreview = null;
         renderRectification();
       }
+    } else if (el.dataset.change === "rc-unexported-only") {
+      state.rcUnexportedOnly = !!el.checked;
+      state.rcPreview = null;
+      renderRectification();
     } else if (el.dataset.change === "rc-assign-select") {
       const nid = parseInt(el.value, 10);
       if (nid) await rcAssignGroupToNurse(Number(el.dataset.idx), nid, !!document.getElementById(`remember-${el.dataset.idx}`)?.checked);

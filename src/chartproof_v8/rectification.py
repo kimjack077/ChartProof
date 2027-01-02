@@ -1565,8 +1565,10 @@ def build_rectification_preview(
     store: V8Store,
     case_ids: Any,
     statuses: Any = None,
+    *,
+    unexported_only: bool = False,
 ) -> dict[str, Any]:
-    """按选择的病例与问题状态生成按责任人分组的预览数据。"""
+    """按选择的病例与问题状态生成按责任人分组的预览数据；unexported_only=True 时跳过已导出问题。"""
     ids: list[int] = []
     for raw in case_ids or []:
         try:
@@ -1578,6 +1580,8 @@ def build_rectification_preview(
     if not ids:
         raise ValueError("请选择至少一个病例")
     selected_statuses = _normalize_statuses(statuses)
+    skip_exported = bool(unexported_only)
+    skipped_exported_findings = 0
     nurses = store.list_nurses()
     nurses_by_id = {int(n["id"]): n for n in nurses if n.get("id")}
     page_memory: dict[tuple[int, int], dict[str, Any]] = {}
@@ -1586,6 +1590,9 @@ def build_rectification_preview(
     for case_id in ids:
         for finding in store.list_findings(case_id):
             if str(finding.get("status") or "pending") not in selected_statuses:
+                continue
+            if skip_exported and str(finding.get("rectification_exported_at") or "").strip():
+                skipped_exported_findings += 1
                 continue
             signer_info, raw_name, match, final_name = _resolve_finding_match(
                 paths,
@@ -1749,9 +1756,11 @@ def build_rectification_preview(
         "generated_at": now_iso(),
         "selected_case_ids": ids,
         "statuses": selected_statuses,
+        "unexported_only": skip_exported,
         "summary": {
             "case_count": len({f["case_id"] for g in group_items for f in g["findings"]}),
             "finding_count": total_findings,
+            "skipped_exported_findings": skipped_exported_findings,
             "group_count": len(group_items),
             "unknown_findings": unknown_findings,
             "unlocated_findings": unlocated_findings,

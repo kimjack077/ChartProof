@@ -1608,6 +1608,7 @@ class V8Store:
         )
         counts: dict[str, int] = {}
         exported_counts: dict[str, int] = {}
+        exported_at_by_status: dict[str, str] = {}
         last_exported_at = ""
         high_total = 0
         high_pending = 0
@@ -1618,6 +1619,8 @@ class V8Store:
             counts[status] = counts.get(status, 0) + n
             exported_counts[status] = exported_counts.get(status, 0) + exp_n
             ts = str(r["last_exported_at"] or "")
+            if ts > exported_at_by_status.get(status, ""):
+                exported_at_by_status[status] = ts
             if ts > last_exported_at:
                 last_exported_at = ts
             if str(r["severity"] or "") in ("高", "严重"):
@@ -1652,6 +1655,11 @@ class V8Store:
             "findings_dismissed_exported": exported_counts.get("dismissed", 0),
             "findings_exported_total": sum(exported_counts.values()),
             "rectification_exported_at": last_exported_at,
+            "rectification_exported_at_by_status": {
+                "accepted": exported_at_by_status.get("accepted", ""),
+                "pending": exported_at_by_status.get("pending", ""),
+                "dismissed": exported_at_by_status.get("dismissed", ""),
+            },
             "findings_high": high_total,
             "findings_high_pending": high_pending,
             "last_audit_at": last_audit_at,
@@ -2749,12 +2757,29 @@ class V8Store:
                     "updated_findings": int(cur.rowcount or 0),
                     "exported_at": ts,
                 }
-            cur = self.conn.execute(
-                f"UPDATE finding SET rectification_exported_at = NULL "
-                f"WHERE case_id IN ({placeholders}) "
-                f"AND rectification_exported_at IS NOT NULL AND rectification_exported_at != ''",
-                ids,
-            )
+            if statuses is None:
+                cur = self.conn.execute(
+                    f"UPDATE finding SET rectification_exported_at = NULL "
+                    f"WHERE case_id IN ({placeholders}) "
+                    f"AND rectification_exported_at IS NOT NULL AND rectification_exported_at != ''",
+                    ids,
+                )
+            else:
+                valid = ("accepted", "pending", "dismissed")
+                selected = []
+                for item in statuses:
+                    key = str(item or "").strip().lower()
+                    if key in valid and key not in selected:
+                        selected.append(key)
+                if not selected:
+                    raise ValueError("请至少选择一种问题范围")
+                st_ph = ",".join("?" for _ in selected)
+                cur = self.conn.execute(
+                    f"UPDATE finding SET rectification_exported_at = NULL "
+                    f"WHERE case_id IN ({placeholders}) AND status IN ({st_ph}) "
+                    f"AND rectification_exported_at IS NOT NULL AND rectification_exported_at != ''",
+                    [*ids, *selected],
+                )
             self.conn.commit()
             return {
                 "case_ids": ids,

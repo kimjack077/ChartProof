@@ -42,7 +42,7 @@ def _add_case(app: V8App, name: str, inpatient_no: str, bed_no: str, issues: lis
         ],
     )
     fids: list[int] = []
-    for row, (_, _, status) in zip(rows, issues):
+    for row, (_, _, status) in zip(rows, issues, strict=True):
         store.update_finding_status(row["id"], status)
         fids.append(int(row["id"]))
     return cid, fids
@@ -87,6 +87,16 @@ def main() -> None:
 
         # 病例 4：无问题病例（无可导出），只在“全部病例”中可见，不干扰“未导出”列表
         _add_case(app, "无问题样例丁", "SIM104", "BX04", [])
+
+        # 病例 5：仅 1 条待确认问题（用于验证切换问题范围时不向“已导出”残留不可勾选的灰卡）
+        _c5, f5s = _add_case(
+            app,
+            "待确认样例戊",
+            "SIM105",
+            "BX05",
+            [("待确认产后记录缺项", "12:00 产后观察", "pending")],
+        )
+        app.store.assign_findings_nurse([f5s[0]], nurses["张甲"])
 
         server = create_server(app, "127.0.0.1", 0)
         thread = threading.Thread(target=server.serve_forever, daemon=True)
