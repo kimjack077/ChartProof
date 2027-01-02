@@ -14,7 +14,7 @@ from typing import Any
 
 from .config import V8Paths, load_settings, provider_configs
 from .deidentify import Deidentifier, MaskSession
-from .evidence import is_frequency_finding
+from .evidence import GLUED_DATETIME_RE, is_frequency_finding
 from .identity import mask_identities
 from .kb_rag import CATEGORY_TO_DOC_TYPES
 from .util import now_iso
@@ -497,7 +497,7 @@ DEFAULT_SKILLS = [
 先核对整份病例表头（姓名/住院号/床号/孕周/诊断/GPAL）是否一致；再按时间顺序通读跨文书时间线，检查入院、临产、破膜、分娩、手术、转科、返回病房等关键事件是否连贯；最后结合各文书专属技能检查记录完整性、临床逻辑与书写规范。
 
 ## 检查重点
-1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式等）。孕周为动态值：入院表头/首页诊断中的孕周是入院时点，待产/产程/病程记录中的孕周随孕周增长而变化，两者相差≤1周不判矛盾，≥2周或方向相反（如入院 39+3、后续 38+5）才提示。
+1. 跨文书矛盾：同一指标/时间/诊断/床号在不同文书中不一致（GPAL、孕周、破膜时间、宫口开全时间、床号、分娩方式等）。孕周为动态值：入院表头/首页诊断中的孕周是入院时点，待产/产程/病程记录中的孕周随孕周增长而变化，比较前先加上两次记录相隔的天数，换算后相差≤1周不判矛盾，仍相差≥2周或方向相反（如入院 39+3、后续 38+5）才提示。
 2. 记录缺失：应记录而未记录（每班接班评估/病情变化记录、疼痛评分与镇痛后复评、生命体征频次、异常事件处理闭环等）。判断“缺失”前先核对相邻时间行与全部列：处理后下一行已记录复查/效果（如 NST 反应型、胎心恢复、疼痛评分下降）时，不得判为无复查/无闭环；同一行或相邻行已记录吸氧、停滴/调速、改变体位、汇报医师等任一处理措施时即视为已处理，不得因“仅吸氧”“未停滴”判处理措施不完整；确需提示只指出具体哪次异常后缺少处理或评价。
 3. 临床逻辑：时间倒置、数值异常（如脉压差 < 20mmHg）、处置与记录不匹配、转科/手术期间记录断档。注意：临产/破膜早于入院登记属于正常就诊过程，不得判为时间倒置。
 4. 术语规范：错别字（辅料→敷料）、不规范缩写（d/分→滴/分、大夫→医师、“二联”未写药名）、语句残缺。日期脱敏平移开启时不检查“日期写法不统一”。
@@ -506,7 +506,8 @@ DEFAULT_SKILLS = [
 - 表头中已脱敏的占位符（【患者1姓名】等）；
 - 正常排版换行、表格列顺序、页眉页脚、印刷体标题；
 - 不影响含义的空格、标点与常见简写（本科室技能另有要求的除外）；
-- 摘要包未展示的页面不要臆测为缺失，没有原文依据不要编造问题。
+- 摘要包未展示的页面不要臆测为缺失，没有原文依据不要编造问题；
+- 表单上没有印出的栏目不得按缺失报告；没有实施的操作（如未行分娩镇痛）不要求其后续评估。
 
 ## 需要重点检查
 - 同一事件在两份文书上的时间不一致；
@@ -522,23 +523,25 @@ DEFAULT_SKILLS = [
         "name": "电子体温单审核技能",
         "doc_types": ["TW"],
         "body": """## 怎么查
-电子体温单（TW）属于图形曲线表。重点核对表头身份信息（姓名、入院日期、床号、病案号）、明确文字说明与各事件时间点；对于文本层中的坐标刻度、图例、符号及单列数字，不做图形还原。
+电子体温单（TW）已由程序按坐标还原为“每日一行”的表格（体温、脉搏、呼吸、疼痛按时点列出，血压、大便、体重、出入量按日列出）。先核对表头身份信息，再逐日核对数值、频次与事件时间。
 
 ## 检查重点
 - 表头身份信息（入院日期、床号、病案号）与明确文字说明是否准确、与其他文书一致；
 - 入院/转入/分娩/手术/出院/死亡等明确标注的事件时间与实际、医嘱执行时间是否一致；
-- 体温单上的文字字段（入院生命体征、体重与评估、大便记录等）按表格列名正常核对，明确缺失时报告；体重栏写“卧床”属于科室认可的合规写法，不得作为问题报告。
+- 入院当日：体温、脉搏、呼吸、血压、疼痛、大便、体重、身高齐全；手术/分娩当日：有体重和疼痛评分；住院期间大便每日记录（以上漏项由程序核对，不必重复报告）；
+- 体温≥37.5℃后有复测，降温处理后有复测值；疼痛评分≥4 分后有止痛措施与复评；
+- 体重栏写“卧床”属于科室认可的合规写法，不得作为问题报告。
 
 ## 可以忽略
-- 体温曲线为图形，不做图形还原；
-- 曲线区域/坐标轴上的刻度、图例、●/✘/▲ 符号及单列刻度数字（如住院天数刻度）不构成完整逐日记录，不得据此报告频次或缺失类问题；
+- 表格最后一行是导出当日，可能尚未录完，不据此判漏记；
+- 未能还原为每日表格的体温单（只有零散数字和符号）不做数值判断；
 - 页眉页脚、印刷体医院名称、图例及已脱敏的姓名/住院号占位符。
 
 ## 需要重点检查
 - 表头身份信息与日期错误；
 - 明确文字事件时间与危重单/待产记录/医嘱执行时间矛盾；
-- 入院生命体征、体重与评估、大便记录等文字栏位的明确缺失；
-- 仅在有明确文本依据时报告，禁止凭图形缺失推测漏测。""",
+- 同日同时点的体温、脉搏、血压与危重单/生命体征单/待产记录不一致；
+- 发热、疼痛≥4 分后没有复测或复评。""",
     },
     {
         "id": "skill-DC",
@@ -667,8 +670,9 @@ DEFAULT_SKILLS = [
 - 缩宫素/保胎药的名称、剂量、滴速、给药途径、起止时间；
 - 宫缩描述（强度、频率、持续时间）与产程记录/分娩记录“宫缩规律时间”是否一致；
 - 胎心监护、NST 异常处理；
+- “容指”“容指松”“容一指”是规范的宫口描述，不得因未写厘米数报告；常规递增滴速不要求逐次写调节依据；
 - 破膜时间、羊水性状与分娩记录/产程记录是否一致；
-- 血压、脉搏观察；错别字“辅料”“d/分”。
+- 血压、脉搏观察（血压栏全程空白或填“/”由程序核对，不必重复报告）；错别字“辅料”“d/分”。
 
 ## 可以忽略
 - 重复页眉表头、空行；已脱敏标识。
@@ -692,6 +696,7 @@ DEFAULT_SKILLS = [
 - 母婴信息、腕带/标识记录。
 
 ## 可以忽略
+- 本表单没有脐带、胎盘、出生后即刻处理栏，不得报告这些项目缺失；Apgar 10 分钟栏仅在需要时填写，为空不报告；签名是图片，不报告签名问题；
 - 页眉页脚、已脱敏标识；正常印刷体说明。
 
 ## 需要重点检查
@@ -708,11 +713,12 @@ DEFAULT_SKILLS = [
 - 产房分娩安全核查三个阶段（确定临产/准备接产/分娩后2小时）的项目记录是否齐全；
 - 核查表中的异常征象、风险因素、用药/备血/复苏准备与分娩记录、产程记录、护理记录是否一致；
 - 记录时间与临产、接产、产后2小时观察时间是否吻合；
-- 表头身份信息与其他文书一致。
+- 表头身份信息与其他文书一致；
+- 勾选框已还原为文字时（“√”=已勾选，“□”=未勾选），核对勾选内容与诊断、用药、产次、产程和分娩记录是否一致；漏勾、同时勾选是和否、清点物品由程序核对。
 
 ## 可以忽略
-- 核查表印刷体“是/否”选项同时出现属于表单排版，不得据此推断已勾选“是”或“否”，也不得作为跨文书矛盾的证据（确需提示仅列低危并注明需人工核对原图）；表格线；已脱敏标识；
-- 手写勾选、手写签名与日期不在文字层，不判定“未勾选/漏签名/核查未完成”（确需提示仅列低危并注明需人工核对原图）。
+- 文字中没有“√/□”时说明未取得勾选状态，不推断勾选了哪一项，也不报告未勾选；表格线；已脱敏标识；
+- 签名是图片，不在文字层，不报告签名问题。
 
 ## 需要重点检查
 - 核查项目与产程/分娩/产后记录矛盾；
@@ -729,11 +735,12 @@ DEFAULT_SKILLS = [
 ## 检查重点
 - 产程时间轴与分娩记录（宫缩规律、宫口开全、破膜、胎儿娩出）是否一致；
 - 宫口扩张、先露下降、宫缩描述是否连续连贯；
-- 分娩镇痛：镇痛前、后疼痛评分及复评符号（缺失应重点提示）；
+- 实施了分娩镇痛时：镇痛前、后疼痛评分及复评符号（缺失应重点提示）；没有实施镇痛的不要求评分和复评；
 - 破膜时间、方式、羊水性状；异常事件（胸闷/吸氧/NST 反应欠佳）是否有处理与复查闭环；
 - 不规范简称（如“二联”未写明具体药物）、记录格式是否统一；“容指松”“容一指”等是规范的宫口描述，不得因未量化报告。
 
 ## 可以忽略
+- 本表单印有血压、胎位列，但本院通常不在此填写，整列空白不报告（科室如要求填写，请修改本条）；血压下降等异常事件后没有复测值仍应报告；本表单没有体温列；
 - 表头、页眉页脚、已脱敏标识；正常规律记录。
 
 ## 需要重点检查
@@ -783,21 +790,63 @@ DEFAULT_SKILLS = [
 
 
 # 上一版官方发布的内置技能正文哈希：仅当本地正文未被用户修改过（仍等于上一版官方正文）时自动升级到当前 DEFAULT_SKILLS；
-# 每次发布新版内置技能后，需把此处更新为“发布前”的正文哈希，否则旧安装不会自动升级。
-_BUILTIN_SKILL_OFFICIAL_HASHES: dict[str, str] = {
-    "skill-general": "032bc97f0ef7af7dddb0632f765746fe1517a8899a03b96f5aae8a4213b0f4a0",
-    "skill-TW": "99d1fdd4fd7b5a69ef91cdc344d9d3117da3214cd4b1548de972fc05b8256108",
-    "skill-DC": "4f8fcb824f31938b9f0675d0d87f731f72a69bf01488a32ac4b681e411bc6b3e",
-    "skill-TZ": "59793b90160cc3fac7cfb4dcaa6b25a18efc42eb12dde3608f73000def32e7d0",
-    "skill-BZ": "7b6b782889f67d72eaf499cff7ff20bbe9551d823e2c09272caf764505474fc1",
-    "skill-XT": "a1664d4ebd860c968785a34fe54cd206efcbc109d0eb142d1a595b356cf61b7c",
-    "skill-FM": "e11b9280771c702a0d9bfab8c928f2dc2afe563fa8cf4e1d00014a706df98e0d",
-    "skill-CY": "d6107dacdbe0cd027ab08601c4a95583a5a84123257366fa019e8a9c22b2e498",
-    "skill-XSE": "e03bacb885c7a7552aa0b8d3deb11ac2071061f7bcea94f80a86d75ce9c05613",
-    "skill-HC": "2892fe1baef8cd762da1854020c6b5bd152821bd846024e2409b13ec855e7d66",
-    "skill-CC": "8938e77665a4d1a986c67663a51965b21daa98865a12bff1d2abfe128bcebde1",
-    "skill-YZ": "d37cbb3be3e133f49b0b5d172bfacbbb736b274a97611f17719681f8b8c154eb",
-    "skill-HL": "6f70f54f55f85679d95af36e8ac36d0af909c5172c86616558989e41766d8cd1",
+# 每次发布新版内置技能后，需把“发布前”的正文哈希追加到此处（保留更早版本），否则跳过版本升级的旧安装不会自动升级。
+_BUILTIN_SKILL_OFFICIAL_HASHES: dict[str, str | tuple[str, ...]] = {
+    "skill-general": (
+        "47a0c97b1f80d500b0c8bb0b780186bae95e879341f463828daacc1831efbbc4",
+        "24ff70c4de3e14fdb5416096853a54fd0bf8b1cd14ed10e7ca3b3660d402b3dc",
+        "032bc97f0ef7af7dddb0632f765746fe1517a8899a03b96f5aae8a4213b0f4a0",
+        "a833d7dec4e41aeaf730a4540bedeb0f1fdbd49942a638f3a2ebb83d767a3846",
+    ),
+    "skill-TW": (
+        "db92d25ad7a029c68d773b78d0903b1b9c68b1f4309e70dbe996e4e0c1384b52",
+        "aaf07244d7abd3bf14084b51f07940ebeb72a953046b4e0619eebe9e9c223f95",
+        "99d1fdd4fd7b5a69ef91cdc344d9d3117da3214cd4b1548de972fc05b8256108",
+    ),
+    "skill-DC": (
+        "4f8fcb824f31938b9f0675d0d87f731f72a69bf01488a32ac4b681e411bc6b3e",
+        "28e5f2efd0fcd1a2326fb169c9c38a4a2c0deb1894d468fa6ca9096005883e55",
+    ),
+    "skill-TZ": (
+        "c072c8a5d15d705a7f18a52cc8bb72f45cd8ae1261bad4afaa18df66b93e2bb5",
+        "59793b90160cc3fac7cfb4dcaa6b25a18efc42eb12dde3608f73000def32e7d0",
+    ),
+    "skill-BZ": (
+        "3ebc851855bcc512ae4a18581094ce07a60fac27f39967af0434190e674f76b5",
+        "7b6b782889f67d72eaf499cff7ff20bbe9551d823e2c09272caf764505474fc1",
+        "6fee64d869951e9acee4596cf90773fe361b9c083c2a8aef7567b027c4bdc164",
+    ),
+    "skill-XT": (
+        "a1664d4ebd860c968785a34fe54cd206efcbc109d0eb142d1a595b356cf61b7c",
+    ),
+    "skill-FM": (
+        "87aba7d4b0b886230548dad0fa730de5fd1128ba6dcb18778b56718213b15255",
+        "e11b9280771c702a0d9bfab8c928f2dc2afe563fa8cf4e1d00014a706df98e0d",
+        "6249b45edd68ccd0fb36d780c53c9589aec3e9b919ac53f188e422442aa9268d",
+    ),
+    "skill-CY": (
+        "d6107dacdbe0cd027ab08601c4a95583a5a84123257366fa019e8a9c22b2e498",
+        "ff34335a043687f257becf7d2cfe87aec622565a188e3c8e291140e310709f0e",
+    ),
+    "skill-XSE": (
+        "e03bacb885c7a7552aa0b8d3deb11ac2071061f7bcea94f80a86d75ce9c05613",
+    ),
+    "skill-HC": (
+        "970187992ce7110bd04084534466249e2557a2cd8081b515577dc24881559702",
+        "2892fe1baef8cd762da1854020c6b5bd152821bd846024e2409b13ec855e7d66",
+        "d7967689162cdd5322f7131685acdc319d57199b50eada498c0b5bc0ac9799da",
+    ),
+    "skill-CC": (
+        "8938e77665a4d1a986c67663a51965b21daa98865a12bff1d2abfe128bcebde1",
+        "305dbfc505b2809acf3a3c96d65300357afefbffd8cd1122a40f162469454522",
+    ),
+    "skill-YZ": (
+        "cb6c45810896d715bd275ceb314b48291f7d24155d84563363057a046e5ecaee",
+        "d37cbb3be3e133f49b0b5d172bfacbbb736b274a97611f17719681f8b8c154eb",
+    ),
+    "skill-HL": (
+        "6f70f54f55f85679d95af36e8ac36d0af909c5172c86616558989e41766d8cd1",
+    ),
 }
 
 
@@ -811,9 +860,10 @@ def _write_skill_files(paths: V8Paths, collection: MarkdownCollection) -> int:
             continue
         cur_hash = hashlib.sha256(existing["body"].encode("utf-8")).hexdigest()
         new_hash = hashlib.sha256(item["body"].encode("utf-8")).hexdigest()
-        official_hash = _BUILTIN_SKILL_OFFICIAL_HASHES.get(item["id"])
+        known = _BUILTIN_SKILL_OFFICIAL_HASHES.get(item["id"]) or ()
+        official_hashes = (known,) if isinstance(known, str) else known
         # 未经用户改动的旧官方正文自动升级并归档旧版本；用户自行修改过的正文保持原样
-        if cur_hash != new_hash and official_hash and cur_hash == official_hash:
+        if cur_hash != new_hash and cur_hash in official_hashes:
             collection.save(
                 item["id"],
                 meta={"name": item["name"], "doc_types": item["doc_types"], "enabled": bool(existing.get("enabled", True))},
@@ -1011,6 +1061,43 @@ def _migrate_knowledge_presets_v3(paths: V8Paths, collection: MarkdownCollection
     return updated
 
 
+# 系统补充条款按本院表单实际栏目修订：旧文要求了表单没有的栏目，造成每份文书都误报缺失
+_V4_LEGACY_PRESET_TEXTS: dict[str, str] = {
+    "QS-96": "使用缩宫素/催产素引产或催产时，应记录引产/催产指征、缩宫素剂量与滴速（滴/分）、每次调节时间及调节依据；每次调节后应记录宫缩（间隔、持续时间）与胎心率",
+    "QS-100": "待产记录应逐次记录宫缩（间隔、持续时间）、宫口扩张、胎先露下降、胎心率、血压及疼痛评分，并记录每次检查的时间（手写检查者签名不在文字层，不直接判缺失）",
+    "QS-102": "出生记录应完整记录出生时间、性别、出生体重、身长、Apgar评分（1分钟/5分钟）、羊水情况、脐带与胎盘情况、出生后即刻处理及母婴皮肤接触/早开奶情况；出生时间、性别、体重应与分娩记录一致",
+    "QS-103": "分娩安全核查记录应在确定临产、准备接产、分娩后2小时等各阶段逐项完成核查（手写勾选与签名不在文字层，不直接判缺失）；各阶段关键信息（孕周、胎先露、胎心、宫缩、分娩方式）应与其他文书一致",
+}
+
+
+def _migrate_knowledge_presets_v4(paths: V8Paths, collection: MarkdownCollection) -> int:
+    """一次性把未经科室修改的 QS-96/100/102/103 升级为与表单一致的正文；改过的保留原样。"""
+    marker = paths.config_dir / "knowledge_presets_v4.migrated"
+    if marker.exists():
+        return 0
+    updated = 0
+    for item in _preset_standards():
+        sid = str(item.get("id") or "").strip()
+        entry = collection.get(sid) if sid in _V4_LEGACY_PRESET_TEXTS else None
+        if entry is None:
+            continue
+        old_bodies = {_preset_body({**item, "text": _V4_LEGACY_PRESET_TEXTS[sid]}).strip()}
+        if sid in _V3_LEGACY_PRESET_TEXTS:
+            old_bodies.add(_preset_body({**item, "text": _V3_LEGACY_PRESET_TEXTS[sid]}).strip())
+        if str(entry.get("body") or "").strip() not in old_bodies:
+            continue
+        text = str(item.get("text") or "").strip()
+        title = f"{str(item.get('category') or '其他').strip()}：{text[:22]}{'…' if len(text) > 22 else ''}"
+        collection.save(sid, meta={"title": title}, body=_preset_body(item).strip(), note="内置规范 v4 与表单栏目对齐")
+        updated += 1
+    try:
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.write_text("v4\n", encoding="utf-8")
+    except OSError:
+        pass
+    return updated
+
+
 # ------------------------------------------------------------------ SQLite 存储
 
 class AuditInputChangedError(ValueError):
@@ -1080,6 +1167,7 @@ class V8Store:
         self.conn.row_factory = sqlite3.Row
         self._init_schema()
         self._migrate_legacy_audit_stamps()
+        self._migrate_finding_date_text()
         self.skills = MarkdownCollection(paths.skills_dir, paths.versions_dir / "skills", "skill")
         self.knowledge = MarkdownCollection(paths.knowledge_dir, paths.versions_dir / "knowledge", "knowledge")
         _write_skill_files(paths, self.skills)
@@ -1087,6 +1175,7 @@ class V8Store:
         _migrate_knowledge_presets(paths, self.knowledge)
         _seed_missing_knowledge_presets(self.knowledge)
         _migrate_knowledge_presets_v3(paths, self.knowledge)
+        _migrate_knowledge_presets_v4(paths, self.knowledge)
 
     def _init_schema(self) -> None:
         with self._lock:
@@ -1247,6 +1336,10 @@ class V8Store:
             doc_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(document)").fetchall()}
             if "file_hash" not in doc_cols:
                 self.conn.execute("ALTER TABLE document ADD COLUMN file_hash TEXT DEFAULT ''")
+            # 文书被更正后的新版替换：旧版保留原件备查，不再参与审核、统计和导出
+            if "superseded_by" not in doc_cols:
+                self.conn.execute("ALTER TABLE document ADD COLUMN superseded_by INTEGER")
+                self.conn.execute("ALTER TABLE document ADD COLUMN superseded_at TEXT")
             fb_cols = {row["name"] for row in self.conn.execute("PRAGMA table_info(feedback)").fetchall()}
             if "case_code" not in fb_cols:
                 self.conn.execute("ALTER TABLE feedback ADD COLUMN case_code TEXT")
@@ -1259,6 +1352,12 @@ class V8Store:
             if "candidate_finding_id" not in find_cols:
                 self.conn.execute("ALTER TABLE finding ADD COLUMN candidate_finding_id INTEGER")
             # 兼容旧库：记录护士长手动指定的整改责任人（nurse.id），切页或再次预览时沿用
+            # similar_finding_id：程序判断“疑似上次已处理过的同一问题”，只作提示，由人决定是否沿用
+            # variants_json：护士长沿用结论时记下的其他写法，下次逐字相同即自动归到该结论
+            if "similar_finding_id" not in find_cols:
+                self.conn.execute("ALTER TABLE finding ADD COLUMN similar_finding_id INTEGER")
+            if "variants_json" not in find_cols:
+                self.conn.execute("ALTER TABLE finding ADD COLUMN variants_json TEXT DEFAULT '[]'")
             if "assigned_nurse_id" not in find_cols:
                 self.conn.execute("ALTER TABLE finding ADD COLUMN assigned_nurse_id INTEGER")
             self.conn.commit()
@@ -1410,13 +1509,40 @@ class V8Store:
             self.conn.commit()
             return migrated
 
+    def _migrate_finding_date_text(self) -> int:
+        """一次性修复历史问题文字：把“D24”换回真实日期，并给粘连的日期时间补空格。"""
+        with self._lock:
+            version = int((self.conn.execute("PRAGMA user_version").fetchone() or [0])[0] or 0)
+            if version >= 2:
+                return 0
+            fixed = 0
+            for case in self._rows("SELECT id, admission_date FROM case_group"):
+                session = Deidentifier().create_session(admission_date=case.get("admission_date"))
+                # 有入院日期时，旧审核的 D0 就是入院日；没有则无法可靠换算，只补空格
+                session._date_delta_counts = dict.fromkeys(range(0, 200), 1) if session.base_date else {}
+                for row in self._rows("SELECT id, title, reason, suggestion, evidence FROM finding WHERE case_id = ?", (case["id"],)):
+                    changes: dict[str, str] = {}
+                    for key in ("title", "reason", "suggestion", "evidence"):
+                        before = str(row.get(key) or "")
+                        after = before if key == "evidence" else session.restore_prose(before)
+                        after = GLUED_DATETIME_RE.sub(r"\1 ", after)
+                        if after != before:
+                            changes[key] = after
+                    if changes:
+                        sets = ", ".join(f"{k} = ?" for k in changes)
+                        self.conn.execute(f"UPDATE finding SET {sets} WHERE id = ?", (*changes.values(), row["id"]))
+                        fixed += 1
+            self.conn.execute("PRAGMA user_version = 2")
+            self.conn.commit()
+            return fixed
+
     def audit_content_stamp(self, case_id: int) -> str:
         """当前病例与全部文书（含页文本）的内容指纹，用于防止审核期间移动/删除文书后写回旧结果。"""
         with self._lock:
             case = self._one("SELECT * FROM case_group WHERE id = ?", (case_id,))
             if case is None:
                 raise KeyError("病例不存在")
-            docs = self._rows("SELECT * FROM document WHERE case_id = ? ORDER BY id", (case_id,))
+            docs = self._rows("SELECT * FROM document WHERE case_id = ? AND superseded_by IS NULL ORDER BY id", (case_id,))
             base = self._legacy_audit_input_stamp(case, docs)
             notes = [(int(d["id"]), str(d.get("doc_type") or ""), str(d.get("parse_note") or "")) for d in docs]
             page_digests = []
@@ -1473,7 +1599,8 @@ class V8Store:
         now = now_iso()
         day = now[:10].replace("-", "")
         with self._lock:
-            n = (self._one("SELECT COUNT(*) AS n FROM case_group") or {"n": 0})["n"] + 1
+            # 用自增序列而不是当前行数：删除最近的病例后，编号不能再发给另一位患者（反馈归档仍引用旧编号）
+            n = (self._one("SELECT seq AS n FROM sqlite_sequence WHERE name = 'case_group'") or {"n": 0})["n"] + 1
             code = str(data.get("case_code") or f"P{day}-{n:04d}")
             while self._one("SELECT id FROM case_group WHERE case_code = ?", (code,)):
                 n += 1
@@ -1516,7 +1643,9 @@ class V8Store:
             )
             self.conn.execute(f"UPDATE case_group SET {sets} WHERE id = ?", (*values.values(), now_iso(), case_id))
 
-    def case_mask_session(self, case: dict[str, Any] | None, *, enabled: bool, shift_dates: bool) -> MaskSession:
+    def case_mask_session(
+        self, case: dict[str, Any] | None, *, enabled: bool, shift_dates: bool, fallback_base_date: str | None = None,
+    ) -> MaskSession:
         """重审和反馈共用身份来源。原始坐标行与 Markdown 可能各自缺少某些栏位。"""
         masker = Deidentifier(enabled=enabled, shift_dates=shift_dates)
         if not enabled:
@@ -1549,7 +1678,7 @@ class V8Store:
                         add(field, value)
         return masker.create_session(
             identities=identities, staff_names=[n["name"] for n in self.list_nurses()],
-            admission_date=(case or {}).get("admission_date"),
+            admission_date=(case or {}).get("admission_date") or fallback_base_date,
         )
 
     def delete_case(self, case_id: int) -> None:
@@ -1619,7 +1748,70 @@ class V8Store:
         return doc_id
 
     def list_documents(self, case_id: int) -> list[dict[str, Any]]:
-        return self._rows("SELECT id, case_id, title, doc_type, original_name, page_count, parse_note, created_at FROM document WHERE case_id = ? ORDER BY id", (case_id,))
+        return self._rows("SELECT id, case_id, title, doc_type, original_name, page_count, parse_note, created_at FROM document WHERE case_id = ? AND superseded_by IS NULL ORDER BY id", (case_id,))
+
+    def list_superseded_documents(self, case_id: int) -> list[dict[str, Any]]:
+        return self._rows(
+            "SELECT id, case_id, title, doc_type, original_name, page_count, created_at, superseded_by, superseded_at "
+            "FROM document WHERE case_id = ? AND superseded_by IS NOT NULL ORDER BY superseded_at DESC, id DESC", (case_id,),
+        )
+
+    def supersede_document(self, new_id: int, old_id: int) -> dict[str, Any]:
+        """用更正后重新导出的新版文书替换旧版。
+
+        旧版原件保留备查；已确认/已忽略的人工结论转到新版文书，供重审时对照是否已整改；
+        旧版的待确认问题是机器对旧内容的判断，直接清理，由新版重新审核得出。
+        """
+        with self._lock:
+            new, old = self.get_document(new_id), self.get_document(old_id)
+            if new is None or old is None:
+                raise KeyError("文书不存在")
+            if int(new["id"]) == int(old["id"]):
+                raise ValueError("不能用文书替换它自己")
+            if int(new["case_id"]) != int(old["case_id"]):
+                raise ValueError("只能替换同一病例内的文书")
+            if new.get("superseded_by") or old.get("superseded_by"):
+                raise ValueError("所选文书已经是旧版，请刷新页面后重试")
+            case_id, now = int(new["case_id"]), now_iso()
+            kept = removed = 0
+            with self.conn:
+                for row in self._rows("SELECT * FROM finding WHERE case_id = ?", (case_id,)):
+                    try:
+                        related = [dict(d) for d in json.loads(row.get("related_docs_json") or "[]") if isinstance(d, dict)]
+                    except (TypeError, ValueError):
+                        related = []
+                    direct = row["document_id"] is not None and int(row["document_id"]) == int(old_id)
+                    linked = any(str(d.get("document_id")) == str(old_id) for d in related)
+                    if not direct and not linked:
+                        continue
+                    if str(row.get("status") or "pending") == "pending":
+                        self.conn.execute("DELETE FROM finding WHERE id = ?", (row["id"],))
+                        removed += 1
+                        continue
+                    for d in related:
+                        if str(d.get("document_id")) == str(old_id):
+                            d["document_id"], d["title"] = int(new_id), new["title"]
+                    page = row.get("page_index")
+                    variants = self._variants(row)
+                    for v in variants:
+                        if str(v.get("document_id")) == str(old_id):
+                            v["document_id"] = int(new_id)
+                    self.conn.execute("UPDATE finding SET variants_json = ? WHERE id = ?", (json.dumps(variants, ensure_ascii=False), row["id"]))
+                    if direct and page:
+                        page = min(int(page), max(1, int(new.get("page_count") or 1)))
+                    self.conn.execute(
+                        "UPDATE finding SET document_id = ?, document_title = ?, page_index = ?, related_docs_json = ? WHERE id = ?",
+                        (
+                            int(new_id) if direct else row["document_id"], new["title"] if direct else row["document_title"],
+                            page, json.dumps(related, ensure_ascii=False), row["id"],
+                        ),
+                    )
+                    kept += 1
+                # 旧版若曾替换过更早的版本，一并归到最新版名下
+                self.conn.execute("UPDATE document SET superseded_by = ? WHERE superseded_by = ?", (int(new_id), int(old_id)))
+                self.conn.execute("UPDATE document SET superseded_by = ?, superseded_at = ? WHERE id = ?", (int(new_id), now, int(old_id)))
+                self.conn.execute("UPDATE case_group SET updated_at = ? WHERE id = ?", (now, case_id))
+            return {"document": self.get_document(new_id), "kept_findings": kept, "removed_findings": removed}
 
     def get_document(self, document_id: int) -> dict[str, Any] | None:
         return self._one("SELECT * FROM document WHERE id = ?", (document_id,))
@@ -1783,6 +1975,9 @@ class V8Store:
 
     def delete_document(self, document_id: int) -> None:
         with self._lock:
+            # 删除当前版本时，其名下的历史旧版随之删除，不留下无法从界面访问的文书
+            for older in self._rows("SELECT id FROM document WHERE superseded_by = ?", (document_id,)):
+                self.delete_document(int(older["id"]))
             doc = self.conn.execute("SELECT id, case_id, stored_path, title FROM document WHERE id = ?", (document_id,)).fetchone()
             self.conn.execute("DELETE FROM document_page WHERE document_id = ?", (document_id,))
             self.conn.execute("DELETE FROM document WHERE id = ?", (document_id,))
@@ -1790,7 +1985,7 @@ class V8Store:
                 case_id = int(doc["case_id"])
                 # 仅删除“本问题直接归属该文书”或“跨文书结论依赖该文书”的问题，避免误删无关跨文书结论
                 rows = self.conn.execute("SELECT id, document_id, document_title, related_docs_json, status FROM finding WHERE case_id = ?", (case_id,)).fetchall()
-                remaining_docs = self.conn.execute("SELECT id, title FROM document WHERE case_id = ?", (case_id,)).fetchall()
+                remaining_docs = self.conn.execute("SELECT id, title FROM document WHERE case_id = ? AND superseded_by IS NULL", (case_id,)).fetchall()
                 remaining_titles = {_norm_finding_text(row["title"]) for row in remaining_docs}
                 deleted_title = _norm_finding_text(doc["title"])
                 for row in rows:
@@ -1841,8 +2036,15 @@ class V8Store:
             (document_id,),
         )
 
-    def update_document_pages_and_note(self, document_id: int, pages: list[tuple[int, str]], parse_note: str) -> None:
+    def update_document_pages_and_note(
+        self, document_id: int, pages: list[tuple[int, str]], parse_note: str, *, blocks: dict[int, list[dict[str, Any]]] | None = None,
+    ) -> None:
         with self._lock:
+            for page_index, items in (blocks or {}).items():
+                self.conn.execute(
+                    "UPDATE document_page SET blocks_json = ? WHERE document_id = ? AND page_index = ?",
+                    (json.dumps(items, ensure_ascii=False), document_id, int(page_index)),
+                )
             for page_index, text in pages:
                 self.conn.execute(
                     "UPDATE document_page SET text = ? WHERE document_id = ? AND page_index = ?",
@@ -2077,6 +2279,7 @@ class V8Store:
                 if current_stamp != expected_content_stamp:
                     raise AuditInputChangedError("审核期间病例或文书已发生变化（移入、移出、删除或修改文书），本次审核结果未写回，请重新审核")
             existing = self._rows("SELECT * FROM finding WHERE case_id = ? ORDER BY id", (case_id,))
+            variants = {int(r["id"]): self._variants(r) for r in existing}
             if callable(retract_predicate):
                 kept_rows: list[dict[str, Any]] = []
                 for row in existing:
@@ -2111,7 +2314,9 @@ class V8Store:
                 for row in candidates:
                     if int(row["id"]) in used:
                         continue
-                    if self._findings_identical(row, f):
+                    if self._findings_identical(row, f) or any(
+                        self._findings_identical({**row, **v}, f) for v in variants.get(int(row["id"]), [])
+                    ):
                         used.add(int(row["id"]))
                         assigned[idx] = row
                         break
@@ -2132,6 +2337,16 @@ class V8Store:
                 if self._claim_conflicts(row, f):
                     continue
                 candidate_links[idx] = claim
+            # 第三轮：程序按“同文书 + 位置/数值不冲突 + 标题原因相近”提示疑似已处理过的问题，同样只作提示
+            similar_links: dict[int, int] = {}
+            human_rows = [r for r in candidates if str(r.get("status") or "pending") in human_statuses and int(r["id"]) not in used]
+            for idx, f in enumerate(findings):
+                if idx in assigned:
+                    continue
+                scored = [(self._similarity(r, f), int(r["id"])) for r in human_rows]
+                best = max(scored, default=(0.0, 0))
+                if best[0] > 0:
+                    similar_links[idx] = best[1]
             for idx, f in enumerate(findings):
                 severity = f.get("severity") or "低"
                 category = f.get("category") or "其他"
@@ -2146,6 +2361,7 @@ class V8Store:
                 verified = 1 if f.get("evidence_verified") else 0
                 related_json = json.dumps(f.get("related_docs") or [], ensure_ascii=False)
                 candidate_id = candidate_links.get(idx)
+                similar_id = similar_links.get(idx)
                 best_row = assigned.get(idx)
                 if best_row is not None:
                     if best_row.get("status") == "dismissed":
@@ -2153,6 +2369,10 @@ class V8Store:
                         suppressed += 1
                         continue
                     matched += 1
+                    if not self._findings_identical(best_row, f):
+                        # 命中的是护士长沿用过的另一种写法：保留原结论的正文，只记录本次仍然存在
+                        self.conn.execute("UPDATE finding SET run_id = ? WHERE id = ?", (run_id, int(best_row["id"])))
+                        continue
                     self.conn.execute(
                         "UPDATE finding SET run_id = ?, severity = ?, category = ?, title = ?, document_id = ?, document_title = ?, page_index = ?, evidence = ?, reason = ?, suggestion = ?, rule_ref = ?, evidence_verified = ?, related_docs_json = ?, candidate_finding_id = NULL WHERE id = ?",
                         (run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, int(best_row["id"])),
@@ -2160,8 +2380,8 @@ class V8Store:
                 else:
                     added += 1
                     self.conn.execute(
-                        "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, candidate_finding_id, status, created_at, status_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                        (case_id, run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, candidate_id, "pending", now, now),
+                        "INSERT INTO finding (case_id, run_id, severity, category, title, document_id, document_title, page_index, evidence, reason, suggestion, rule_ref, evidence_verified, related_docs_json, candidate_finding_id, similar_finding_id, status, created_at, status_updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                        (case_id, run_id, severity, category, title, doc_id, doc_title, page, evidence, reason, suggestion, rule_ref, verified, related_json, candidate_id, similar_id, "pending", now, now),
                     )
             # 对账清理：本次未再命中的机器 pending 旧问题（人工 accepted/dismissed 永远保留）
             for row in existing:
@@ -2189,6 +2409,97 @@ class V8Store:
             "total": total,
             "purged_retracted": purged_retracted,
         }
+
+    @staticmethod
+    def _variants(row: dict[str, Any]) -> list[dict[str, Any]]:
+        try:
+            data = json.loads(row.get("variants_json") or "[]")
+        except (TypeError, ValueError):
+            return []
+        return [v for v in data if isinstance(v, dict)] if isinstance(data, list) else []
+
+    _TITLE_METRICS = (
+        "血压", "血糖", "胎心", "体温", "脉搏", "心率", "呼吸", "疼痛", "宫缩", "胎动", "尿量", "出血", "大便", "体重", "血氧",
+        "宫口", "先露", "胎膜", "签名", "床号", "孕周", "诊断",
+    )
+
+    @classmethod
+    def _similarity(cls, existing: dict[str, Any], incoming: dict[str, Any]) -> float:
+        """两条问题有多像“换了说法的同一问题”；0 表示不提示。
+
+        只用于给护士长排出待比对的配对，绝不据此改变状态。文书不同、引用的时间/日期完全不同，
+        或标题与原因都不相近时返回 0。
+        """
+        if cls._finding_doc_ids(existing) != cls._finding_doc_ids(incoming):
+            return 0.0
+
+        def grams(value: Any) -> set[str]:
+            text = re.sub(r"[\d\W_]+", "", finding_text_key(value))
+            return {text[i:i + 2] for i in range(len(text) - 1)} or ({text} if text else set())
+
+        def dice(a: Any, b: Any) -> float:
+            x, y = grams(a), grams(b)
+            return 2 * len(x & y) / (len(x) + len(y)) if x and y else 0.0
+
+        # 两个标题各自点名了不同的观察项目（血压单位 / 血糖单位）时不是同一问题
+        metrics = [{m for m in cls._TITLE_METRICS if m in str(f.get("title") or "")} for f in (existing, incoming)]
+        if metrics[0] and metrics[1] and not metrics[0] & metrics[1]:
+            return 0.0
+        title = dice(existing.get("title"), incoming.get("title"))
+        reason = dice(existing.get("reason"), incoming.get("reason"))
+        old_ev, new_ev = (_strip_match_evidence_prefix(f.get("evidence")) for f in (existing, incoming))
+        old_times, old_dates = cls._event_anchors(old_ev)
+        new_times, new_dates = cls._event_anchors(new_ev)
+        same_row = bool(old_times & new_times) and (not old_dates or not new_dates or bool(old_dates & new_dates))
+        same_quote = bool(finding_text_key(old_ev)) and finding_text_key(old_ev) == finding_text_key(new_ev)
+        anchored = same_row or same_quote
+        conflict = bool(old_times and new_times and not old_times & new_times) or bool(old_dates and new_dates and not old_dates & new_dates)
+        if anchored and (title >= 0.35 or (title >= 0.2 and reason >= 0.35)):
+            return 1.0 + title + reason
+        # 整列未填、全程用词等问题每次引用的行可能不同：标题必须高度相近
+        if title >= (0.7 if conflict else 0.5):
+            return title + reason / 2
+        return 0.0
+
+    @staticmethod
+    def _finding_doc_ids(finding: dict[str, Any]) -> tuple[str, ...]:
+        if finding.get("document_id") not in (None, ""):
+            return (str(finding["document_id"]),)
+        related = finding.get("related_docs")
+        if related is None:
+            try:
+                related = json.loads(finding.get("related_docs_json") or "[]")
+            except (TypeError, ValueError):
+                related = []
+        ids = sorted({str(d["document_id"]) for d in related or [] if isinstance(d, dict) and d.get("document_id") is not None})
+        return ("cross", *ids)
+
+    def adopt_prior_decisions(self, case_id: int, finding_ids: list[int]) -> dict[str, Any]:
+        """护士长确认“这就是上次处理过的那条”：合并到原结论，并记住这次的写法，下次逐字相同时自动归入。"""
+        adopted: list[dict[str, Any]] = []
+        with self._lock, self.conn:
+            for raw in dict.fromkeys(finding_ids):
+                row = self._one("SELECT * FROM finding WHERE id = ? AND case_id = ?", (int(raw), int(case_id)))
+                if row is None or str(row.get("status") or "pending") != "pending":
+                    raise ValueError("所选问题已变化，请刷新页面后重试")
+                prior = None
+                for key in ("similar_finding_id", "candidate_finding_id"):
+                    if row.get(key):
+                        prior = self._one("SELECT * FROM finding WHERE id = ? AND case_id = ?", (int(row[key]), int(case_id)))
+                    if prior is not None and str(prior.get("status") or "") in ("accepted", "dismissed"):
+                        break
+                    prior = None
+                if prior is None:
+                    raise ValueError("该问题没有可沿用的历史结论，请直接确认或忽略")
+                variant = {k: row.get(k) for k in ("category", "title", "page_index", "evidence", "reason", "document_id", "related_docs_json")}
+                variants = [*self._variants(prior), variant][-20:]
+                self.conn.execute(
+                    "UPDATE finding SET variants_json = ?, run_id = ? WHERE id = ?",
+                    (json.dumps(variants, ensure_ascii=False), row.get("run_id"), int(prior["id"])),
+                )
+                self.conn.execute("DELETE FROM finding WHERE id = ?", (int(row["id"]),))
+                adopted.append({"finding_id": int(row["id"]), "prior_id": int(prior["id"]), "status": prior["status"]})
+        return {"adopted": adopted, "findings": self.list_findings(case_id)}
 
     # 保留旧问题时 run_id 可能早于最近一次审核。按原批次关联，不以当前启用版本补全历史缺口。
     _FINDING_SQL = """
@@ -2233,6 +2544,7 @@ class V8Store:
         except (ValueError, TypeError):
             related = []
         row["related_docs"] = related if isinstance(related, list) else []
+        row.pop("variants_json", None)
         row["rule_versions"] = V8Store._resolve_rule_versions(row.get("rule_ref") or "", row.pop("rule_versions_json", None))
         assigned = row.get("assigned_nurse_id")
         row["assigned_nurse_id"] = int(assigned) if assigned is not None else None

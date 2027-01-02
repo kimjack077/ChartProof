@@ -35,6 +35,8 @@ import pypdfium2 as pdfium
 from PIL import Image
 from pypdfium2 import raw as pdfium_raw
 
+from .tempsheet import extract_temperature_sheet
+
 # ---- 文字层有效性阈值（均为临时值，待真实 HIS 样本到位后校准）----
 MIN_OK_CHARS = 30  # 判定“文字层有效、直接提取”所需的最少非空白字符数
 MAX_NONE_CHARS = 10  # 非空白字符少于该值视为“无文字层”
@@ -50,6 +52,10 @@ SPACE_OVERLAP_RATIO = 0.25  # 空白占位与可见字符重叠超过其宽度�
 MIN_VERIFY_CHARS = 4  # 比对文字层时忽略过短的行
 DEFAULT_DPI = 200
 JPEG_QUALITY = 90
+
+CHECKED_MARK = "√"
+UNCHECKED_MARK = "□"
+_MIN_CHECKBOXES = 8  # 一页内至少这么多方框才按勾选表单处理，避免把普通小方格当成选项框
 
 _CID_TOKEN = re.compile(r"\(cid:\d+\)")  # pdfminer 对无法映射的字形输出的占位串
 
@@ -358,12 +364,79 @@ def extract_text(path: str | Path, info: PdfInfo | None = None) -> list[list[Tex
                 continue
             page = pdf.pages[index - 1]
             try:
-                result[index - 1] = lines_from_chars(page.chars, _display_box(page))
+                result[index - 1] = lines_from_chars(page_chars(page), _display_box(page))
             except Exception:
                 continue
             finally:
                 page.close()
     return result
+
+
+def page_chars(page: Any) -> list[dict[str, Any]]:
+    """返回页面字符；对核查表类勾选表单，把方框还原成紧贴选项前的“√/□”字符。
+
+    HIS 有两种导出：勾是文字“√”（字号大、会叠到相邻字上），或勾是一张小图片（文字层完全看不到）。
+    方框本身都是矢量矩形，因此以方框为准判断框内有没有勾，未勾选的也写成“□”，
+    这样“漏勾”与“勾选在否”都能从文本中分辨。
+    """
+    chars = list(page.chars)
+    boxes: list[tuple[float, float, float, float]] = []
+    for rect in page.rects:
+        x0, top, x1, bottom = (float(rect[k]) for k in ("x0", "top", "x1", "bottom"))
+        w, h = x1 - x0, bottom - top
+        if not (7 <= w <= 16 and abs(w - h) <= 2.5 and x0 >= 0 and top >= 0 and x1 <= page.width and bottom <= page.height):
+            continue
+        if any(abs(x0 - b[0]) < 2 and abs(top - b[1]) < 2 for b in boxes):
+            continue
+        boxes.append((x0, top, x1, bottom))
+    if len(boxes) < _MIN_CHECKBOXES:
+        return chars
+
+    def owner(cx: float, cy: float) -> int | None:
+        hits = [
+            (abs(cx - (b[0] + b[2]) / 2) + abs(cy - (b[1] + b[3]) / 2), i)
+            for i, b in enumerate(boxes)
+            if b[0] - 3 <= cx <= b[2] + 3 and b[1] - 4 <= cy <= b[3] + 4
+        ]
+        return min(hits)[1] if hits else None
+
+    checked: set[int] = set()
+    out: list[dict[str, Any]] = []
+    for c in chars:
+        if str(c.get("text") or "") in ("√", "✓", "✔", "☑"):
+            idx = owner((float(c["x0"]) + float(c["x1"])) / 2, (float(c["top"]) + float(c["bottom"])) / 2)
+            if idx is not None:
+                checked.add(idx)
+                continue
+        out.append(c)
+    for im in page.images:
+        w, h = float(im["x1"]) - float(im["x0"]), float(im["bottom"]) - float(im["top"])
+        if 4 <= w <= 14 and 4 <= h <= 14:
+            idx = owner((float(im["x0"]) + float(im["x1"])) / 2, (float(im["top"]) + float(im["bottom"])) / 2)
+            if idx is not None:
+                checked.add(idx)
+    if not checked:
+        # 框内一个勾都认不出来时，无法区分“全部漏勾”与“勾用了未知画法”，保持原文，不臆造空框
+        return chars
+    solid = [c for c in out if str(c.get("text") or "").strip()]
+    for i, (x0, top, x1, bottom) in enumerate(boxes):
+        cy = (top + bottom) / 2
+        # 与右侧选项文字对齐到同一行，避免方框略高/略低时被拆成单独一行
+        right = [
+            c for c in solid
+            if x0 + 2 <= (float(c["x0"]) + float(c["x1"])) / 2 <= x1 + 30
+            and abs((float(c["top"]) + float(c["bottom"])) / 2 - cy) <= 7
+        ]
+        if right:
+            first = min(right, key=lambda c: float(c["x0"]))
+            top, bottom = float(first["top"]), float(first["bottom"])
+            x1 = min(x1, float(first["x0"]) - 0.1)
+            x0 = min(x0, x1 - 6.0)
+        out.append({
+            "text": CHECKED_MARK if i in checked else UNCHECKED_MARK,
+            "x0": x0, "x1": x1, "top": top, "bottom": bottom, "size": bottom - top, "matrix": None,
+        })
+    return out
 
 
 @dataclass
@@ -608,6 +681,21 @@ def _format_form_row(parts: Sequence[str]) -> str:
     return "  ".join(out)
 
 
+def join_wrapped_date(value: Any) -> str:
+    """还原被窄日期列折行的日期：“2026.1 2.23” → “2026.12.23”。
+
+    只处理去掉空白后恰好是一个合法完整日期的单元格；“2026-12-20 13:04”等日期时间不受影响。
+    """
+    text = str(value if value is not None else "").strip()
+    if not re.search(r"\s", text):
+        return text
+    compact = re.sub(r"\s+", "", text)
+    m = re.fullmatch(r"(20\d{2})[.\-/](\d{1,2})[.\-/](\d{1,2})", compact)
+    if m and 1 <= int(m.group(2)) <= 12 and 1 <= int(m.group(3)) <= 31:
+        return compact
+    return text
+
+
 def table_rows_to_markdown(rows: Sequence[Sequence[Any]]) -> str:
     """把 pdfplumber 的表格行列表转成 GFM Markdown 表格。
 
@@ -702,6 +790,8 @@ def table_rows_to_markdown(rows: Sequence[Sequence[Any]]) -> str:
     prev: list[str] | None = None
     for r in raw_rows[header_end + 1:]:
         row = [str(r[j] if j < len(r) and r[j] is not None else "").strip() for j in range(width)]
+        for j in dt_idx:
+            row[j] = join_wrapped_date(row[j])
         if not any(row):
             continue
         nonempty = [j for j, v in enumerate(row) if v]
@@ -816,12 +906,29 @@ def _table_rows_from_chars(table: Any, page_chars: Sequence[dict[str, Any]]) -> 
     return rows
 
 
-def pages_to_markdown(path: str | Path, lines_by_page: Sequence[Sequence[TextLine]]) -> tuple[list[str], int]:
+_GLUED_GRAVIDA_RE = re.compile(r"(G\s?\d{1,2}\s?P\s?\d{1,2}\s?A\s?\d{1,2}\s?L\s?\d)(?=\d{1,2}[.、．][\u4e00-\u9fff])")
+
+
+def split_glued_gravida(text: str) -> str:
+    """“G2P0A1L03.妊娠合并糖尿病”是“L0”与诊断序号“3.”粘连，补出空格，避免被读成 L03。"""
+    return _GLUED_GRAVIDA_RE.sub(r"\1 ", text)
+
+
+def pages_to_markdown(
+    path: str | Path, lines_by_page: Sequence[Sequence[TextLine]], *, admission: Any = None,
+) -> tuple[list[str], int]:
     """把每页文字行转为 Markdown：识别出的表格输出为 GFM 管道表格，表格外文字保持原顺序。
 
     返回 (每页 Markdown 文本列表, 识别到的表格总数)。没有识别到表格的页面保持逐行纯文本。
     """
     path = Path(path)
+    out, total_tables = _pages_to_markdown(path, lines_by_page, admission=admission)
+    return [split_glued_gravida(text) for text in out], total_tables
+
+
+def _pages_to_markdown(
+    path: Path, lines_by_page: Sequence[Sequence[TextLine]], *, admission: Any = None,
+) -> tuple[list[str], int]:
     out = ["\n".join(line.text for line in lines) for lines in lines_by_page]
     total_tables = 0
     if not any(lines_by_page):
@@ -834,6 +941,16 @@ def pages_to_markdown(path: str | Path, lines_by_page: Sequence[Sequence[TextLin
                 continue
             page = pdf.pages[page_index - 1]
             try:
+                sheet = None
+                try:
+                    sheet = extract_temperature_sheet(page, admission=admission)
+                except Exception:  # 版面与预期不符时保留原文本，不影响导入
+                    sheet = None
+                if sheet is not None:
+                    out[page_index - 1] = sheet.to_markdown()
+                    total_tables += 1
+                    continue
+                chars = page_chars(page)
                 bx0, by0, bx1, by1 = _display_box(page)
                 bw, bh = max(bx1 - bx0, 1e-6), max(by1 - by0, 1e-6)
                 tables: list[tuple[tuple[float, float, float, float], str]] = []
@@ -846,7 +963,7 @@ def pages_to_markdown(path: str | Path, lines_by_page: Sequence[Sequence[TextLin
                         tbox = tuple(float(v) for v in table.bbox)
                         md = ""
                         try:
-                            md = table_rows_to_markdown(_table_rows_from_chars(table, page.chars))
+                            md = table_rows_to_markdown(_table_rows_from_chars(table, chars))
                         except Exception:
                             md = ""
                         if not md:
@@ -951,6 +1068,10 @@ def fangsong_font_path() -> Path | None:
         except OSError:
             continue
     return None
+
+
+# 仿宋没有的符号用字形相近、仿宋自带的字符代替，否则预览显示成空心方框（体温单的体温符号 ✘ 即如此）
+_GLYPH_FALLBACKS = {0x2718: 0x00D7, 0x2717: 0x00D7, 0x2715: 0x00D7, 0x2716: 0x00D7, 0x2713: 0x221A, 0x2714: 0x221A, 0x2611: 0x221A}
 
 
 def _parse_ttf_font(data: bytes) -> tuple[dict[int, int], dict[str, Any]]:
@@ -1107,7 +1228,8 @@ def _patch_nonembedded_simsun_fonts(doc: Any, ttf_bytes: bytes, gid_map: dict[in
             for cid, uni_text in cid_unicode.items():
                 if not uni_text:
                     continue
-                gid = gid_map.get(ord(uni_text[0]), 0)
+                code = ord(uni_text[0])
+                gid = gid_map.get(code) or gid_map.get(_GLYPH_FALLBACKS.get(code, -1), 0)
                 if gid:
                     struct.pack_into(">H", cid_map, cid * 2, min(gid, 0xFFFF))
                     mapped += 1

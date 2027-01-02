@@ -13,6 +13,8 @@ from dataclasses import dataclass, field
 from datetime import date as date_cls
 from typing import Any
 
+from .pdf import join_wrapped_date
+
 # 常见临床时间写法：2026-12-20 13:06 / 2026-12-2013:06 / 2026.12.20 13:06 / 12-20 13:06
 _TS_FULL_RE = re.compile(
     r"(20\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?\s*(\d{1,2})[:：时](\d{2})(?::\d{2})?"
@@ -445,7 +447,7 @@ def _markdown_row_timestamp(headers: list[str], row: list[str], default_year: in
 
     date_idx = next((i for i, h in enumerate(headers) if "日期" in h), None)
     time_idx = next((i for i, h in enumerate(headers) if "时间" in h and "日期" not in h), None)
-    date_text = cell(date_idx) if date_idx is not None else ""
+    date_text = join_wrapped_date(cell(date_idx)) if date_idx is not None else ""
     time_text = cell(time_idx) if time_idx is not None else ""
     combined = f"{date_text} {time_text}".strip()
     m = _TS_FULL_RE.search(combined)
@@ -533,7 +535,9 @@ def _markdown_table_record_lines(headers: list[str], rows: list[list[str]], defa
         last_date = ""
         last_date_part = ""
         for row in effective_rows:
-            cell_value = row[date_idx].strip() if date_idx < len(row) else ""
+            cell_value = join_wrapped_date(row[date_idx]) if date_idx < len(row) else ""
+            if date_idx < len(row):
+                row[date_idx] = cell_value
             if cell_value:
                 date_part = _extract_cell_date_part(cell_value)
                 if date_part:

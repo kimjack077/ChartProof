@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import re
 
+# 日期与时间粘连（2026-12-2014:20）：两位日后紧跟 HH:MM 时补出边界，与“2026-12-20 14:20”视为同一引文
+GLUED_DATETIME_RE = re.compile(r"(?<!\d)((?:19|20)\d{2}[-/.年]\d{1,2}[-/.月]\d{2})(?=\d{2}[:：]\d{2}(?!\d))")
 _CALENDAR_DATE_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)")
 
 
@@ -18,6 +20,7 @@ def normalize_quote(value: str) -> str:
     """忽略排版符号，但不能把 36.5 变成 365 或将相邻两列数字拼成新值。"""
     # 同一相对日期不同写法（【D0】与【D0_2】）在核验时视为同一天，避免时间线与原文格式差异误判未匹配
     value = re.sub(r"【D(-?\d+)_\d+】", r"【D\1】", str(value or ""))
+    value = GLUED_DATETIME_RE.sub(r"\1 ", value)
     # 同一日历日期不同分隔符（2026-12-20 / 2026.12.20 / 2026/12/20 / 2026年12月20日）统一为 YYYY-MM-DD
     value = _CALENDAR_DATE_RE.sub(_norm_calendar_date, value)
     # 【D0】【患者1姓名】等脱敏占位符整体是一个独立字段：保留边界，避免去掉括号后

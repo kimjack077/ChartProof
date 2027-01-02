@@ -375,6 +375,7 @@ class V8App:
                 {
                     "case": case,
                     "documents": self.store.list_documents(case_id),
+                    "superseded_documents": self.store.list_superseded_documents(case_id),
                     "findings": self.store.list_findings(case_id),
                     "last_audit": self.store.last_audit_run(case_id),
                 }
@@ -678,6 +679,31 @@ class V8App:
             # 先结束的请求还会清掉后一个请求的进度。
             with self.audit_lock:
                 return self._run_audit_locked(**common, task_id="")
+        m = re.fullmatch(r"/api/cases/(\d+)/findings/adopt", path)
+        if m:
+            case_id = _int(m.group(1), 0) or 0
+            if self.store.get_case(case_id) is None:
+                raise ApiError(404, "病例不存在")
+            ids = [n for n in (_int(x, 0) for x in (req.read_json().get("finding_ids") or [])) if n]
+            if not ids:
+                raise ApiError(400, "请选择要沿用上次结论的问题")
+            with self.lock:
+                try:
+                    result = self.store.adopt_prior_decisions(case_id, ids)
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, **result})
+        m = re.fullmatch(r"/api/documents/(\d+)/supersede", path)
+        if m:
+            old_id = _int(req.read_json().get("old_document_id"), 0) or 0
+            with self.lock:
+                try:
+                    result = self.store.supersede_document(_int(m.group(1), 0) or 0, old_id)
+                except KeyError as exc:
+                    raise ApiError(404, str(exc.args[0] if exc.args else exc)) from exc
+                except ValueError as exc:
+                    raise ApiError(400, str(exc)) from exc
+            return json_response({"ok": True, **result})
         if path == "/api/audit/cancel":
             body = req.read_json()
             task_id = str(body.get("task_id") or "").strip()

@@ -269,7 +269,8 @@ def test_pdf_table_markdown_merges_group_header_and_wrapped_rows():
     # 解析器不得把合成的“本页全空列”提示句写入原文文本层，同时必须保留真实存在的空列表头与空单元格
     assert "本页全空列" not in md
     assert "|日期|时间|入量-项目|入量-实入|病情变化及护理记录-体温℃|签字|" in md
-    assert "|2026.1 1.28|17:30|盐水|100|患者神志清， 病情稳定。| |" in md
+    # 窄日期列折行的“2026.1 / 1.28”必须还原成完整日期，否则会被时间线当成 1 月 28 日
+    assert "|2026.11.28|17:30|盐水|100|患者神志清， 病情稳定。| |" in md
 
 
 def test_v8_skips_retracted_and_no_change_findings(tmp_path):

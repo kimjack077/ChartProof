@@ -492,7 +492,7 @@ def test_long_draft_and_rectification_do_not_block_writes_and_filters_cache(tmp_
             parse_note="",
             pages=[{"page_index": 1, "text": "test", "blocks": []}],
         )
-        fake_img = paths.pages_dir / f"doc_{doc_id}_p001_d170_v4.jpg"
+        fake_img = paths.pages_dir / f"doc_{doc_id}_p001_d170_v5.jpg"
         fake_img.parent.mkdir(parents=True, exist_ok=True)
         fake_img.write_bytes(b"\xff\xd8\xff\xd9")
         code, _img_bytes, ctype, headers = app.handle("GET", f"/api/documents/{doc_id}/pages/1/image", {}, _FakeReq())

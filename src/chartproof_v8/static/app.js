@@ -107,6 +107,7 @@
     // 与后端 evidence.py normalize_quote 保持一致：统一日历日期格式、保留小数点为 ·，防止 36.5 变成 365 或相邻数字粘连
     return String(s || "")
       .replace(/【D(-?\d+)_\d+】/g, "【D$1】")
+      .replace(/(?<!\d)((?:19|20)\d{2}[-/.年]\d{1,2}[-/.月]\d{2})(?=\d{2}[:：]\d{2}(?!\d))/g, "$1 ")
       .replace(/(?<!\d)((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)/g, (m, y, mo, d) => {
         const mi = parseInt(mo, 10);
         const di = parseInt(d, 10);
@@ -1551,6 +1552,38 @@
     openModal({ title: `审核批次 #${button.dataset.run} · ${button.textContent}`, wide: true,
       body: `<div class="modal-note">以下是当次审核使用的规则原文，不代表当前生效的版本。</div><pre class="code-box">${esc(snapshot.content)}</pre>` });
   }
+  // 疑似对应的历史人工结论：程序比对优先，其次是模型声明；都只作提示，由人决定是否沿用
+  function priorDecision(f) {
+    if (!f || f.status !== "pending") return null;
+    const all = (state.caseData && state.caseData.findings) || [];
+    for (const id of [f.similar_finding_id, f.candidate_finding_id]) {
+      const ref = id ? all.find((x) => Number(x.id) === Number(id)) : null;
+      if (ref && (ref.status === "accepted" || ref.status === "dismissed")) return ref;
+    }
+    return null;
+  }
+  function notReportedAgain(f) {
+    const last = state.caseData && state.caseData.last_audit;
+    if (f.status !== "accepted" || !last || last.status !== "ok" || Number(f.run_id) >= Number(last.id)) return false;
+    if (last.document_id && Number(last.document_id) !== Number(f.document_id)) return false;
+    return !state.caseData.findings.some((x) => priorDecision(x)?.id === f.id);
+  }
+  async function adoptPrior(ids) {
+    const caseId = state.caseId;
+    const res = await apiJson(`/api/cases/${caseId}/findings/adopt`, "POST", { finding_ids: ids });
+    if (Number(state.caseId) !== Number(caseId) || !state.caseData) return;
+    state.caseData.findings = res.findings || [];
+    updateFindingsList(false);
+    updateCaseHeadAndDocCounts();
+    toast(`已沿用上次结论 ${res.adopted.length} 条，相同写法以后不再重复出现`);
+  }
+  async function adoptAllPrior() {
+    const list = filteredFindings().map((f) => [f, priorDecision(f)]).filter(([, p]) => p);
+    if (!list.length) return;
+    const rows = list.map(([f, p]) => `<li><b>${esc(f.title)}</b><br><span class="muted xs">→ 上次${p.status === "dismissed" ? "已忽略" : "已确认"}：${esc(p.title)}</span></li>`).join("");
+    const ok = await confirmDialog("全部沿用上次结论？", `请快速核对下列 ${list.length} 组配对是否为同一问题，不是同一问题的请取消后单独处理。<ul class="modal-list">${rows}</ul>`, `沿用 ${list.length} 条`, false);
+    if (ok) await adoptPrior(list.map(([f]) => f.id));
+  }
   function findingCardHTML(f, active) {
     const sev = f.severity || "低";
     const cls = [SEV_CLASS[sev] || "sev-low", f.status !== "pending" ? "closed" : "", active ? "active" : ""].filter(Boolean).join(" ");
@@ -1559,11 +1592,12 @@
     const relatedTitles = Array.from(new Set(uniqueRelatedDocs(f).map((d) => d.title).filter(Boolean)));
     const crossName = relatedTitles.length ? `跨文书（${relatedTitles.slice(0, 3).join(" × ")}）` : "跨文书（综合多份文书）";
     const docName = isCross ? crossName : (f.document_title || "未命名文书");
-    const candidateRef = f.status === "pending" && f.candidate_finding_id
-      ? ((state.caseData && state.caseData.findings) || []).find((x) => Number(x.id) === Number(f.candidate_finding_id))
-      : null;
-    const candidateHint = candidateRef && (candidateRef.status === "accepted" || candidateRef.status === "dismissed")
-      ? `<div class="item-meta"><span>疑似与历史${candidateRef.status === "dismissed" ? "已忽略" : "已确认"}问题重复：「${esc(candidateRef.title || "")}」（请人工核对后决定，系统未自动忽略）</span></div>`
+    const prior = priorDecision(f);
+    const candidateHint = prior
+      ? `<div class="prior-hint"><div>疑似上次${prior.status === "dismissed" ? "已忽略" : "已确认"}的问题：「${esc(prior.title || "")}」</div><div class="muted xs">上次说明：${esc(prior.reason || "—")}</div></div>`
+      : "";
+    const goneHint = notReportedAgain(f)
+      ? badge("最近审核未再报告", "badge-muted").replace("<span ", '<span title="最近一次覆盖该文书的审核没有再报告此问题，可能已整改，也可能是模型本次未发现，请核对原文" ')
       : "";
     return `
       <div class="item-card ${cls}" data-action="locate-finding" data-id="${f.id}" data-finding-id="${f.id}">
@@ -1572,6 +1606,7 @@
           ${badge(f.category || "其他", "badge-muted")}
           ${f.evidence_verified ? '<span class="badge badge-muted" title="仅表示引文匹配原文，问题结论仍需人工复核">引文已匹配</span>' : badge("引文未匹配", "badge-warn")}
           ${f.feedback_count ? badge(`已反馈 ${f.feedback_count} 次`, "badge-info") : ""}
+          ${goneHint}
           <span class="spacer"></span>
           ${badge(FINDING_STATUS[f.status] || f.status, statusBadge)}
         </div>
@@ -1587,6 +1622,7 @@
         ${candidateHint}
         ${ruleReferenceHTML(f)}
         <div class="item-actions">
+          ${prior ? `<button class="btn btn-xs btn-primary" data-action="adopt-prior" data-id="${f.id}" title="确认这就是上次处理过的那条：合并到原结论，以后同样写法不再重复出现">沿用上次结论（${prior.status === "dismissed" ? "忽略" : "确认"}）</button>` : ""}
           ${f.status !== "accepted" ? `<button class="btn btn-xs btn-primary" data-action="finding-status" data-id="${f.id}" data-status="accepted">确认问题</button>` : ""}
           ${f.status !== "dismissed" ? `<button class="btn btn-xs" data-action="finding-status" data-id="${f.id}" data-status="dismissed">误报忽略</button>` : ""}
           ${f.status !== "pending" ? `<button class="btn btn-xs" data-action="finding-status" data-id="${f.id}" data-status="pending">恢复待确认</button>` : ""}
@@ -1684,8 +1720,10 @@
       ? "该文书下没有符合条件的问题。<br>可切换“全部文书”查看全部问题的集合。"
       : "当前筛选下没有问题。<br>如尚未审核，请点击上方“全量智能审核”或文书上的“审核此文书”。";
     if (!list.length) return `<div class="empty-hint">${emptyHint}</div>`;
-    const verified = list.filter((f) => f.evidence_verified);
-    const unverified = list.filter((f) => !f.evidence_verified);
+    const handled = list.filter((f) => priorDecision(f));
+    const rest = list.filter((f) => !priorDecision(f));
+    const verified = rest.filter((f) => f.evidence_verified);
+    const unverified = rest.filter((f) => !f.evidence_verified);
     const render = (arr) => arr.map((f) => findingCardHTML(f, f.id === state.highlightFindingId)).join("");
     let html = render(verified);
     if (unverified.length) {
@@ -1693,6 +1731,11 @@
       const key = findingFoldKey();
       const foldOpen = state.findingFolds.get(key) ?? (verified.length === 0 || high.some((f) => f.status === "pending") || unverified.some((f) => f.id === state.highlightFindingId));
       html += `<details class="low-trust" data-fold="${esc(key)}" ${foldOpen ? "open" : ""}><summary>引文未匹配 · ${unverified.length} 条 ${high.length ? badge(`高严重度 ${high.length} 条`, "badge-danger") : ""}，请核对原图</summary>${render(unverified)}</details>`;
+    }
+    if (handled.length) {
+      const high = handled.filter((f) => f.severity === "高").length;
+      html = `<details class="prior-handled" open><summary>疑似上次已处理 · ${handled.length} 条 ${high ? badge(`高严重度 ${high} 条`, "badge-danger") : ""}</summary>
+        <div class="row-between prior-actions"><span class="muted xs">本次换了说法再次报告。确认是同一问题后可沿用上次结论。</span><button class="btn btn-xs" data-action="adopt-prior-all">全部沿用…</button></div>${render(handled)}</details>${html}`;
     }
     return html;
   }
@@ -1735,6 +1778,43 @@
     });
   }
 
+  // 同类型、同标题的较早文书，通常是同一份文书在 HIS 更正后重新导出的旧版
+  function olderVersionOf(doc, docs) {
+    const key = (d) => `${d.doc_type || ""}|${String(d.title || "").replace(/\s+|[（(]\d+[)）]$/g, "")}`;
+    return docs.filter((d) => Number(d.id) < Number(doc.id) && key(d) === key(doc)).pop() || null;
+  }
+  function openSupersedeModal(docId, suggestedId) {
+    const docs = (state.caseData && state.caseData.documents) || [];
+    const doc = docs.find((d) => Number(d.id) === Number(docId));
+    const others = docs.filter((d) => Number(d.id) < Number(docId)); // 只能由后上传的替换先上传的，防止旧版反过来盖掉新版
+    if (!doc || !others.length) { toast("当前病例没有可替换的其他文书，请先上传更正后的新版 PDF", "err"); return; }
+    others.sort((a, b) => Number(b.doc_type === doc.doc_type) - Number(a.doc_type === doc.doc_type) || b.id - a.id);
+    const picked = suggestedId || others[0].id;
+    openModal({
+      title: "用此文书替换旧版",
+      body: `<div class="modal-note">《${esc(doc.title)}》作为更正后的新版。旧版不再参与审核、统计和导出，原件保留备查；旧版上已确认、已忽略的问题转到新版，重新审核后可对照是否已整改；旧版的待确认问题会清除。</div>
+        <div class="field"><label>被替换的旧版</label><select class="select" id="ssOld">${others.map((d) => `<option value="${d.id}" ${Number(d.id) === Number(picked) ? "selected" : ""}>${esc(d.title)}（${esc(docTypeName(d.doc_type))} · ${d.page_count} 页 · 上传于 ${esc(fmtTime(d.created_at))}）</option>`).join("")}</select></div>`,
+      footer: `<button class="btn" data-action="close-modal">取消</button><button class="btn btn-primary" id="ssSubmit">替换旧版</button>`,
+      onMount: (mask) => mask.querySelector("#ssSubmit").addEventListener("click", async () => {
+        const caseId = state.caseId;
+        const seq = routeSeq;
+        try {
+          const res = await apiJson(`/api/documents/${doc.id}/supersede`, "POST", { old_document_id: Number(mask.querySelector("#ssOld").value) });
+          closeModal(mask);
+          toast(`已替换旧版，保留人工结论 ${res.kept_findings} 条。请点击“审核此文书”核对是否已整改`);
+          state.selectedDocId = doc.id;
+          state.pageIndex = 1;
+          const loaded = await loadCaseData(caseId, { routeSeq: seq });
+          if (loaded) renderCasePage();
+        } catch (err) { toast(err.message, "err"); }
+      }),
+    });
+  }
+  function supersededHTML(list) {
+    if (!list || !list.length) return "";
+    return `<details class="old-versions"><summary>历史旧版 ${list.length} 份（不参与审核）</summary>${list.map((d) => `<div class="old-version"><a href="/api/documents/${d.id}/pages/1/image" target="_blank" rel="noopener">${esc(d.title)}</a><span class="muted xs">${esc(fmtTime(d.superseded_at))} 替换</span><button class="linklike" data-action="delete-doc" data-id="${d.id}" data-old="1">删除</button></div>`).join("")}</details>`;
+  }
+
   function renderCasePage() {
     const data = state.caseData;
     if (!data) return;
@@ -1759,8 +1839,10 @@
           <button class="btn btn-xs btn-primary" data-action="audit-doc" data-id="${d.id}" title="只审核这份文书，不审核其他文书">审核此文书</button>
           <button class="linklike" data-action="edit-doc-type" data-id="${d.id}" title="自动识别的类别有误时，可在这里重新选择">编辑类别</button>
           <button class="linklike" data-action="move-doc" data-id="${d.id}" title="患者归属识别错了？把这份文书移动到另一个病例">移动病例</button>
+          ${docs.some((x) => Number(x.id) < Number(d.id)) ? `<button class="linklike" data-action="supersede-doc" data-id="${d.id}" title="HIS 更正后重新导出的新版？用它替换旧版，并保留已处理的结论">替换旧版</button>` : ""}
           <button class="btn btn-xs btn-ghost" data-action="delete-doc" data-id="${d.id}">删除</button>
         </div>
+        ${olderVersionOf(d, docs) ? `<div class="version-hint">与较早上传的《${esc(olderVersionOf(d, docs).title)}》同名同类，若是更正后的新版，请<button class="linklike" data-action="supersede-doc" data-id="${d.id}" data-old="${olderVersionOf(d, docs).id}">替换旧版</button>，否则两份会同时审核。</div>` : ""}
       </div>`).join("");
     mainEl.innerHTML = `
       <div class="case-head">
@@ -1788,6 +1870,7 @@
             <div class="doc-list">
               ${docItems || '<div class="empty-hint">还没有文书。<br>上传 HIS 导出的护理文书 PDF（支持一次多选）。</div>'}
             </div>
+            ${supersededHTML(data.superseded_documents)}
           </div>
         </div>
         ${previewHTML()}
@@ -2399,7 +2482,8 @@
       const totalCount = r.findings_count || 0;
       const coverage = r.pages_total ? ` ｜ 纳入 ${r.pages_included || 0}/${r.pages_total} 页` : "";
       const scopeText = doc ? `《${docTitle}》审核完成` : "全量审核完成";
-      const changedText = `${doc ? `本次该文书发现 ${runCount} 条` : `本次发现 ${runCount} 条`}（新增 ${newCount}${matchedCount ? ` / 命中已有 ${matchedCount}` : ""}${removedCount ? ` / 清理已消失 ${removedCount}` : ""}）`;
+      const omitted = (r.kb_omitted || []).length;
+      const changedText = `${doc ? `本次该文书发现 ${runCount} 条` : `本次发现 ${runCount} 条`}（新增 ${newCount}${matchedCount ? ` / 命中已有 ${matchedCount}` : ""}${removedCount ? ` / 清理已消失 ${removedCount}` : ""}${r.suppressed_findings_count ? ` / 已忽略不再提示 ${r.suppressed_findings_count}` : ""}）${omitted ? `，知识条款过长，有 ${omitted} 条未送审` : ""}`;
       toast(`${scopeText}：${changedText}，当前病例累计 ${totalCount} 条问题${coverage}`);
       if (stillOnCase()) {
         state.lastAuditBanner = `${scopeText} ｜ 模型 ${r.model || "—"}${coverage} ｜ ${changedText} ｜ 当前病例累计 ${totalCount} 条问题`;
@@ -3467,6 +3551,10 @@
     const candidateBtns = candidates.length
       ? `<div class="rc-candidates"><span class="muted xs">${status === "ambiguous" ? "可能是：" : "对应到："}</span>${candidates.map((c) => `<button class="btn btn-xs rc-candidate-btn" data-action="rc-assign-nurse" data-idx="${idx}" data-nurse-id="${c.id}" title="${combinedGroup ? `仅把本组责任人指定为${esc(c.name)}（双人签名不记为单人别名）` : `指定本组责任人为${esc(c.name)}`}">${esc(c.name)}</button>`).join("")}</div>`
       : "";
+    const pageSigners = needsAction && Array.isArray(g.page_signers) ? g.page_signers : [];
+    const pageSignerBtns = pageSigners.length
+      ? `<div class="rc-candidates"><span class="muted xs">相关页面的签名护士：</span>${pageSigners.map((c) => `<button class="btn btn-xs rc-candidate-btn" data-action="rc-assign-nurse" data-idx="${idx}" data-nurse-id="${c.id}" title="指定本组责任人为${esc(c.name)}">${esc(c.name)}</button>`).join("")}</div>`
+      : "";
     const selectOptions = nurses.length
       ? `<select class="select rc-merge-select" data-change="rc-assign-select" data-idx="${idx}" title="${combinedGroup ? "仅指定本组责任人（双人签名不记为单人别名）" : "指定本组责任人"}">
           <option value="">${needsAction ? "对应到名单护士…" : "调整责任人…"}</option>
@@ -3532,6 +3620,7 @@
           ${noteHtml}
           ${combinedGroup ? "" : rcRememberOption(rcLearnableAliases(g, ""), idx)}
           ${candidateBtns}
+          ${pageSignerBtns}
         </div>
         <div class="rc-group-actions">
           ${selectOptions}
@@ -4168,6 +4257,9 @@
       else if (action === "select-doc") await selectDocument(id, 1);
       else if (action === "edit-doc-type") { e.stopPropagation(); openDocTypeModal(id); }
       else if (action === "move-doc") { e.stopPropagation(); await openMoveDocModal(id); }
+      else if (action === "supersede-doc") { e.stopPropagation(); openSupersedeModal(id, parseInt(el.dataset.old, 10) || null); }
+      else if (action === "adopt-prior") { e.stopPropagation(); await adoptPrior([id]); }
+      else if (action === "adopt-prior-all") { e.preventDefault(); await adoptAllPrior(); }
       else if (action === "switch-evidence-doc") {
         const docId = parseInt(el.dataset.docId, 10);
         const pg = Number(el.dataset.page);
@@ -4185,7 +4277,10 @@
         }
       }
       else if (action === "delete-doc") {
-        const ok = await confirmDialog("删除文书", "确定删除这份文书及其页面文本吗？该文书对应的审核问题也会一并清除。", "删除", true);
+        const older = el.dataset.old === "1";
+        const handledCount = older ? 0 : docFindings(id).filter((f) => f.status !== "pending").length;
+        const ok = await confirmDialog("删除文书", older ? "确定删除这份历史旧版的原件吗？当前版本和问题不受影响。"
+          : `确定删除这份文书及其页面文本吗？该文书对应的审核问题也会一并清除${handledCount ? `，其中 <b>${handledCount} 条</b>是已确认或已忽略的人工结论` : ""}。<br>如果是 HIS 更正后重新导出，请改用新文书上的“替换旧版”，可保留已处理的结论。`, "删除", true);
         if (ok) {
           const targetCaseId = state.caseId;
           const targetRouteSeq = routeSeq;

@@ -361,3 +361,15 @@ a { color: var(--primary); text-decoration: none; }
 @media (max-width: 860px) {
   .content { padding: 12px; }
 }
+
+/* 重审时疑似已处理过的问题 */
+.prior-handled { margin-top: 8px; border: 1px solid #c7d2fe; border-left: 3px solid #6366f1; border-radius: 8px; padding: 6px 10px; background: #f8f9ff; }
+.prior-handled > summary { cursor: pointer; font-size: 13px; font-weight: 700; color: #3730a3; margin-bottom: 6px; }
+.prior-handled .item-card + .item-card { margin-top: 8px; }
+.prior-actions { gap: 8px; margin-bottom: 8px; }
+.prior-hint { margin-top: 6px; padding: 5px 8px; font-size: 12px; line-height: 1.6; border-radius: 6px; background: #eef2ff; color: #3730a3; }
+/* 文书新旧版本 */
+.version-hint { margin-top: 5px; padding: 5px 8px; font-size: 12px; line-height: 1.6; border-radius: 6px; background: #fffaf0; color: #92400e; }
+.old-versions { margin-top: 10px; font-size: 12px; }
+.old-versions > summary { cursor: pointer; color: var(--muted, #667085); }
+.old-version { display: flex; align-items: center; gap: 8px; padding: 4px 0; flex-wrap: wrap; }

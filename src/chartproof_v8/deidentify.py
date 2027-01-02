@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import re
 from dataclasses import dataclass, field
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from typing import Any
 
 # 注意：不能用 \b —— Python 中汉字属于 \w，身份证号/日期紧挨汉字（如“身份证110101...”）时 \b 不成立
@@ -25,7 +25,13 @@ _UNMASKED_LABEL = re.compile(
     r"[A-Za-z0-9\u4e00-\u9fff]"
 )
 # 年份兼容 19xx（如出生日期 1978-05-03）与 20xx，避免历史日期明文外发
-_DATE_YMD_RE = re.compile(r"(?<!\d)((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{1,2})日?(?!\d)")
+# 日后面允许紧跟粘连的 HH:MM（HIS 正文常见“2026.12.2210:57”），否则这类日期既不脱敏也无法与【Dn】对应
+_DATE_YMD_RE = re.compile(
+    r"(?<!\d)((?:19|20)\d{2})[-/.年](\d{1,2})[-/.月](\d{2}(?=\d{2}[:：]\d{2}(?!\d))|\d{1,2}(?!\d)日?)"
+)
+# 模型转述时常把【D24】写成不带括号的“D24”。只还原本次会话确实出现过的相对日，
+# 并排除“维生素D3 / 碳酸钙D3片”这类药名。
+_BARE_DAY_RE = re.compile(r"(?<![A-Za-z0-9_【素钙维\-])D(-?\d{1,3})(?:_\d{1,2})?(?![A-Za-z0-9_】%％])(?!\s*(?:片|胶囊|软胶囊|滴剂|颗粒|缺乏))")
 
 
 def _edge_is_word(ch: str) -> bool:
@@ -91,7 +97,7 @@ class MaskSession:
         return token
 
     def _register_date(self, match: re.Match[str]) -> str:
-        y, m, d = int(match.group(1)), int(match.group(2)), int(match.group(3))
+        y, m, d = int(match.group(1)), int(match.group(2)), int(match.group(3).rstrip("日"))
         try:
             cur = date(y, m, d)
         except ValueError:
@@ -204,8 +210,28 @@ class MaskSession:
         # 只替换本会话实际使用过的完整占位符（含【Dn】日期占位符），不做裸 D3 全局正则替换
         for token in sorted(self.reverse.keys(), key=len, reverse=True):
             if token in out:
-                out = out.replace(token, self.reverse[token])
+                raw = self.reverse[token]
+                if token.startswith("【D") and raw[-1:].isdigit():
+                    # 模型写“【D2】14:20”时补出空格，避免还原成无法阅读的“2026-12-2014:20”
+                    out = re.sub(re.escape(token) + r"(?=\d)", lambda _m, v=raw: v + " ", out)
+                out = out.replace(token, raw)
         return out
+
+    def restore_prose(self, text: str) -> str:
+        """还原标题/原因/建议：除完整占位符外，把模型漏写括号的 D24 也换回真实日期。证据引文不走这里。"""
+        # 模型连写多个日期（【D2】【D3】）时补出顿号，避免还原成“2026-12-222026-12-23”
+        out = self.restore(re.sub(r"(【D-?\d+(?:_\d+)?】)(?=【D)", r"\1、", str(text or "")))
+        if not self.enabled or not self.shift_dates or self.base_date is None:
+            return out
+
+        def _bare(match: re.Match[str]) -> str:
+            delta = int(match.group(1))
+            if delta not in self._date_delta_counts:
+                return match.group(0)
+            value = (self.base_date + timedelta(days=delta)).isoformat()
+            return value + (" " if match.string[match.end():match.end() + 1].isdigit() else "")
+
+        return _BARE_DAY_RE.sub(_bare, out)
 
     def mapping_summary(self) -> dict[str, Any]:
         """脱敏汇总（不含真实敏感值，可用于日志与审计）。"""
@@ -240,7 +266,7 @@ class Deidentifier:
             m = _DATE_YMD_RE.search(admission_date.strip())
             if m:
                 try:
-                    base_dt = date(int(m.group(1)), int(m.group(2)), int(m.group(3)))
+                    base_dt = date(int(m.group(1)), int(m.group(2)), int(m.group(3).rstrip("日")))
                 except ValueError:
                     base_dt = None
 

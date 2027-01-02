@@ -709,7 +709,8 @@ def get_page_signers(
     page_key = str(page_index)
     with _SIGNATURE_CACHE_LOCK:
         cache = _load_signature_cache(paths, int(document_id), pdf_path)
-        if not refresh and page_key in cache.get("pages", {}):
+        # 识别失败（引擎未就绪、单次异常）不是识别结论：旧版曾把失败结果写进缓存，这里一律忽略并重新识别
+        if not refresh and page_key in cache.get("pages", {}) and not cache["pages"][page_key].get("ocr_error"):
             result = cache["pages"][page_key]
             if "page_height" not in result or "page_width" not in result:
                 try:
@@ -729,8 +730,9 @@ def get_page_signers(
                     result = _extract_page_signers(pdf_path, page_index, engine)
             except Exception as exc:  # noqa: BLE001
                 result = {"row_signers": [], "bottom_signers": [], "ocr_error": f"签名 OCR 失败：{type(exc).__name__}: {exc}"}
-        cache.setdefault("pages", {})[page_key] = result
-        _save_signature_cache(paths, int(document_id), cache)
+        if not result.get("ocr_error"):
+            cache.setdefault("pages", {})[page_key] = result
+            _save_signature_cache(paths, int(document_id), cache)
     if memory is not None:
         memory[key] = result
     return result
@@ -1509,6 +1511,27 @@ def _resolve_finding_match(
     return signer_info, raw_name, match, final_name
 
 
+def _page_signer_suggestions(
+    paths: V8Paths, store: V8Store, finding: dict[str, Any], nurses: list[dict[str, Any]], page_memory: dict[tuple[int, int], dict[str, Any]],
+) -> list[tuple[int, str]]:
+    """相关页面上能对应到名单的签名护士，按出现次数从多到少。只作候选，不自动归属。"""
+    if finding.get("document_id"):
+        pages = [(int(finding["document_id"]), int(finding.get("page_index") or 1))]
+    else:
+        pages = [
+            (int(d["document_id"]), int(d["page"])) for d in finding.get("related_docs") or []
+            if isinstance(d, dict) and d.get("document_id") and d.get("page")
+        ]
+    counts: Counter[tuple[int, str]] = Counter()
+    for doc_id, page_no in pages:
+        signers = get_page_signers(paths, store, doc_id, page_no, memory=page_memory)
+        for item in signers.get("record_signers") or signers.get("row_signers") or signers.get("bottom_signers") or []:
+            match = match_signer_to_roster(str(item.get("name") or ""), nurses)
+            if match.get("nurse_id") is not None:
+                counts[(int(match["nurse_id"]), str(match["signer"]))] += 1
+    return [key for key, _n in counts.most_common(6)]
+
+
 def build_rectification_preview(
     paths: V8Paths,
     store: V8Store,
@@ -1581,6 +1604,7 @@ def build_rectification_preview(
                     "match_notes": [],
                     "findings": [],
                     "sources": set(),
+                    "page_signers": {},
                 }
                 if match_status in (MATCH_UNKNOWN, MATCH_UNLOCATED):
                     context = " · ".join(
@@ -1598,6 +1622,9 @@ def build_rectification_preview(
                         bucket["match_notes"].append(f"{context}：证据无法定位到具体记录行，未自动判定责任人，请逐项确认")
                 buckets[key] = bucket
             bucket["findings"].append(dto)
+            if match_status == MATCH_UNLOCATED:
+                for nurse_id, name in _page_signer_suggestions(paths, store, finding, nurses, page_memory):
+                    bucket["page_signers"][nurse_id] = name
             bucket["sources"].add(str(signer_info.get("source") or "unknown"))
             if raw_name and raw_name not in (UNKNOWN_SIGNER, PENDING_SIGNER):
                 bucket["ocr_names"].add(raw_name)
@@ -1654,6 +1681,8 @@ def build_rectification_preview(
                 "combined_signer": bool(bucket.get("combined_signer")),
                 "candidates": bucket["candidates"] if roster_status in (MATCH_AMBIGUOUS, MATCH_UNMATCHED) else [],
                 "match_note": match_note,
+                # 整列未填、全程用词等问题不对应某一行：列出相关页面上的签名护士供一键选择，仍由护士长决定
+                "page_signers": [{"id": k, "name": v} for k, v in bucket["page_signers"].items()],
                 "finding_count": len(findings),
                 "case_count": len(cases),
                 "confidence": round(sum(scores) / len(scores), 3) if scores else 0.0,

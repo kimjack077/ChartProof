@@ -433,7 +433,7 @@ def test_builtin_skills_and_prompt_no_longer_contradict_wards_rules(tmp_path):
         assert "日期写法不统一" in prompt and "不要检查或报告" in prompt
         assert "交班小结数为 0" not in prompt
         assert "体重栏写“卧床”属于科室认可的合规写法" in prompt
-        assert "手写签名" in prompt and "需人工核对原图签名" in prompt
+        assert "手写签名是图片" in prompt and "不得报告“签名空白" in prompt
         assert "先临产/破膜/规律宫缩早于入院" not in prompt or "临产/破膜/规律宫缩早于入院登记属于常见就诊过程" in prompt
     finally:
         store.close()

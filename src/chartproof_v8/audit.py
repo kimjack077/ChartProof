@@ -15,12 +15,13 @@ from .evidence import contains_quote, normalize_quote
 from .identity import parse_identity_text as _parse_identity_text
 from .llm import LlmCancelled, LlmClient
 from .log import log_error, log_info, log_warning
+from .precheck import drop_repeated, run_prechecks
 from .store import DOC_TYPE_NAMES, V8Store, coerce_finding_id, finding_text_key, guess_doc_type
 from .util import now_iso, safe_filename
 
 ALLOWED_CATEGORIES = ("跨文书矛盾", "记录缺失", "临床逻辑", "时间错误", "术语规范", "其他")
 ALLOWED_SEVERITIES = ("高", "中", "低")
-MARKDOWN_FORMAT_MARK = "解析增强版v3"  # 解析格式标记：缺少该标记的旧文书在下次审核时按新版解析重建 Markdown
+MARKDOWN_FORMAT_MARK = "解析增强版v4"  # 解析格式标记：缺少该标记的旧文书在下次审核时按新版解析重建 Markdown
 
 
 # ------------------------------------------------------------------ PDF 导入与预览
@@ -90,7 +91,7 @@ def _parse_pdf_file(file_path: Path, original_name: str) -> dict[str, Any]:
                     continue
                 try:
                     page_obj = pp.pages[idx - 1]
-                    texts[idx - 1] = pdf.lines_from_chars(page_obj.chars, _display_box(page_obj))
+                    texts[idx - 1] = pdf.lines_from_chars(pdf.page_chars(page_obj), _display_box(page_obj))
                 except Exception:  # noqa: BLE001
                     continue
     md_texts, table_count = pdf.pages_to_markdown(file_path, texts)
@@ -312,6 +313,27 @@ def _resolve_identity_case(store: V8Store, identity: dict[str, str]) -> tuple[di
     return case, False
 
 
+def _adopt_blank_case(store: V8Store, case_id: int | None, identity: dict[str, str]) -> dict[str, Any] | None:
+    """病例详情内上传：当前病例姓名和住院号都没填时，用文书识别出的身份补全它，而不是另建病例。
+
+    该患者已有其他病例时仍归到原病例（返回 None），避免同一患者拆成两份。
+    """
+    if not case_id:
+        return None
+    case = store.get_case(int(case_id))
+    if case is None or str(case.get("patient_name") or "").strip() or str(case.get("inpatient_no") or "").strip():
+        return None
+    if _find_import_case(store, identity) is not None:
+        return None
+    changes = {
+        k: str(identity.get(k) or "").strip()
+        for k in ("patient_name", "inpatient_no", "department", "bed_no", "admission_date")
+        if str(identity.get(k) or "").strip() and not str(case.get(k) or "").strip()
+    }
+    store.update_case(int(case_id), changes)
+    return store.get_case(int(case_id))
+
+
 def import_pdf_bytes(paths: V8Paths, store: V8Store, case_id: int, filename: str, data: bytes) -> dict[str, Any]:
     """保存并解析一份 PDF，归入指定病例（用于病例详情内继续上传）。"""
     if not data:
@@ -481,7 +503,10 @@ def auto_import_pdf(paths: V8Paths, store: V8Store, filename: str, data: bytes, 
                 "weak_identity": bool(prep.get("weak_identity")),
                 "duplicate": True,
             }
-        if has_identity:
+        adopted = _adopt_blank_case(store, fallback_case_id, identity) if has_identity else None
+        if adopted is not None:
+            case, created_case = adopted, False
+        elif has_identity:
             case, created_case = _resolve_identity_case(store, identity)
         elif fallback_case_id is not None:
             case = store.get_case(int(fallback_case_id))
@@ -591,7 +616,10 @@ def auto_import_pdf_batch(
         for prep in sorted(identified, key=lambda item: item["weak_identity"]):
             identity = prep["identity"]
             name = _normalize_patient_name(identity.get("patient_name"))
-            if not prep["weak_identity"] and len(numbers_by_name.get(name, ())) > 1 and not _find_import_case(store, {"inpatient_no": identity["inpatient_no"]}):
+            adopted = _adopt_blank_case(store, fallback_case_id, identity)
+            if adopted is not None:
+                case, created = adopted, False
+            elif not prep["weak_identity"] and len(numbers_by_name.get(name, ())) > 1 and not _find_import_case(store, {"inpatient_no": identity["inpatient_no"]}):
                 # 同名多主号时，不能将已有的无号病例补成批次中恰好排首位的主号。
                 case, created = store.create_case(identity), True
             else:
@@ -708,7 +736,7 @@ def ensure_page_image(paths: V8Paths, store: V8Store, document_id: int, page_ind
     """按需渲染单页 JPEG 预览并缓存。
 
     缓存文件名带渲染器版本号：v1 为旧的 pdfium 渲染结果（遇到未内嵌宋体的 HIS 文书会缺字/乱码），
-    v2 为 PyMuPDF 回退字体渲染，v3 为内嵌楷体（KaiTi）渲染，v4 起统一将未内嵌中文字体替换为内嵌仿宋（FangSong）渲染；
+    v2 为 PyMuPDF 回退字体渲染，v3 为内嵌楷体（KaiTi）渲染，v4 起统一将未内嵌中文字体替换为内嵌仿宋（FangSong）渲染，v5 补上仿宋缺少的体温符号 ✘；
     升级渲染方式后换用新文件名，旧缓存自然失效、按需重新渲染。
     """
     doc = store.get_document(document_id)
@@ -716,7 +744,7 @@ def ensure_page_image(paths: V8Paths, store: V8Store, document_id: int, page_ind
         raise KeyError("文书不存在")
     if not (1 <= page_index <= int(doc.get("page_count") or 0)):
         raise KeyError("页码超出范围")
-    cache = paths.pages_dir / f"doc_{document_id}_p{page_index:03d}_d170_v4.jpg"
+    cache = paths.pages_dir / f"doc_{document_id}_p{page_index:03d}_d170_v5.jpg"
     if cache.is_file() and cache.stat().st_size > 0:
         return cache
     source = Path(doc["stored_path"])
@@ -956,6 +984,8 @@ def _build_audit_prompt(
     date_shifted: bool = False,
     masked: bool = True,
     prior_findings: list[dict[str, Any]] | None = None,
+    day_zero_is_admission: bool = True,
+    program_findings: list[str] | None = None,
 ) -> tuple[str, str]:
     focus = scope_doc is not None
     if focus:
@@ -992,12 +1022,27 @@ def _build_audit_prompt(
     dedupe_no = thorough_no + 1
     freq_no = dedupe_no + 1
     delivery_no = freq_no + 1
+    has_tw = any(str(d.get("doc_type") or "").upper() == "TW" for d in docs)
+    tw_restored = "|体温℃|" in masked_digest
+    checkbox_restored = "√" in masked_digest and "□" in masked_digest
     tw_rule = (
-        "电子体温单（TW）属于图形曲线表：文本层中的坐标刻度、图例、●/✘/▲ 符号及曲线区单列数字（如住院天数、刻度数字）不构成完整逐日记录，"
+        "电子体温单（TW）已由程序按坐标还原为“每日一行”的表格：“15时36.5”表示当日 15 时记录 36.5，空格表示该日该项没有记录，"
+        "时点是约 4 小时的时段（15时代表 13～17 时测量），不是精确钟点，不得与入院等事件的具体时刻比较；表中只列到有数据的最后一天；最后一行通常是导出当日，可能尚未录完，不得据此报告漏记。"
+        "入院当日缺项、手术/分娩当日体重与疼痛缺项、大便与体温漏记已由程序核对，不要重复报告；"
+        "请重点核对：体温≥37.5℃后的复测与降温处理、疼痛评分≥4 分后的止痛与复评、血压脉压差、出入量，以及与危重单/待产记录等同日同时点数值和事件时间是否矛盾；"
+        "体重栏写“卧床”属于科室认可的合规写法，不得作为问题报告；"
+        if has_tw and tw_restored
+        else "电子体温单（TW）属于图形曲线表：文本层中的坐标刻度、图例、●/✘/▲ 符号及曲线区单列数字（如住院天数、刻度数字）不构成完整逐日记录，"
         "不得据此报告住院天数、血压/疼痛评分频次等图形推断类问题；但体温单上的文字字段（入院生命体征、体重与评估、大便记录、事件时间、表头身份信息）应按表格列名正常核对，明确缺失时应报告；"
         "体重栏写“卧床”属于科室认可的合规写法，不得作为问题报告；"
-        if any(str(d.get("doc_type") or "").upper() == "TW" for d in docs)
+        if has_tw
         else ""
+    )
+    checkbox_rule = (
+        "⑤核查类表单的勾选框已还原为文字：“√”表示紧随其后的选项已勾选，“□”表示未勾选。请据此核对勾选内容与诊断、用药、产程、分娩及新生儿记录是否一致"
+        "（例如诊断有妊娠合并症却勾“否”、已用抗菌药物却勾“否”、初/经产妇与产次不符）；漏勾、同时勾选是和否、清点物品与纱布数量已由程序核对，不要重复报告；\n"
+        if checkbox_restored
+        else "⑤含大量“是/否”勾选项的核查类表单（如安全核查记录）未能取得勾选状态：文字层同时出现“是…否”时，不得推断为已勾选，不得作为跨文书矛盾的证据，也不要仅因看不到勾选而报告；\n"
     )
     multi_fetal_rule = (
         "多胎妊娠（双胎/三胎等）程序判定口径："
@@ -1026,8 +1071,14 @@ def _build_audit_prompt(
             f"{prior_lines}\n"
         )
     effective_date_shifted = bool(masked and date_shifted)
+    day_zero = (
+        "【D0】为入院当日"
+        if day_zero_is_admission
+        else "病例未填写入院日期，【D0】只是本次文书中最早的记录日期，不代表入院日，不得据此推断入院时间"
+    )
     date_rule = (
-        "注意：摘要包中的日期已脱敏平移为【D0】【D1】…等相对日期占位符（【D0】为入院当日），请按相对日期理解；不要检查或报告“日期写法不统一/日期格式不一致”。\n"
+        f"注意：摘要包中的日期已脱敏平移为【D0】【D1】…等相对日期占位符（{day_zero}；【D3_2】与【D3】是同一天的不同书写格式），请按相对日期理解；"
+        "输出中提到日期时必须原样写完整占位符（含【】），不得写成“D3”或“第3天”；不要检查或报告“日期写法不统一/日期格式不一致”。\n"
         if effective_date_shifted
         else ""
     )
@@ -1047,6 +1098,9 @@ def _build_audit_prompt(
             "破膜晚于宫口开全属于常见正常过程，不得据此判矛盾；\n"
         )
         strategy_no = cross_no + 1
+    program_block = ""
+    if program_findings:
+        program_block = "\n\n### 程序已核对出的问题（会直接列入问题清单，不要重复报告）\n" + "\n".join(f"- {t}" for t in program_findings) + "\n"
     confirmed_no = strategy_no + 1
     no_finding_no = confirmed_no + 1
     prompt = f"""## 一、患者病例与文书清单
@@ -1066,20 +1120,22 @@ def _build_audit_prompt(
 
 ## 五、输出要求
 只输出以下结构的严格 JSON（不要 Markdown 代码块、不要解释）：
-{{"findings":[{{"severity":"高|中|低","category":"跨文书矛盾|记录缺失|临床逻辑|时间错误|术语规范|其他","title":"简短问题标题","document_title":"对应文书标题或方括号标签（同类型多份时保留 #编号，需与文书清单/摘要一致）或“跨文书”","page":1,"evidence":"逐字引用摘要包/原文中的证据","reason":"为什么是问题","suggestion":"回 HIS 修改或核实建议","rule_ref":"仅限第二、三节实际列出的技能或知识条目 ID，无依据则留空","matched_finding_id":null}}]}}{reconcile_hint}{reconcile_block}
+{{"findings":[{{"severity":"高|中|低","category":"跨文书矛盾|记录缺失|临床逻辑|时间错误|术语规范|其他","title":"简短问题标题","document_title":"对应文书标题或方括号标签（同类型多份时保留 #编号，需与文书清单/摘要一致）或“跨文书”","page":1,"evidence":"逐字引用摘要包/原文中的证据","reason":"为什么是问题","suggestion":"回 HIS 修改或核实建议","rule_ref":"仅限第二、三节实际列出的技能或知识条目 ID，无依据则留空","matched_finding_id":null}}]}}{reconcile_hint}{program_block}{reconcile_block}
 
 要求：
 1. 只报告确实存在、临床质控需要核实或修改的问题，按严重程度从高到低排序；
 2. evidence 必须逐字来自上面的摘要包或对应文书，不得改写、编造，也不得自加“[TW] 2pdf 第1页：”“[时间 | 文书 P1]”等文书标签/页码引用前缀；表格类证据必须引用**包含具体数值或文字的实际数据行/单元格内容**（如某日某时的数值行），不得仅抄 Markdown 表头行（如 |日期|时间|胎心|宫缩|胎动|备注|）充当 evidence；记录缺失、不完整、频次不足类问题必须引用相关列已有的实际单元格值或相邻数据行作为依据；
 3. rule_ref 只能填写上方第二节技能（如方括号/标题后列出的 skill- 开头 ID）或第三节知识条目方括号中**实际列出**的 ID，原样照抄，严禁编造未列出的编号；没有明确引用依据时必须留空字符串 ""。document_title 在同类型多份文书时请带上对应 #编号 标签或确保 evidence 能唯一定位该文书；
 {focus_rule}{missing_no}. 判断某信息“未记录/缺失/未见”前，必须核对该文书全部字段与全部列，不得只看备注列就判定缺失：①逐列核对表格中独立的剂量、滴数/滴速、血压、胎位、检查者/签名、备注等列（例如“遵医嘱静滴缩宫素”所在行的剂量列、滴数列已有数值时，不得判为“未记录剂量、滴速”）；②核对页首/页眉与其他字段（出生时间、性别、病案号、清宫术过程与效果、镇痛效果等常记录在开头或备注中）；③核对前后相邻时间行的复查与转归（处理后下一行已记录胎心恢复、NST 反应型或效果评价时，不得判为“无复查/无处理闭环”；异常所在行或相邻行已记录吸氧、停滴/调速缩宫素、改变体位、汇报医师等任一措施时即视为已处理，不得因“仅吸氧”“未停滴”判“处理措施不完整”；确需提示时只指出具体哪次异常后缺少处理或评价）；④分娩记录已写“分娩镇痛：椎管内麻醉”时不得称“未记录给药/镇痛方式”（只可指出具体药物、疼痛评分或效果评价缺失）；备注已记述清宫术过程与清出组织量、产后观察记录已列阴道出血量时，不得称“清宫/出血量缺失”；
-⑤含大量“是/否”勾选项的核查类表单（如安全核查记录）的勾选状态通常不体现在 PDF 文字层：文字层同时出现“是…否”时，不得推断为已勾选，不得作为跨文书矛盾的证据；确需提示只能列为低严重级别并注明“需人工核对原图勾选”；
-⑥所有文书类型的手写签名、手写勾选痕迹、手写日期通常不体现在 PDF 文字层：不得因文字层看不到就判定“签名空白/记录者签名缺失/未勾选/核查结果缺失”，确需提示只能列为低严重级别并注明“需人工核对原图签名”，且 evidence 不得仅引用签名栏标签；只有全文所有相关位置均无该信息时才可报告，并在 reason 中写明已核对的列/位置；
+{checkbox_rule}⑥所有文书类型的手写签名是图片，不在文字层：不得报告“签名空白/记录者签名缺失/需人工核对签名”；
+⑦以该文书实际印有的栏目为准：表单没有对应栏目的项目，即使知识条款中列出，也不得以“未记录/缺失”报告（如出生记录没有脐带胎盘栏）；反之，表单**印有**的常规栏目整列空白或全程填“/”应当报告，同一列合并为一条；但只在特定情况下才填的专用栏（瞳孔、神志、血氧、Apgar 10 分钟，以及没有出量时的出量颜色/性状）为空不算缺失；产程记录印有的血压、胎位列本院通常不填，整列空白不报告；
+⑧未实施的项目不得要求其后续记录：写明“分娩镇痛：无”或全文没有实施镇痛时，不得报告缺少镇痛疼痛评分或复评；
+⑨只有全文所有相关位置均无该信息时才可报告缺失，并在 reason 中写明已核对的列/位置；
 {thorough_no}. evidence 必须逐字引用摘要包或原文中包含关键数值/字段的片段（表格行请带列名或整行关键字段及具体值），不得改写或编造，不得带文书标签/页码前缀，不得仅引用表头行；evidence 无法在原文核实的条目不要输出；
 {dedupe_no}. 同一问题只输出一条：同一缺失项、同一异常事件或同一句话的不同表述必须合并（例如“无疼痛评分”与“缺复评记录”合并为一条），保留信息最全的表述，禁止换一种说法重复列出；
 {freq_no}. 报告“记录频次不足/间隔不连续/长时间空档”前，必须逐日逐时段核对原文中的记录时间点，并在 reason 中写明缺失的具体日期或时段；不同指标、记录行、时段或责任人不得合并；未逐条核实不得凭印象报告（例如原文每日实际记录多次体温时，不得称“仅1-2次/日”）；
 {delivery_no}. 核对产程时限时按 24 小时制仔细计算：若第一、第二、第三产程时长之和等于总产程，且各产程时长与宫缩规律、宫口开全、胎儿娩出、胎盘娩出时间点相符，不得报告“产程时限不自洽”；破膜晚于宫口开全属于常见正常过程，不得判为时间颠倒或矛盾；核对出血量/出入量等合计时须逐项相加（“未测量”项不参与求和），相加结果与合计一致时不得报告“合计与逐次之和不符”；
-{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON，不要因数量省略已核实问题；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告（正常过程白名单：临产/破膜/规律宫缩早于入院登记属于常见就诊过程，不得判为时间倒置；同一记录行合并书写产后结局概要，或记录行末患者已分娩，不得判为时间矛盾或要求后续复查；患者转床换床、短时多次调泵属于正常时序推进，不得仅凭此判矛盾）；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；生命体征每 4 小时记录频次仅适用于危重/病重患者，非危重患者不得套用病重频次标准；入院表头/首页诊断中的孕周为入院时点，病程记录中的孕周为动态值，两者相差≤1周不判矛盾，≥2周或方向相反才提示；确定临产时间以安全核查表“确定临产”阶段为准，不要用分娩记录的“宫缩规律时间”反推；产程记录异常事件处理后下一行已记录 NST 反应型、胎心恢复或效果好转时，不得判为无复查/无处理闭环（例如 22:15 NST 反应欠佳→22:24 静推二联→22:40 NST 反应型属于已闭环）；催产/待产/产程记录中异常胎心后，只要后续任一时间行再次记录了胎心（含恢复正常的数值）即视为已复查，不得判“无复查”；末次异常胎心距分娩<10分钟时，也不判“无复查”；{tw_rule}{multi_fetal_rule}
+{cross_rule}{strategy_no}. 审核策略：先看本地确定性统计指标、异常数值、关键事件，定位可疑点后再按需查阅相关文书/表格行；**不要逐行复述表格，不要对所有正常记录逐条枚举或两两交叉核对，思考过程从简**，直接输出最终 JSON，不要因数量省略已核实问题；对“记录不详细/未量化/未说明原因”等弱提示，同一事项合并为一条；对确已记录或属于正常临床过程的不予报告（正常过程白名单：临产/破膜/规律宫缩早于入院登记属于常见就诊过程，不得判为时间倒置；同一记录行合并书写产后结局概要，或记录行末患者已分娩，不得判为时间矛盾或要求后续复查；患者转床换床、短时多次调泵属于正常时序推进，不得仅凭此判矛盾）；不得把 PDF 解析/排版产生的空格或断行当作术语/书写问题（例如“高血 压”），仅报告原文中确实存在的错别字、不规范缩写或语句残缺；只报告本类文书按规范应记录的事项，不得要求本文书记录其他文书专属内容（如分娩记录不要求 Apgar 评分——Apgar 在出生记录中；催产引产记录不要求记录分娩时间/方式）；生命体征每 4 小时记录频次仅适用于危重/病重患者，非危重患者不得套用病重频次标准；入院表头/首页诊断中的孕周为入院时点，病程记录中的孕周为动态值，比较前先加上两次记录相隔的天数（入院孕周＋相隔天数≈后来的孕周，相差≤1周即为一致，例如入院孕30周、32天后记录34+4周属正常），换算后仍相差≥2周、或后来的孕周反而更小时才提示；确定临产时间以安全核查表“确定临产”阶段为准，不要用分娩记录的“宫缩规律时间”反推；产程记录异常事件处理后下一行已记录 NST 反应型、胎心恢复或效果好转时，不得判为无复查/无处理闭环（例如 22:15 NST 反应欠佳→22:24 静推二联→22:40 NST 反应型属于已闭环）；催产/待产/产程记录中异常胎心后，只要后续任一时间行再次记录了胎心（含恢复正常的数值）即视为已复查，不得判“无复查”；末次异常胎心距分娩<10分钟时，也不判“无复查”；{tw_rule}{multi_fetal_rule}
 {confirmed_no}. findings 只允许输出经核实**确实成立**的问题；如果核实后不成立、予以撤回或无需修改，必须直接从 findings 数组中删除，严禁输出“此条不成立/予以撤回/无需修改”这类对象；
 {no_finding_no}. 没有发现问题时输出 {{"findings":[]}}。"""
     return system, prompt
@@ -1423,6 +1479,15 @@ def _is_retracted_finding(title: str, reason: str, suggestion: str) -> bool:
     if _NO_CHANGE_SUGGESTION_RE.match(str(suggestion or "").strip()):
         return True
     return False
+
+
+_SIGNATURE_TEXT_RE = re.compile(r"签名|签字")
+_TEXT_LAYER_RE = re.compile(r"文字层|文本层|核对原图|人工核对.{0,6}(?:原图|签名)|手写签名")
+
+
+def _is_unreadable_signature_finding(title: str, reason: str) -> bool:
+    """签名是图片，模型只能说“文字层看不到、请核对原图”。这类条目没有信息量，历史上全部被忽略。"""
+    return bool(_SIGNATURE_TEXT_RE.search(title) and _TEXT_LAYER_RE.search(f"{title} {reason}"))
 
 
 _BP_ANOMALY_TEXT_RE = re.compile(r"脉压|舒张压|收缩压|血压")
@@ -1872,13 +1937,15 @@ def _parse_findings(
             verified = False
         suggestion = str(item.get("suggestion") or "").strip()
         rule_ref = str(item.get("rule_ref") or item.get("kb_ref") or item.get("skill_ref") or "").strip()
-        title = session.restore(title)  # 只还原完整占位符，不把维生素D3等当作日期
+        title = session.restore_prose(title)  # 漏写括号的 D24 也还原；维生素D3 等药名不受影响
         evidence = session.restore(evidence)
-        reason = session.restore(reason)
-        suggestion = session.restore(suggestion)
+        reason = session.restore_prose(reason)
+        suggestion = session.restore_prose(suggestion)
         rule_ref = _filter_rule_ref(session.restore(rule_ref), valid_rule_refs)
         if _is_retracted_finding(title, reason, suggestion):
             # 模型已核实“此条不成立/予以撤回/无需修改”，不能仍写入问题清单
+            continue
+        if _is_unreadable_signature_finding(title, reason):
             continue
         if _is_multi_fetal_false_positive(
             {"title": title, "reason": reason, "evidence": evidence, "suggestion": suggestion},
@@ -1986,11 +2053,12 @@ def _document_pages_for_audit(paths: V8Paths, store: V8Store, doc: dict[str, Any
                         continue
                     try:
                         page_obj = pp.pages[idx - 1]
-                        texts[idx - 1] = pdf.lines_from_chars(page_obj.chars, _display_box(page_obj))
+                        texts[idx - 1] = pdf.lines_from_chars(pdf.page_chars(page_obj), _display_box(page_obj))
                     except Exception:  # noqa: BLE001
                         continue
         md_texts, table_count = pdf.pages_to_markdown(source, texts)
         updated: list[tuple[int, str]] = []
+        new_blocks: dict[int, list[dict[str, Any]]] = {}
         for row in rows:
             page_no = int(row["page_index"])
             if str(row.get("pipeline") or "") != "text_pdf":
@@ -1998,17 +2066,26 @@ def _document_pages_for_audit(paths: V8Paths, store: V8Store, doc: dict[str, Any
                 continue
             md = md_texts[page_no - 1] if 0 < page_no <= len(md_texts) else ""
             updated.append((page_no, md if md.strip() else str(row.get("text") or "")))
-        if "已生成 Markdown" in note:
+            lines = texts[page_no - 1] if 0 < page_no <= len(texts) else []
+            if lines:
+                # 坐标文字块与页面文本同步更新，否则还原出的勾选框无法在原图上定位
+                new_blocks[page_no] = [
+                    {"text": ln.text, "bbox": list(ln.bbox), "index": ln.index} for ln in lines if str(ln.text or "").strip()
+                ]
+        if re.search(r"解析增强版v\d+", note):
+            new_note = re.sub(r"解析增强版v\d+", MARKDOWN_FORMAT_MARK, note)
+        elif "已生成 Markdown" in note:
             new_note = f"{note}，{MARKDOWN_FORMAT_MARK}"
         else:
             suffix = f"已生成 Markdown 表格（{table_count} 个）" if table_count else "已生成 Markdown 文本"
             new_note = f"{note}，{suffix}，{MARKDOWN_FORMAT_MARK}" if note else f"{suffix}，{MARKDOWN_FORMAT_MARK}"
-        store.update_document_pages_and_note(doc_id, updated, new_note)
+        store.update_document_pages_and_note(doc_id, updated, new_note, blocks=new_blocks)
         return updated
     except Exception:  # noqa: BLE001
         return pages
 
 
+KB_PROMPT_CHAR_BUDGET = 60000  # 知识条款总字数上限；内置 103 条全部启用也只有约 7000 字，正常不会触发
 PRIOR_FINDINGS_PROMPT_LIMIT = 80  # 对账清单最多列出的历史人工结论条数（超出部分只能走严格相同匹配，不会被模型认领）
 
 
@@ -2065,6 +2142,8 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         scope_doc = store.get_document(int(document_id))
         if scope_doc is None or int(scope_doc.get("case_id") or 0) != int(case_id):
             raise ValueError("文书不存在或不属于该病例")
+        if scope_doc.get("superseded_by"):
+            raise ValueError("该文书已被新版替换，请审核新版文书")
         docs = [scope_doc]
     else:
         docs = all_docs
@@ -2096,7 +2175,10 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     mask_on = bool(settings.get("mask", True))
     shift_dates = bool(settings.get("shift_dates", True))
     effective_date_shifted = bool(mask_on and shift_dates)
-    session = store.case_mask_session(case, enabled=mask_on, shift_dates=effective_date_shifted)
+    # 病例没有入院日期时以最早一条记录为 D0，避免出现“入院前 2 天”这类错误语境
+    earliest = next((m.group(0) for m in (re.search(r"\d{4}-\d{2}-\d{2}", ln) for ln in digest.timeline_lines) if m), None)
+    day_zero_is_admission = bool(re.search(r"(?:19|20)\d{2}", str(case.get("admission_date") or "")))
+    session = store.case_mask_session(case, enabled=mask_on, shift_dates=effective_date_shifted, fallback_base_date=earliest)
     # 绝不静默抽页（max_table_chars=0 保证全部逐页原文完整送审）；但限制时间线与切片索引上限，避免长病例同一记录重复 2-3 遍。
     raw_digest = digest.to_prompt_text(
         max_timeline_lines=80 if scope_doc is not None else 180,
@@ -2114,9 +2196,20 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
     skills = _select_skills(store, doc_codes)
     # 知识库检索只在本机进行；检索词覆盖全部文书与全部事件标签，避免长病例后段风险事件丢失
     kb_query, kb_event_tags = _build_kb_query(digest, packets)
-    specific_code_count = len({str(c).strip().upper() for c in doc_codes if str(c).strip() and str(c).strip() != "*"})
-    kb_top_k = max(12, min(18, specific_code_count + 6))
-    kb_chunks = retrieve_kb(store, kb_query, doc_codes, kb_event_tags, top_k=kb_top_k)
+    # 已启用且适用的条款全部送审：启用即生效，不再按名额静默丢弃；检索只决定先后顺序
+    kb_ranked = retrieve_kb(store, kb_query, doc_codes, kb_event_tags, top_k=max(1, len(store.knowledge.list(enabled_only=True))))
+    kb_chunks: list[Any] = []
+    kb_omitted: list[str] = []
+    kb_chars = 0
+    for chunk in kb_ranked:
+        size = len(chunk.to_prompt_line())
+        if kb_chunks and kb_chars + size > KB_PROMPT_CHAR_BUDGET:
+            kb_omitted.append(str(chunk.chunk_id))
+            continue
+        kb_chunks.append(chunk)
+        kb_chars += size
+    if kb_omitted:
+        log_warning(paths, f"知识条款总字数超过 {KB_PROMPT_CHAR_BUDGET}，case_id={case_id} 未送审：{','.join(kb_omitted)}")
     masked_case = {
         **case,
         "case_code": "【病例编号】" if mask_on else case.get("case_code"),
@@ -2132,6 +2225,10 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         prompt_tag = code if code_counts[code] == 1 else f"{code}#{d.get('id')}"
         masked_docs.append({**d, "title": session.mask(str(d.get("title") or "")), "prompt_tag": prompt_tag})
     masked_scope = masked_docs[0] if scope_doc is not None else None
+    program_findings = run_prechecks(
+        docs, {packet.doc_id: packet.pages for packet in packets}, skills,
+        {str(c.chunk_id) for c in kb_chunks} | {str(s["id"]) for s in skills},
+    )
     prior_for_prompt, claimable_ids = _prior_findings_for_prompt(
         store, case_id, session, masked_docs, scope_doc_id=int(scope_doc["id"]) if scope_doc is not None else None
     )
@@ -2150,6 +2247,8 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
         date_shifted=effective_date_shifted,
         masked=mask_on,
         prior_findings=prior_for_prompt,
+        day_zero_is_admission=day_zero_is_admission,
+        program_findings=[session.mask(f["title"]) for f in program_findings],
     )
 
     content_stamp = store.audit_content_stamp(case_id)
@@ -2226,6 +2325,10 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             )
             findings = _parse_findings(retry["text"], docs=docs, masked_digest=masked_digest, masked_pages=masked_pages, session=session, scope_doc=scope_doc, valid_rule_refs=valid_rule_refs, multi_fetal=digest.multi_fetal)
             answer = retry
+        findings, repeated = drop_repeated(findings, program_findings, docs, {packet.doc_id: packet.pages for packet in packets})
+        if repeated:
+            log_info(paths, f"模型重复报告已由程序核对的问题，已合并 case_id={case_id} run_id={run_id}：{len(repeated)} 条")
+        findings = [*program_findings, *findings]
         merged = store.merge_findings(
             case_id,
             run_id,
@@ -2275,6 +2378,8 @@ def run_audit(paths: V8Paths, store: V8Store, client: LlmClient, case_id: int, d
             "prompt_chars": len(prompt),
             "skills": [{"id": s["id"], "name": s["name"], "version": s["version"]} for s in skills],
             "kb_ids": [c.chunk_id for c in kb_chunks],
+            "kb_omitted": kb_omitted,
+            "program_findings_count": len(program_findings),
             "mask_summary": session.mapping_summary(),
         }
         log_info(paths, f"智能审核完成 case_id={case_id} run_id={run_id} pages_included={pages_included}/{pages_total} prompt_chars={len(prompt)} findings_total={len(stored)} matched={merged['matched']} new={merged['added']} retained={merged['retained']} purged_retracted={purged} model={result['model']} tokens={usage.get('total_tokens')}")
